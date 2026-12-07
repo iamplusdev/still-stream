@@ -1,0 +1,217 @@
+/* 设置页：表单读写、保存、消息推送测试、左侧分区导航。
+   保存成功要顺手刷新一次任务页（音质/节奏变了，ETA 和配额跟着变），
+   所以同样靠注入的 `reload()`，不 import 轮询模块。 */
+
+"use strict";
+
+import { $, store, api, toast } from "./core.js";
+
+let reload = () => {};
+
+/* 模板在配置里存成一行（方便逐行改 config.toml），界面上摊开给人看。
+   两个方向都要能转：存进配置前压成一行，读出来时缩进 2 格。 */
+const prettyJson = (raw) => {
+  try { return JSON.stringify(JSON.parse(raw), null, 2); } catch (_) { return raw || ""; }
+};
+const compactJson = (raw) => {
+  try { return JSON.stringify(JSON.parse(raw)); } catch (_) { return (raw || "").trim(); }
+};
+
+/* 用户给的那套 payload：换成别的服务照这个形状改字段就行 */
+const NOTIFY_SAMPLE = {
+  channel: "32941977",
+  secret: "换成你的密钥",
+  type: "text",
+  sender_id: "qian_dao",
+  sender_name: "签到",
+  sender_avatar: "https://lsky.iamplus.cn//i/2026/10/26/6adf4a7b9d362.png",
+  title: "{t}",
+  level: "{level}",
+  content: "{log}",
+};
+
+export async function loadSettings() {
+  try {
+    const s = await api("/api/settings");
+    $("#f-quality").value = s.quality.prefer;
+    $("#f-level").value = s.quality.level;
+    $("#f-per-hour").value = s.rate.per_hour;
+    $("#f-sync").value = s.rate.sync_minutes;
+    $("#f-gap-min").value = s.rate.gap_min;
+    $("#f-gap-max").value = s.rate.gap_max;
+    $("#f-cool-min").value = s.risk.cooldown_min;
+    $("#f-cool-max").value = s.risk.cooldown_max;
+    $("#f-streak").value = s.risk.max_streak;
+    $("#f-library").value = s.paths.library_dir || "";
+    $("#f-staging").value = s.paths.staging_dir || "";
+    $("#f-data").value = s.paths.data_dir || "";
+    $("#f-autostart").checked = !!s.web.auto_start;
+    $("#f-idle").value = s.web.idle_seconds;
+    $("#f-host").value = s.web.host || "127.0.0.1";
+    $("#f-port").value = s.web.port;
+    $("#f-token").value = "";
+    $("#f-token").placeholder = s.web.has_token ? s.web.token_masked : "留空则不校验";
+    $("#tokenState").textContent = s.web.has_token ? "已设置口令（留空表示不改）" : "当前无口令";
+    $("#f-cookie").value = "";
+    $("#f-cookie").placeholder = s.cookie.has_cookie
+      ? "已保存：" + s.cookie.masked + "（留空表示不改）"
+      : "粘贴 Cookie 整串（VIP 集需要）";
+    $("#cookieState").textContent = s.cookie.has_cookie ? "已配置" : "未配置，VIP 集可能拿不到地址";
+
+    const n = s.notify || {};
+    $("#f-notify-on").checked = !!n.enabled;
+    $("#f-notify-url").value = n.url || "";
+    $("#f-notify-timeout").value = n.timeout ?? 8;
+    $("#f-notify-body").value = prettyJson(n.body);
+    $("#f-on-done").checked = n.on_done !== false;
+    $("#f-on-failed").checked = n.on_failed !== false;
+    $("#f-on-risk").checked = n.on_risk !== false;
+    $("#f-on-paused").checked = !!n.on_paused;
+    $("#f-on-start").checked = !!n.on_start;
+
+    $("#cfgPath").textContent = s.config_path || "config.toml";
+  } catch (e) { toast(e.message, "err"); }
+}
+
+async function saveSettings() {
+  // 页面还没把配置填进表单时点保存，空 input 会被后端 clamp 成下限
+  // （每小时的 1 集、间隔 0 秒）—— 宁可拒绝，也不要悄悄写坏配置。
+  if (!$("#f-per-hour").value || !$("#f-quality").value) {
+    return toast("设置还没加载完，稍等一下再点保存", "err");
+  }
+  const body = {
+    quality: { prefer: $("#f-quality").value, level: +$("#f-level").value },
+    rate: {
+      per_hour: +$("#f-per-hour").value,
+      sync_minutes: +$("#f-sync").value,
+      gap_min: +$("#f-gap-min").value,
+      gap_max: +$("#f-gap-max").value,
+    },
+    risk: {
+      cooldown_min: +$("#f-cool-min").value,
+      cooldown_max: +$("#f-cool-max").value,
+      max_streak: +$("#f-streak").value,
+    },
+    paths: {
+      library_dir: $("#f-library").value.trim(),
+      staging_dir: $("#f-staging").value.trim(),
+    },
+    web: {
+      // 空值回落到「仅本机」：后端也做同样的兜底，两边一致才不会存出空 host
+      host: $("#f-host").value.trim() || "127.0.0.1",
+      port: +$("#f-port").value,
+      auto_start: $("#f-autostart").checked,
+      idle_seconds: +$("#f-idle").value,
+    },
+    notify: {
+      enabled: $("#f-notify-on").checked,
+      url: $("#f-notify-url").value.trim(),
+      timeout: +$("#f-notify-timeout").value,
+      body: compactJson($("#f-notify-body").value),
+      on_done: $("#f-on-done").checked,
+      on_failed: $("#f-on-failed").checked,
+      on_risk: $("#f-on-risk").checked,
+      on_paused: $("#f-on-paused").checked,
+      on_start: $("#f-on-start").checked,
+    },
+  };
+  const token = $("#f-token").value.trim();
+  if (token) body.web.token = token;
+  const cookie = $("#f-cookie").value.trim();
+  if (cookie) body.cookie = { value: cookie };
+
+  const btn = $("#btnSave");
+  btn.disabled = true;
+  try {
+    const r = await api("/api/settings", { method: "PUT", body });
+    toast(r.message || "已保存", "ok");
+    $("#saveHint").textContent = r.restart_needed ? "端口/监听地址已变，重启服务后生效" : "已保存";
+    $("#f-cookie").value = "";
+    $("#f-token").value = "";
+    store.settingsDirty = false;
+    await loadSettings();
+    reload();
+  } catch (e) {
+    toast(e.message, "err");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function testNotify() {
+  const btn = $("#btnNotifyTest");
+  const hint = $("#notifyTestHint");
+  btn.disabled = true;
+  hint.textContent = "发送中…（最多等超时那么久）";
+  try {
+    const r = await api("/api/notify/test", {
+      method: "POST",
+      body: {
+        url: $("#f-notify-url").value.trim(),
+        body: compactJson($("#f-notify-body").value),
+        timeout: +$("#f-notify-timeout").value,
+      },
+    });
+    if (r.ok) {
+      hint.textContent = "✓ 已发出：" + (r.detail || "HTTP 2xx").slice(0, 60);
+      toast("测试消息已发出，去看看手机", "ok");
+    } else {
+      hint.textContent = "✗ " + (r.message || "发送失败");
+      toast(r.message || "发送失败", "err");
+    }
+  } catch (e) {
+    hint.textContent = "✗ " + e.message;
+    toast(e.message, "err");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+/* 设置项一多就是一条长滚动。左栏列分区、点一下跳过去、滚动时高亮当前块，
+   比把十几张卡顺着堆下来好找得多。窄屏上左栏变成顶部横滑的胶囊条。 */
+function initSetNav() {
+  const items = [...document.querySelectorAll(".set-nav-item")];
+  const blocks = items.map((b) => document.getElementById("set-" + b.dataset.set));
+  const mark = (btn) => items.forEach((i) => i.classList.toggle("on", i === btn));
+
+  items.forEach((btn, i) => {
+    btn.onclick = () => {
+      mark(btn);
+      history.replaceState(null, "", "#set-" + btn.dataset.set);
+      blocks[i].scrollIntoView({ behavior: "smooth", block: "start" });
+    };
+  });
+
+  mark(items[0]);
+  if (!("IntersectionObserver" in window)) return;   // 老浏览器只保留点击跳转
+  const ratio = new Map();
+  const io = new IntersectionObserver((entries) => {
+    for (const e of entries) ratio.set(e.target, e.intersectionRatio);
+    let best = blocks[0], bestRatio = -1;
+    for (const b of blocks) {
+      const r = ratio.get(b) || 0;
+      if (r > bestRatio) { bestRatio = r; best = b; }
+    }
+    mark(items[blocks.indexOf(best)]);
+  }, { rootMargin: "-88px 0px -52% 0px", threshold: [0, 0.1, 0.35, 0.7, 1] });
+  blocks.forEach((b) => io.observe(b));
+}
+
+export function initSettings({ refresh }) {
+  reload = refresh;
+  $("#btnSave").onclick = saveSettings;
+  $("#btnNotifySample").onclick = () => {
+    $("#f-notify-body").value = prettyJson(JSON.stringify(NOTIFY_SAMPLE));
+    $("#notifyTestHint").textContent = "已填入示例，记得把 secret 换成自己的";
+  };
+  $("#btnNotifyTest").onclick = testNotify;
+
+  /* 设置页任何一次输入都算「改为保存」；保存成功后清掉。
+     不监听 change：勾选框、下拉也要算。 */
+  $("#tab-settings").addEventListener("input", () => {
+    store.settingsDirty = true;
+    $("#saveHint").textContent = "有未保存的修改";
+  });
+
+  initSetNav();
+}

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from stillstream import runner
+from stillstream import pipeline, runner
 from stillstream.config import Config
 from stillstream.domain.models import (Album, AlbumMeta, AlbumTrack, PlayUrl,
                                        Track)
@@ -128,12 +128,12 @@ def test_queue_runs_albums_in_order_and_marks_done(tmp_path):
     store.add_job("a1")            # 故意反序入队
     http = FakeHttp()
 
-    queue = runner.run_queue(
+    queue = pipeline.run_targets(
         Config(data_dir=tmp_path / "data"),
         source=MultiSource(albums), store=store, limiter=_limiter(),
         http=http, staging=tmp_path / "staging", log=lambda _m: None)
 
-    assert [r.album_id for r in queue.albums] == ["a2", "a1"]
+    assert [r.album_id for r in queue.reports] == ["a2", "a1"]
     assert queue.done == 4
     assert store.job_state("a2") == "done"
     assert store.job_state("a1") == "done"
@@ -145,7 +145,7 @@ def test_limit_run_goes_back_to_pending_not_failed(tmp_path):
     """--limit 截断只是「没轮完」，不该被标成待重试。"""
     store = Store(tmp_path / "t.db")
     store.add_job("a1")
-    queue = runner.run_queue(
+    queue = pipeline.run_targets(
         Config(data_dir=tmp_path / "data"),
         source=MultiSource({"a1": _album("a1", 3)}), store=store,
         limiter=_limiter(), http=FakeHttp(), staging=tmp_path / "staging",
@@ -162,13 +162,13 @@ def test_limit_does_not_ping_pong_in_one_pass(tmp_path):
     store = Store(tmp_path / "t.db")
     store.add_job("a1")
     store.add_job("a2")
-    queue = runner.run_queue(
+    queue = pipeline.run_targets(
         Config(data_dir=tmp_path / "data"),
         source=MultiSource({"a1": _album("a1", 2), "a2": _album("a2", 2)}),
         store=store, limiter=_limiter(), http=FakeHttp(),
         staging=tmp_path / "staging", max_tracks=1, log=lambda _m: None)
 
-    assert [r.album_id for r in queue.albums] == ["a1", "a2"]   # 各跑一次
+    assert [r.album_id for r in queue.reports] == ["a1", "a2"]   # 各跑一次
     assert queue.done == 2
     store.close()
 
@@ -179,7 +179,7 @@ def test_budget_is_shared_across_albums(tmp_path):
     store.add_job("a1")
     store.add_job("a2")
     budget = runner.TrackBudget(2)
-    queue = runner.run_queue(
+    queue = pipeline.run_targets(
         Config(data_dir=tmp_path / "data"),
         source=MultiSource({"a1": _album("a1", 3), "a2": _album("a2", 3)}),
         store=store, limiter=_limiter(), http=FakeHttp(),
@@ -196,14 +196,14 @@ def test_budget_exhausted_stops_before_next_album(tmp_path):
     store = Store(tmp_path / "t.db")
     store.add_job("a1")
     store.add_job("a2")
-    queue = runner.run_queue(
+    queue = pipeline.run_targets(
         Config(data_dir=tmp_path / "data"),
         source=MultiSource({"a1": _album("a1", 1), "a2": _album("a2", 1)}),
         store=store, limiter=_limiter(), http=FakeHttp(),
         staging=tmp_path / "staging", budget=runner.TrackBudget(1),
         log=lambda _m: None)
 
-    assert [r.album_id for r in queue.albums] == ["a1"]
+    assert [r.album_id for r in queue.reports] == ["a1"]
     assert store.job_state("a2") == "pending"
     store.close()
 
@@ -211,7 +211,7 @@ def test_budget_exhausted_stops_before_next_album(tmp_path):
 def test_budget_none_means_unlimited(tmp_path):
     store = Store(tmp_path / "t.db")
     store.add_job("a1")
-    queue = runner.run_queue(
+    queue = pipeline.run_targets(
         Config(data_dir=tmp_path / "data"),
         source=MultiSource({"a1": _album("a1", 3)}), store=store,
         limiter=_limiter(), http=FakeHttp(), staging=tmp_path / "staging",
@@ -237,7 +237,7 @@ def test_album_with_real_failures_still_marks_failed(tmp_path, monkeypatch):
     source = MultiSource({"a1": _album("a1", 2)})
     monkeypatch.setattr(source, "track", boom)
 
-    runner.run_queue(
+    pipeline.run_targets(
         Config(data_dir=tmp_path / "data"), source=source, store=store,
         limiter=_limiter(), http=BrokenHttp(), staging=tmp_path / "staging",
         log=lambda _m: None)
@@ -254,13 +254,13 @@ def test_dry_run_walks_queue_once_and_leaves_states_alone(tmp_path):
     store.add_job("a2")
     http = FakeHttp()
 
-    queue = runner.run_queue(
+    queue = pipeline.run_targets(
         Config(data_dir=tmp_path / "data"),
         source=MultiSource({"a1": _album("a1", 2), "a2": _album("a2", 2)}),
         store=store, limiter=_limiter(), http=http,
         staging=tmp_path / "staging", dry_run=True, log=lambda _m: None)
 
-    assert [r.album_id for r in queue.albums] == ["a1", "a2"]
+    assert [r.album_id for r in queue.reports] == ["a1", "a2"]
     assert http.calls == []                       # 试跑不下载
     assert store.job_state("a1") == "pending"     # 队列状态原样保留
     assert store.job_state("a2") == "pending"

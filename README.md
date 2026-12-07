@@ -182,7 +182,8 @@ stillstream run                    # 探完水再跑整个队列
 - 轮询走单接口 `/api/board` 并带 `rev` 指纹，数据没变只回「没变」；标签页切到后台
   就停掉轮询，回来先强制取一次——不为一屏看不见的界面白烧请求；
   任务列表按 `albumId` 复用节点，不整块重画。
-- 无构建步骤：`ui.html` / `ui.css` / `ui.js` 三个静态文件，标准库直接托管。
+- 无构建步骤：`ui.html` + `ui.css` + 入口 `ui.js`，页面逻辑按原生 ES module
+  拆在 `web/ui/`（`core` / `jobs` / `settings` / `logs` / `board`），标准库直接托管。
 
 ### 5. 消息推送
 
@@ -334,8 +335,8 @@ still-stream/
 ├── src/stillstream/
 │   ├── cli.py           命令行入口（14 个子命令）
 │   ├── config.py        配置加载 + 环境变量兼容层
-│   ├── pipeline.py      CLI / Web 共用的编排（heal_jobs / run_targets）
-│   ├── runner.py        专辑循环、限速、风控熔断、TrackBudget
+│   ├── pipeline.py      CLI / Web 共用的编排（heal_jobs / run_targets / finish_job）
+│   ├── runner.py        专辑循环、限速、风控熔断、TrackBudget（只下集，不写任务状态）
 │   ├── store.py         任务库（SQLite 状态机）
 │   ├── archive.py       标签、封面、后缀纠正
 │   ├── naming.py        书名/作者/演播解析、位宽、路径截断
@@ -343,10 +344,17 @@ still-stream/
 │   ├── notify.py        Webhook 模板推送
 │   ├── adapters/        PC 通道、签名、解密、曲目列表
 │   ├── domain/          模型与选质
-│   └── web/             Web 控制台（ui.html / ui.css / ui.js + 线程与 API）
+│   └── web/             Web 控制台
+│       ├── api.py       路由、参数校验、落库与网络请求
+│       ├── view.py      前端 JSON 形状（纯函数，无 IO）
+│       ├── worker.py    单个下载线程 + 状态快照
+│       ├── server.py    内置 HTTP 服务
+│       ├── ui.html     页面骨架
+│       ├── ui.js       装配入口（import 下面几个模块）
+│       └── ui/         core / jobs / settings / logs / board
 ├── docker/              Dockerfile、entrypoint、wsl-test.sh、push.sh、hub-push.py
 ├── docs/                设计规格（设计-静流.md）、控制台截图
-├── tests/               184 条测试（含真实录音样本的标识向量）
+├── tests/               185 条测试（含真实录音样本的标识向量）
 └── config.example.toml  配置模板```
 
 ---
@@ -354,7 +362,7 @@ still-stream/
 ## 开发
 
 ```bash
-python -m pytest -q            # 184 passed
+python -m pytest -q            # 185 passed
 python -m compileall -q src
 bash docker/wsl-test.sh        # WSL/Linux 里构建镜像并冒烟（--down 关闭）
 ```

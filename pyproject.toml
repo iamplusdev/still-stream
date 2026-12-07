@@ -40,7 +40,9 @@ xmd = "stillstream.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-"stillstream.web" = ["ui.html", "ui.css", "ui.js"]
+# 前端：入口 ui.js + 样式；`ui/` 下是 ES module（core / jobs / settings /
+# logs / board），漏一个就是页面白屏，必须一起打进 wheel。
+"stillstream.web" = ["ui.html", "ui.css", "ui.js", "ui/*.js"]
 # 内置设备指纹：sign_py 用 importlib.resources 从包内读，不声明就装不进 wheel，
 # 容器里 `pip install .` 后会在 signer.open() 时报 FileNotFoundError。
 "stillstream.data" = ["*.json"]

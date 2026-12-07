@@ -9,15 +9,29 @@
 - 单专辑和队列两条分支里的 `finish_job`、`--limit` 预算、`on_track`
   回调各写一遍，改一处漏一处。
 
-所以这里只放两件事：**把队列整理到能跑的状态**（`heal_jobs`）和
-**按目标跑一轮**（`run_targets`）。外壳只负责参数解析、线程、日志快照。
+所以这里只放三件事：**把队列整理到能跑的状态**（`heal_jobs`）、
+**按目标跑一轮**（`run_targets`）和**把结局落成任务状态**（`finish_job`）。
+外壳只负责参数解析、线程、日志快照；执行层（`runner`）只负责下集。
+
+最后一条是刻意的边界：`runner` 不再直接写 `job.state`，它给结论
+（`resolve_outcome`），由这里决定什么时候写、写成什么。
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .runner import (MAX_TRIES, RunReport, TrackBudget, finish_job,
-                     run_album, run_queue)
+from .runner import (MAX_TRIES, RunReport, TrackBudget, announce_outcome,
+                     resolve_outcome, run_album, run_queue)
+
+
+def _call(fn, *args) -> None:
+    """回调是旁路：它抛异常不该让下载跟着死。"""
+    if not fn:
+        return
+    try:
+        fn(*args)
+    except Exception:       # noqa: BLE001 - 回调只做展示/通知，不能反向打断
+        pass
 
 
 @dataclass
@@ -93,6 +107,21 @@ class RunOutcome:
         return sum(r.planned for r in self.reports)
 
 
+def finish_job(store, album_id: str, report: RunReport, *, notify=None) -> str:
+    """把一张专辑的结局落库并发推送，返回最终状态。
+
+    `runner.resolve_outcome` 只算「该是什么」，这里才真正写 `job.state`。
+    放在编排层的好处：CLI 的单专辑、CLI 的队列、Web 的队列三条路径共用
+    一次写库，不会各写一遍再写得不一样。
+    """
+    outcome = resolve_outcome(store, album_id, report)
+    store.set_job_state(album_id, outcome.state, note=outcome.note,
+                        title=report.title or None,
+                        folder=report.folder or None)
+    announce_outcome(outcome, report, album_id, notify=notify)
+    return outcome.state
+
+
 def run_targets(cfg, *, store, source, limiter, http, album_id: str | None = None,
                 budget: TrackBudget | None = None,
                 max_tracks: int | None = None,
@@ -102,20 +131,25 @@ def run_targets(cfg, *, store, source, limiter, http, album_id: str | None = Non
                 notify=None, log=print) -> RunOutcome:
     """带 `album_id` 就只跑这张专辑，不带就按入队顺序跑队列。
 
-    两条分支的差异只有「要不要先置 running」「要不要 finish_job」，
+    两条分支的差异只有「要不要先置 running」「要不要写结局」，
     其余参数、回调、预算口径全部一致。
     """
     quality_arg = {"quality": quality} if quality is not None else {}
 
+    def enter(aid: str) -> None:
+        """起一张专辑：置「下载中」，再把书名交给外壳（Web 顶栏要显示）。"""
+        if not dry_run:
+            store.set_job_state(aid, "running", note="")
+        _call(on_album, aid)
+
+    def settle(report: RunReport) -> None:
+        if not dry_run:
+            finish_job(store, report.album_id, report, notify=notify)
+
     if album_id:
         if not dry_run:
             store.add_job(album_id)
-            store.set_job_state(album_id, "running", note="")
-        if on_album:
-            try:
-                on_album(album_id)
-            except Exception:       # noqa: BLE001 - 回调不该影响下载
-                pass
+        enter(album_id)
         limit = budget.left if budget is not None else max_tracks
         if limit == 0:              # 余额已经用完，别为 0 集起一轮
             return RunOutcome([], "本次上限已用完")
@@ -125,7 +159,7 @@ def run_targets(cfg, *, store, source, limiter, http, album_id: str | None = Non
             dry_run=dry_run, sync=sync, on_track=on_track,
             should_stop=should_stop, notify=notify, log=log, **quality_arg)
         if not dry_run:
-            finish_job(store, album_id, report, notify=notify)
+            settle(report)
             if budget is not None:
                 budget.consume(report.planned)
         return RunOutcome([report], report.stopped)
@@ -133,6 +167,7 @@ def run_targets(cfg, *, store, source, limiter, http, album_id: str | None = Non
     queue = run_queue(
         cfg, source=source, store=store, limiter=limiter, http=http,
         staging=staging, library=library, max_tracks=max_tracks, budget=budget,
-        dry_run=dry_run, sync=sync, on_track=on_track, on_album=on_album,
-        should_stop=should_stop, notify=notify, log=log, **quality_arg)
+        dry_run=dry_run, sync=sync, on_track=on_track, on_album=enter,
+        on_finish=settle, should_stop=should_stop, notify=notify, log=log,
+        **quality_arg)
     return RunOutcome(list(queue.albums), queue.stopped)

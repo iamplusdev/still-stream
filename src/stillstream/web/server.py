@@ -24,13 +24,26 @@ from .worker import Worker
 
 UI_FILE = Path(__file__).with_name("ui.html")
 WEB_DIR = Path(__file__).parent
+MODULE_DIR = WEB_DIR / "ui"        # 前端 ES module：core / jobs / settings / logs / board
 
 # 静态资源：URL 路径 → (文件名, Content-Type)。
-# 三个文件一起在启动时读进内存，和 ui.html 同一个节奏：改前端要重启服务。
+# 入口 ui.js 与 ui.css 在这里写死；`ui/` 下的模块启动时扫一遍——新增一个
+# 模块不用回来改这张表，忘了登记的话页面会静默 404、只剩一个空壳。
 ASSETS = {
     "/ui.css": ("ui.css", "text/css; charset=utf-8"),
     "/ui.js": ("ui.js", "application/javascript; charset=utf-8"),
 }
+JS_TYPE = "application/javascript; charset=utf-8"
+
+
+def load_assets() -> dict[str, tuple[bytes, str]]:
+    """把前端文件和所有模块读进内存（进程级缓存，改完要重启服务）。"""
+    out = {path: ((WEB_DIR / name).read_bytes(), ctype)
+           for path, (name, ctype) in ASSETS.items()}
+    if MODULE_DIR.is_dir():
+        for f in sorted(MODULE_DIR.glob("*.js")):
+            out[f"/ui/{f.name}"] = (f.read_bytes(), JS_TYPE)
+    return out
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -187,8 +200,7 @@ def serve(cfg, *, worker: Worker | None = None,
     Handler.api = api
     Handler.token = token
     Handler.ui_bytes = UI_FILE.read_bytes()
-    Handler.assets = {p: ((WEB_DIR / name).read_bytes(), ctype)
-                      for p, (name, ctype) in ASSETS.items()}
+    Handler.assets = load_assets()
 
     httpd = ThreadingHTTPServer((bind_host, bind_port), Handler)
     httpd.daemon_threads = True

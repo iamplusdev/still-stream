@@ -27,14 +27,22 @@ def test_package_data_declares_device_info():
 
 
 def test_package_data_declares_web_assets():
-    """前端拆成三个文件后，任何一个没打进 wheel，容器里的页面就会 404。"""
+    """前端拆成多个文件后，任何一个没打进 wheel，容器里的页面就会 404。"""
     data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     pkg = data["tool"]["setuptools"]["package-data"]
     web = pkg.get("stillstream.web") or []
     for name in ("ui.html", "ui.css", "ui.js"):
         assert name in web, f"package-data 少了 {name}"
+    web_dir = ROOT / "src" / "stillstream" / "web"
     for name in ("ui.html", "ui.css", "ui.js"):
-        assert (ROOT / "src" / "stillstream" / "web" / name).exists()
+        assert (web_dir / name).exists()
+
+    # ES module 目录：一条 "ui/*.js" 要真的覆盖到每个文件
+    modules = sorted((web_dir / "ui").glob("*.js"))
+    assert modules, "ui/ 下应该有前端模块"
+    assert "ui/*.js" in web, "package-data 少了 ui/*.js，模块装不进 wheel"
+    for f in modules:
+        assert (web_dir / "ui" / f.name).stat().st_size > 200
 
 
 def test_builtin_file_actually_exists():

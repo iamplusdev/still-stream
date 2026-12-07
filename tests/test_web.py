@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import urllib.error
 import urllib.request
@@ -496,7 +497,11 @@ def test_delete_keeps_files_outside_library_roots(server):
 
 
 def test_ui_assets_are_served_from_disk(tmp_path):
-    """ui.html 引用的 css/js 必须真的能取到——拆文件后最容易漏的就是这个。"""
+    """ui.html 引用的 css/js 与 `ui/` 下的模块都必须真的能取到。
+
+    拆成 ES module 之后最容易漏的就是这个：入口改好了、某个模块忘了登记，
+    浏览器只报一个 404，页面停在骨架不动。
+    """
     from stillstream.web import server as server_mod
 
     cfg = _config(tmp_path)
@@ -504,8 +509,7 @@ def test_ui_assets_are_served_from_disk(tmp_path):
     Handler.api = Api(worker, config_path=cfg)
     Handler.token = ""
     Handler.ui_bytes = server_mod.UI_FILE.read_bytes()
-    Handler.assets = {p: ((server_mod.WEB_DIR / name).read_bytes(), ctype)
-                      for p, (name, ctype) in server_mod.ASSETS.items()}
+    Handler.assets = server_mod.load_assets()
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{httpd.server_address[1]}"
@@ -514,15 +518,48 @@ def test_ui_assets_are_served_from_disk(tmp_path):
         status, html = client.text("/")
         assert status == 200
         assert "/ui.css" in html and "/ui.js" in html
+        assert 'type="module"' in html          # 模块加载方式变了，别退回成普通脚本
 
         status, css = client.text("/ui.css")
         assert status == 200 and "--accent" in css
 
         status, js = client.text("/ui.js")
-        assert status == 200 and "api/board" in js
+        assert status == 200 and "import" in js
+
+        # 每个模块都得有自己的 URL，且内容非空
+        modules = sorted(server_mod.MODULE_DIR.glob("*.js"))
+        assert len(modules) >= 5               # core/jobs/settings/logs/board
+        for f in modules:
+            status, body = client.text(f"/ui/{f.name}")
+            assert status == 200, f"{f.name} 没被服务出来"
+            assert len(body) > 200, f"{f.name} 内容像是空的"
+
+        status, board = client.text("/ui/board.js")
+        assert status == 200 and "api/board" in board
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_frontend_imports_resolve():
+    """入口与模块之间的相对 import 都要落在真实文件上。
+
+    这是「拆模块」第二类常见故障：改名了但引用没跟上。浏览器报错在控制台，
+    服务端日志一片安静，只能靠这条测试兜住。
+    """
+    from stillstream.web import server as server_mod
+
+    web = server_mod.WEB_DIR
+    entry = (web / "ui.js").read_text(encoding="utf-8")
+    targets = set(re.findall(r'from\s+"\./([^"]+)"', entry))
+    assert targets, "ui.js 应该只是装配入口，靠 import 把模块拉进来"
+    for rel in targets:
+        assert (web / rel).is_file(), f"ui.js 引用了不存在的 {rel}"
+
+    for f in sorted((web / "ui").glob("*.js")):
+        text = f.read_text(encoding="utf-8")
+        for rel in re.findall(r'from\s+"\./([^"]+)"', text):
+            assert (f.parent / rel).is_file(), f"{f.name} 引用了不存在的 {rel}"
 
 
 def test_token_required(tmp_path):

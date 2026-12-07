@@ -94,7 +94,7 @@ else
     docker build "${ARGS[@]}" "$ROOT"
 
     if [ "$SMOKE" = "1" ]; then
-        echo "==> 冒烟：起容器 -> /api/health -> /ui.css /ui.js"
+        echo "==> 冒烟：起容器 -> /api/health -> /ui.css /ui.js + /ui/*.js 模块"
         NAME="still-stream-smoke"
         PORT="${STILLSTREAM_SMOKE_PORT:-18766}"
         docker rm -f "$NAME" >/dev/null 2>&1 || true
@@ -116,8 +116,10 @@ else
             docker rm -f "$NAME" >/dev/null 2>&1 || true
             exit 1
         fi
-        # 前端三件套被打进包里没有，这一步最能暴露
-        for path in / /ui.css /ui.js; do
+        # 前端文件被打进包里没有，这一步最能暴露。模块也要逐个验：
+        # 入口 200 而 `ui/core.js` 404 的话，页面会停在骨架不动。
+        for path in / /ui.css /ui.js /ui/core.js /ui/jobs.js /ui/settings.js \
+                    /ui/logs.js /ui/board.js; do
             code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT$path")"
             echo "    $path -> $code"
             [ "$code" = "200" ] || { echo "[失败] $path 不是 200" >&2; docker rm -f "$NAME" >/dev/null 2>&1; exit 1; }

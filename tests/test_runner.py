@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from stillstream import runner
+from stillstream import pipeline, runner
 from stillstream.config import Config
 from stillstream.domain.models import (Album, AlbumMeta, AlbumTrack, PlayUrl,
                                        Track)
@@ -244,7 +244,7 @@ def test_finish_job_pushes_album_done(tmp_path):
     notify = _recorder()
 
     report = runner.RunReport(album_id="a1", title="三体", done=2, elapsed=65)
-    assert runner.finish_job(store, "a1", report, notify=notify) == "done"
+    assert pipeline.finish_job(store, "a1", report, notify=notify) == "done"
 
     event, title, content, fields = notify.calls[-1]
     assert event == "album_done"
@@ -264,14 +264,14 @@ def test_finish_job_pushes_failure_and_pause(tmp_path):
 
     report = runner.RunReport(album_id="a1", title="三体", done=1, failed=1,
                               failures=[("t2", "所有档位均下载失败")])
-    assert runner.finish_job(store, "a1", report, notify=notify) == "failed"
+    assert pipeline.finish_job(store, "a1", report, notify=notify) == "failed"
     event, title, content, _ = notify.calls[-1]
     assert event == "album_failed"
     assert "1 集" in title and "所有档位均下载失败" in content
 
     # 用户暂停是另一类结局，不该被当成失败
     paused = runner.RunReport(album_id="a1", title="三体", stopped="用户暂停")
-    assert runner.finish_job(store, "a1", paused, notify=notify) == "paused"
+    assert pipeline.finish_job(store, "a1", paused, notify=notify) == "paused"
     assert notify.calls[-1][0] == "paused"
     store.close()
 

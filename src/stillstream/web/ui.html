@@ -366,8 +366,9 @@
 
 <div id="toast"></div>
 <div id="modalRoot"></div>
-<!-- 页面结构。样式在 ui.css、脚本在 ui.js，三者由 server.py 分别回；
-     改完都要重启服务（ui 是进程级缓存，Ctrl+F5 刷不出来）。 -->
-<script src="/ui.js" defer></script>
+<!-- 页面结构。样式在 ui.css，脚本以 ui.js 为入口、按 ES module 拆在
+     ui/ 下（core / jobs / settings / logs / board），由 server.py 直接回，
+     没有打包步骤。改完都要重启服务（前端是进程级缓存，Ctrl+F5 刷不出来）。 -->
+<script type="module" src="/ui.js"></script>
 </body>
 </html>

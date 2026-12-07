@@ -11,6 +11,10 @@
 2. **尺寸校验**。接口报的 fileSize 和实际字节数对不上（>5%）就丢掉重试下一个
    档位——CDN 偶尔返回错误体或截断流，这种文件混进媒体库最难查。
 3. **中途可以停**。每次 mark 都 commit，Ctrl-C 或熔断退出后重跑只补缺失。
+
+分层边界：这里只管「集」这一级（pending→done/failed/forbidden），**不写任务
+级状态机**——`run_queue` 起一张专辑、跑完一张专辑，都只是回调
+（`on_album` / `on_finish`），该把 `job.state` 写成什么由 `pipeline` 决定。
 """
 from __future__ import annotations
 
@@ -49,6 +53,16 @@ class RunReport:
     @property
     def ok(self) -> bool:
         return not self.stopped
+
+
+@dataclass
+class Outcome:
+    """跑完一张专辑之后应该落成什么状态（还没落库）。"""
+
+    state: str
+    note: str
+    counts: dict
+    left: int
 
 
 def _fmt_dur(sec: float) -> str:
@@ -440,9 +454,8 @@ class QueueReport:
         return sum(r.elapsed for r in self.albums)
 
 
-def finish_job(store, album_id: str, report: RunReport, *,
-               dry_run: bool = False, notify=None) -> str:
-    """把一次运行的结果落成任务状态，返回最终状态。
+def resolve_outcome(store, album_id: str, report: RunReport) -> "Outcome":
+    """算这张专辑跑完之后的结局，**不落库**。
 
     四种结局：
     - `done`    全下完了
@@ -450,12 +463,10 @@ def finish_job(store, album_id: str, report: RunReport, *,
     - `failed`  有失败集等着重试，不会在循环里自动空转，要 `stillstream resume`
     - `paused`  用户主动暂停
 
-    也是**唯一**的「专辑级结局」出口，所以推送（完成/失败/暂停）挂在这里，
-    免得每个调用点各写一遍、还写得不一样。
+    落库归编排层（`pipeline.run_targets`）：执行层只该知道自己跑出了什么结果，
+    不该决定「任务表里那一行该写成什么」。这样 Web 与 CLI 的结局口径也只有
+    一处，不会各自写一遍又写得不一样。
     """
-    if dry_run:
-        return ""
-
     counts = store.counts(album_id)
     left = counts["pending"] + counts["failed"]
     if report.stopped == "用户暂停":
@@ -472,32 +483,38 @@ def finish_job(store, album_id: str, report: RunReport, *,
         state, note = "failed", f"剩余 {left} 集待重试"
     else:
         state, note = "done", ""
+    return Outcome(state=state, note=note, counts=counts, left=left)
 
-    store.set_job_state(album_id, state, note=note,
-                        title=report.title or None,
-                        folder=report.folder or None)
 
+def announce_outcome(outcome: "Outcome", report: RunReport, album_id: str,
+                     notify=None) -> None:
+    """按结局发推送（完成 / 失败 / 暂停）。
+
+    挂在「结局已经落库」之后：通知里说的就是库里现在的样子，不会出现
+    推送说完成、任务列表还写着下载中的错位。
+    """
+    counts = outcome.counts
+    left = outcome.left
     album = report.title or album_id
     total = sum(counts.values())
     common = dict(album=report.title or album_id, album_id=album_id,
                   total=total, done=counts["done"], left=left,
                   failed=counts["failed"], forbidden=counts["forbidden"],
                   elapsed=_fmt_dur(report.elapsed))
-    if state == "done":
+    if outcome.state == "done":
         extra = (f"（其中 {counts['forbidden']} 集会员专享，跳过）"
                  if counts["forbidden"] else "")
         _emit(notify, "album_done", f"《{album}》下载完成",
               f"全部 {total} 集已入库，本次新增 {report.done} 集，"
               f"耗时 {_fmt_dur(report.elapsed)}{extra}。", **common)
-    elif state == "failed":
+    elif outcome.state == "failed":
         why = f"首个失败：{report.failures[0][1][:80]}" if report.failures else ""
         _emit(notify, "album_failed", f"《{album}》有 {left} 集没下成功",
               f"本次失败 {report.failed} 集，共 {total} 集。"
               f"下次点「开始下载」会继续重试。{why}", **common)
-    elif state == "paused":
+    elif outcome.state == "paused":
         _emit(notify, "paused", f"《{album}》已暂停",
               f"剩 {left} 集没下，点「开始下载」接着下。", **common)
-    return state
 
 
 def run_queue(cfg, *, source, store: Store, limiter: RateLimiter, http,
@@ -510,6 +527,7 @@ def run_queue(cfg, *, source, store: Store, limiter: RateLimiter, http,
               sync: bool = True,
               on_track=None,
               on_album=None,
+              on_finish=None,
               should_stop=None,
               notify=None,
               log=print) -> QueueReport:
@@ -520,6 +538,10 @@ def run_queue(cfg, *, source, store: Store, limiter: RateLimiter, http,
 
     `budget` 是本次运行的全局集数余额；给了它就以它为准，`max_tracks`
     退化成「单张专辑最多几集」的旧语义（仅命令行 --limit 单专辑路径用）。
+
+    `on_album(album_id)` / `on_finish(report)` 是两个交接点：起一张专辑之前、
+    一张专辑跑完之后。**任务级状态由调用方落库**（编排层在 `pipeline`），
+    这样执行层不用知道「running / pending / failed」该在什么时候写。
     """
     queue = QueueReport()
 
@@ -545,8 +567,6 @@ def run_queue(cfg, *, source, store: Store, limiter: RateLimiter, http,
 
         album_id = job["album_id"]
         seen.add(album_id)
-        if not dry_run:
-            store.set_job_state(album_id, "running", note="")
         if on_album:
             try:
                 on_album(album_id)
@@ -569,16 +589,21 @@ def run_queue(cfg, *, source, store: Store, limiter: RateLimiter, http,
             # 也占用了配额和请求，算成没花掉就会超上限。
             budget.consume(report.planned)
 
+        # 停止与正常结束都算一次结局：先把结果交出去（落库 + 推送），
+        # 再决定要不要继续。
+        if on_finish and not dry_run:
+            try:
+                on_finish(report)
+            except Exception:       # noqa: BLE001
+                pass
+
         if report.stopped:
             queue.stopped = report.stopped
-            finish_job(store, album_id, report, notify=notify)
             log(f"[stop] {report.stopped}")
             break
 
         if dry_run:
             continue
-
-        finish_job(store, album_id, report, notify=notify)
 
     return queue
 
