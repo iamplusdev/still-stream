@@ -151,4 +151,4 @@ fi
 echo
 echo "完成：$REPO:$VERSION"
 echo "  拉取  docker pull $REPO:$VERSION"
-echo "  页面  https://hub.docker.com/r/${REPO#*/}"
+echo "  页面  https://hub.docker.com/r/$REPO"
