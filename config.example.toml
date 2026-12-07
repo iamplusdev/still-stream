@@ -1,0 +1,93 @@
+# 运行参数示例：复制为 config.toml 后修改
+# 优先级：环境变量 > config.toml > 内置默认
+
+[cookie]
+# 登录态。二选一：
+#   value —— 直接粘完整 Cookie 字符串（浏览器 F12 → document.cookie）
+#   file  —— 从文件读取同样的字符串
+value = ""
+file = ""
+
+[quality]
+# high / standard / low
+#   免费集：playPathDto 的明文地址里挑（playPathHq = MP3_128 为最高档）
+#   付费集：baseInfo 的 playUrlList 里按「码率, 编码」排序挑
+#           type 有两种写法，都要认：M4A_128（编码_码率）与 128KMP3（码率+编码）
+prefer = "high"
+# 付费集请求 baseInfo 时的 trackQualityLevel。
+# 实测结论：这是「申请档位」而不是「筛选档位」，服务端只返回账号已授权的档位。
+#   level 0/1 → 部分专辑拿不到 M4A_128；level 2/3 → 能拿到（两档返回一致）
+#   有些专辑任何 level 都没有 AAC 版，上限就是 128k MP3（128KMP3）
+# 所以默认 3：上限只高不低。若个专辑 level=3 报 ret≠0，再退到 2。
+level = 3
+
+[net]
+# 无 curl_cffi 时自动退回 requests（TLS 指纹会差一些，更容易被风控）
+impersonate = "chrome146"
+timeout = 30
+
+[sign]
+# 付费集 baseInfo 需要的设备指纹；不填则用内置模板（Chrome/Windows）
+device_info = ""
+
+[rate]
+# 每小时最多下载多少**集**（不是 HTTP 请求数）。
+# 一集大约 3 个请求（track/quality + baseInfo + 音频流），所以 300 集/h ≈ 900 请求/h。
+# 平台判定的封控线约 400 集/h，这里主动压到 300。
+per_hour = 300
+# 曲间随机间隔（秒）。固定间隔的流量特征太整齐，随机一点更像人。
+# 9~16s 均值 12.5s ≈ 288 集/h，本身就接近 per_hour 的闸值，两层都生效。
+gap_min = 9
+gap_max = 16
+# 同一专辑的章节列表最多多久刷新一次（分钟）。容器 loop 每半小时跑一轮，
+# 每次都重拉 2632 集的列表就是 89 个请求，一天白烧 4000+ 次；0 = 每次都刷
+sync_minutes = 60
+
+[risk]
+# 命中风控后暂停多久（分钟），在区间内随机，避免每次都在同一时刻恢复。
+cooldown_min = 60
+cooldown_max = 75
+# 连续命中几次就熔断本轮（保存进度退出，而不是硬撑）。
+max_streak = 3
+
+[paths]
+# 数据目录：任务库、cookie 缓存等
+data_dir = "~/.still-stream"
+# 归档输出目录（M3 使用）
+library_dir = ""
+# 原始落盘目录（M2 使用）
+staging_dir = ""
+
+[web]
+# Web 控制台。Windows 版只监听本机；容器里由 entrypoint 传 --host 0.0.0.0。
+host = "127.0.0.1"
+port = 8765
+# 暴露到局域网（NAS）时建议设一个口令，浏览器打开 http://NAS:8765/?token=你的口令
+token = ""
+# 队列里有待下任务时自动开始下一轮（长期挂 NAS 的核心开关）
+auto_start = true
+# 自动模式下两次检查队列的间隔（秒）
+idle_seconds = 300
+
+[notify]
+# 消息推送：一条消息 = 往 url POST 一次 body。
+# 任何「POST 一段 JSON」的服务都能接（自建机器人 / Bark / Server酱 / ntfy / 飞书）。
+enabled = false
+# 地址必须以 http:// 或 https:// 开头。内网地址不走系统代理。
+url = ""
+# 超时（秒）。发不出去就放弃这一条，不会拖住下载；也不重试。
+timeout = 8
+# 模板：以 { 或 [ 开头按 JSON 处理（逐字段替换占位符，转义交给 JSON 序列化）。
+# 占位符：{t} 标题 {log} 正文 {level} info/warning/error {event} 事件名
+#         {album} {album_id} {done} {total} {left} {failed} {forbidden}
+#         {cooldown} {elapsed} {time}
+# 例：
+#   {"channel": "123", "secret": "xxx", "type": "text",
+#    "title": "{t}", "level": "{level}", "content": "{log}"}
+body = '{"title": "{t}", "content": "{log}", "level": "{level}"}'
+# 推送时机：勾哪个发哪个。完成/失败/风控默认开，暂停和开始默认关（那是自己的操作）。
+on_done = true
+on_failed = true
+on_risk = true
+on_paused = false
+on_start = false

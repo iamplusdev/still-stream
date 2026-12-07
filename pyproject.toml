@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "still-stream"
+version = "0.2.0"
+description = "静流 · 喜马拉雅 PC 通道批量下载与归档（Stillstream）"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "AGPL-3.0-only" }
+keywords = ["ximalaya", "audiobook", "downloader", "archive", "ting-reader"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: GNU Affero General Public License v3",
+    "Operating System :: OS Independent",
+    "Topic :: Multimedia :: Sound/Audio",
+]
+dependencies = [
+    "requests>=2.31",
+    "pycryptodome>=3.20",
+    "mutagen>=1.47",
+]
+
+[project.optional-dependencies]
+tls = ["curl_cffi>=0.7"]
+dev = ["pytest>=8"]
+
+[project.urls]
+Homepage = "https://github.com/iamplusdev/still-stream"
+Repository = "https://github.com/iamplusdev/still-stream.git"
+Issues = "https://github.com/iamplusdev/still-stream/issues"
+
+[project.scripts]
+stillstream = "stillstream.cli:main"
+# 改名前的命令名，留作兼容：老脚本、老笔记里写的 xmd 仍然能跑。
+xmd = "stillstream.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"stillstream.web" = ["ui.html", "ui.css", "ui.js"]
+# 内置设备指纹：sign_py 用 importlib.resources 从包内读，不声明就装不进 wheel，
+# 容器里 `pip install .` 后会在 signer.open() 时报 FileNotFoundError。
+"stillstream.data" = ["*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

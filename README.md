@@ -1,0 +1,304 @@
+# 喜马拉雅 · 静流下载器（Stillstream）
+
+> **慢一点，一集不落。**
+>
+> 把一个喜马拉雅专辑，慢慢搬进你自己的书库。
+
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0--only-blue)](LICENSE)
+![Python](https://img.shields.io/badge/python-%3E%3D3.10-3776ab)
+
+静流是一个**个人自用**的喜马拉雅下载与归档工具：走 PC 桌面端通道，按码率挑最高音质，
+按你自己的节奏慢慢下（默认 300 集/小时），撞到风控就停，下完自动整理成
+「书名 - 作者 ／ 演播/0001 标题.m4a」——带标签、带封面，媒体库软件直接扫得动。
+
+它有两个外壳，同一个内核：
+
+| | Windows | Docker（NAS / 服务器） |
+|---|---|---|
+| 启动 | 双击 `stillstream-web.cmd` | `docker compose up -d` |
+| 界面 | 自动打开 `http://127.0.0.1:8765` | 浏览器开 `http://<NAS-IP>:8765` |
+| 监听 | 仅本机 | `0.0.0.0`，建议配访问口令 |
+| 适合 | 试音质、下一两本就听 | 挂机慢慢下完几百集 |
+
+两边用的是**同一个任务库**：Windows 上下了一半，把 `data/` 和媒体库搬到 NAS，
+接着下不会重来。
+
+---
+
+## 为什么叫「静流」
+
+这个项目最花心思的地方不是「能下」，而是**克制**：只走 PC 通道、按码率排序而不是取
+服务端返回的第一个、每小时限 300 集、撞风控冷却 60~75 分钟、连续 3 次直接熔断。
+不抢带宽、不和风控硬碰，像水一样慢慢流，最后沉成一座书库。
+
+英文 **Stillstream** 把 still water 和 stream 叠在一起——它本来也是一条
+`play → audio → 文件` 的流式管道。
+
+---
+
+## 项目参考与致谢
+
+静流不是任何一个上游的 fork，而是**按模块取货**：接口口径、解密、签名搬过来，
+归档层、限速器、任务库、控制台是自己写的。原料来自这三个地方：
+
+| 来源 | 取用了什么 | 许可 |
+|---|---|---|
+| [844704781/ximalaya_downloader](https://github.com/844704781/ximalaya_downloader) | 章节列表接口口径（`mobile/v1/album/track`）、错误码语义（`999` / `1001` / `924` / `403`）、双通道降级经验、两年多的对抗实测结论 | AGPL-3.0 |
+| [aLIEz233/Ximalaya-Downloader-Next](https://github.com/aLIEz233/Ximalaya-Downloader-Next) | 纯 Python 的 `py_sign`（数划算 hdaa 上报换 `cadd&&sid`）、`decoder`（置换表 / 双轮 XOR / AES 密钥）、按「码率 → 编码」排序的选质算法、`.part` Range 续传与原子落盘思路 | AGPL-3.0 |
+| **Ting Reader** | 媒体库目录与命名约定（`书名 - 作者 ／ 演播`、`001-150/` 区间子目录等），按官方 FAQ 逐条实现 | 约定，非代码 |
+
+两者强项几乎不重叠：JS 版有两年对抗积累但缺归档质量，Python 版分层干净、
+纯 Python 签名免浏览器但标注 WIP。所以取货比 fork 任何一个都便宜——
+真正需要新写的只有**归档层 + 限速器 + 调度 + 控制台**。
+
+> **许可**：因为移植了 AGPL-3.0 的签名与解码实现，本仓库也是
+> **AGPL-3.0-only**（见 [LICENSE](LICENSE)）。个人自用无影响；若部署成对他人
+> 提供服务的网站，必须向使用者提供完整源码。
+
+---
+
+## 相对两个上游，新增了什么
+
+### 1. 归档层（两个上游都没有）
+
+- **命名清洗**：按括号分段去掉运营尾巴（`（网剧-《进击的叶辰》正在热播！！！）`），
+  混着正文时只删推广那几段；标题里重复的书名编号（`上门龙婿001`）也去掉。
+- **编号位宽跟着总集数走**：2632 集用 `0001`…`2632`，分组目录同步 `0001-0150/`。
+  固定三位的话 `1000` 会被字典序排到 `999` 前面——2632 集不用手工改名。
+- **标签 + 封面**：MP4 原子 / ID3v2.4，写标题、专辑、艺术家、音轨号、流派、
+  回溯注释 `ximalaya:<albumId>/<trackId>`，内嵌封面并存 `cover.jpg`。
+- **按真实容器改后缀**：上游按 `Content-Type` 猜后缀，会把 MP3 存成 `.mpeg`、
+  MP4 存成 `.mp4`；这里用 `mutagen` 嗅探真实格式——纯 Python，NAS 上不用装 ffmpeg。
+- **`renumber`**：命名规则改了、或从别的工具搬来一堆文件，只改名不重下。
+
+### 2. 限速与风控
+
+三层闸串联，每层都可能让请求先等一等：
+
+1. **配额**：滑动一小时窗口，满 `per_hour`（默认 300 集）就睡到最早那笔滑出窗口；
+2. **抖动**：曲间 9~16s 随机，均值 12.5s ≈ 288 集/h——固定间隔的流量特征太整齐；
+3. **冷却**：命中风控整批停 60~75 分钟（区间内随机，避免每次都在同一秒回来）。
+
+连续 3 次命中就**熔断本轮**，存好进度退出，不硬撑；中间成功一次即清零。
+另外章节列表按 `sync_minutes`（默认 60 分钟）节流——2632 集的列表要 89 次请求，
+每半小时重拉一次就是白烧配额。
+
+> 上游 JS 版的 `-s` 是「0.5~5s/曲」，均值 2.75s ≈ **1300 曲/h**，而它自己
+> README 写的封控线是 400/h。「开了慢速还是被风控」不是运气问题。
+
+### 3. 队列与任务状态机
+
+- 多专辑队列，按入队顺序串行跑（并发会混淆风控信号，也分不清是哪本专辑惹的）；
+- `running / pending / paused / failed / done` 状态落 SQLite，**每集落地后才写库**，
+  不会出现「库里说完成、磁盘上没有」；
+- **状态自愈**：进程被杀后残留的 `running` 会在下次启动时接回 `pending`；
+  暂停的任务在「开始下载」时恢复；失败章节按 `tries` 上限重试，撞满的不再重锤；
+- 暂停/继续/停止可作用于**整条队列**，也可以对单个任务操作；
+- `--limit N` 是**整轮共享的预算**（跨专辑递减），不是每张专辑都给 N 集。
+
+### 4. Web 控制台
+
+- **先识别、再入队**：粘贴专辑 ID 或链接，先显示标题、封面、集数、音频总量、
+  预计下载时长；确认无误再点「加入队列」。批量粘贴支持多个，一次识别成卡片。
+- 队列区块自带开始/暂停/停止与本次上限，控制的就是下面这一列任务。
+- 任务卡显示进度条、已下/总集数、预计剩余时间，失败可一键重试。
+- 设置页改完即写 `config.toml`（保留原行尾），日志页实时增量拉取。
+- 轮询走单接口 `/api/board` 并带 `rev` 指纹，数据没变只回「没变」；
+  任务列表按 `albumId` 复用节点，不整块重画。
+
+### 5. 消息推送
+
+一条消息 = 往 URL POST 一次 body，任何「POST 一段 JSON」的服务都能接
+（自建机器人 / Bark / Server酱 / ntfy / 飞书）。模板支持占位符
+`{t}` `{log}` `{level}` `{event}` `{album}` `{done}` `{total}` `{left}` `{failed}`
+`{forbidden}` `{cooldown}` `{elapsed}` `{time}`，发送失败只丢这一条，不拖住下载。
+
+### 6. 纯 Python，不需要 Node 和浏览器
+
+签名（付费集 `baseInfo` 要真实设备指纹）在本地用 Python 生成，不依赖 Chrome
+Profile、也不需要 Node sidecar。整个项目只用标准库 + `requests` / `pycryptodome` /
+`mutagen`，可选 `curl_cffi` 拿真实 TLS 指纹。
+
+---
+
+## 安装
+
+**Windows（免安装 Python 包）**
+
+```bat
+python -m pip install -e .
+```
+
+然后双击 `stillstream-web.cmd`（控制台）或 `stillstream.cmd`（命令行）。
+两个 `.cmd` 会优先用安装时记录的 Python 解释器，PATH 上没有 `python` 也能跑。
+
+**Linux / macOS**
+
+```bash
+python3 -m pip install -e ".[tls]"    # 装 curl_cffi 拿真实 TLS 指纹
+stillstream doctor                   # 自检：Cookie、登录态、传输指纹、签名
+```
+
+**Docker（NAS 长期跑）**
+
+```bash
+mkdir -p config data library
+cp config.example.toml config/config.toml     # 填 [cookie] value
+docker compose up -d --build
+# 浏览器打开 http://<NAS-IP>:8765
+```
+
+---
+
+## 快速开始
+
+```bash
+stillstream doctor                 # 1. 先自检：Cookie 有没有、登录态对不对
+stillstream probe 836788992        # 2. 标定音质：这集到底能给到哪一档
+stillstream add 33476331           # 3. 加入队列（可一次给多个 ID）
+stillstream run                    # 4. 按队列顺序慢慢下
+```
+
+想先试水就别省 `--limit`：
+
+```bash
+stillstream run 33476331 --limit 3 --dry-run   # 只看计划和落盘路径
+stillstream run 33476331 --limit 3             # 真下 3 集，看看风控反应
+```
+
+中断了直接重跑同一条命令，**已完成的不会重下**。`Ctrl-C` 也安全。
+
+---
+
+## 命令一览
+
+| 命令 | 作用 |
+|---|---|
+| `doctor` | 自检配置与链路（`--sign` 顺带测一次签名上报） |
+| `probe <trackId>` | 列出某集全部可用音质档位（`--levels 0,1,2,3` 标定付费档位） |
+| `fetch <trackId>` | 下载单集，验证音质/链路（`--dry-run` 只列地址） |
+| `album <albumId>` | 列出专辑章节与元信息 |
+| `add <albumId…>` | 加入下载队列（`--no-fetch` 不查元信息） |
+| `jobs` | 查看任务队列与进度（`--json`） |
+| `run [albumId]` | 给专辑下这一张；不给则跑完整个队列 |
+| `pause` / `resume` | 暂停 / 恢复（可按专辑，也可整队） |
+| `rm <albumId>` | 删除任务（`--with-files` 连文件一起删） |
+| `renumber <albumId>` | 按当前规则重排编号（只改名，不重下） |
+| `archive <albumId>` | 归档进媒体库：搬位 + 改名 + 标签 + 封面（`--retag` 重写标签） |
+| `web` | 启动浏览器控制台（`--host` `--port` `--open` `--no-autostart`） |
+
+常用 `run` 参数：
+
+| 参数 | 作用 |
+|---|---|
+| `--limit N` | 本次总共最多处理 N 集（队列模式下跨专辑共享） |
+| `--per-hour N` | 每小时**集数**上限，默认 300 |
+| `--gap 9,16` | 曲间随机间隔秒 |
+| `--staging PATH` | 原始落盘目录，默认 `data_dir/staging` |
+| `--library PATH` | 直接下进媒体库并写标签 |
+| `--no-sync` | 用任务库缓存，跳过章节列表刷新 |
+| `--requeue` | 把失败章节重新排队（清零重试次数） |
+
+---
+
+## 命名与归档
+
+```
+媒体库/上门龙婿 - 经致听书/0001-0150/0001 上门龙婿片花（欢乐集结）.m4a
+媒体库/上门龙婿 - 经致听书/0001-0150/0002 受尽屈辱.m4a
+```
+
+| 情况 | 文件夹名 |
+|---|---|
+| 作者 + 演播都有 | `书名 - 作者 ／ 演播` |
+| 只有作者 | `书名 - 作者` |
+| **只有演播** | `书名 - 演播名`（Ting FAQ 说「只有一个人名时默认存为作者」，所以不加「演播」二字） |
+| 都没有 | `书名` |
+
+- `书名 | 附加说明` 里竖线后的内容丢弃；
+- 超过 150 集自动进 `0001-0150/` 区间子目录，扫描时合并成同一本书；
+- 文件名按剩余路径空间动态截断，保证 Windows 下不撞 260 字符上限。
+
+写入的标签：标题=清洗后章节名，专辑=书名，艺术家/专辑艺术家=作者（缺则演播），
+音轨=`序号/总集数`，流派=喜马拉雅分类，注释=`ximalaya:<albumId>/<trackId>`，
+封面=内嵌 + `cover.jpg`。
+
+---
+
+## 配置
+
+复制 `config.example.toml` 为 `config.toml`。优先级：**命令行 > 环境变量 > config.toml > 内置默认**。
+
+| 段 | 关键项 |
+|---|---|
+| `[cookie]` | `value` 直接粘 Cookie，或 `file` 指向文件 |
+| `[quality]` | `prefer` = high/standard/low；`level` 付费档位申请值（默认 3） |
+| `[net]` | `impersonate`（默认 `chrome146`）、`timeout` |
+| `[sign]` | `device_info` 自定义设备指纹，不填用内置模板 |
+| `[rate]` | `per_hour` 300、`gap_min/max` 9/16、`sync_minutes` 60 |
+| `[risk]` | `cooldown_min/max` 60/75、`max_streak` 3 |
+| `[paths]` | `data_dir`（`~/.still-stream`）、`library_dir`、`staging_dir` |
+| `[web]` | `host` `port` `token` `auto_start` `idle_seconds` |
+| `[notify]` | `enabled` `url` `body` 模板与各事件开关 |
+
+环境变量同名加前缀：`STILLSTREAM_COOKIE`、`STILLSTREAM_WEB_PORT`、
+`STILLSTREAM_DATA_DIR`、`STILLSTREAM_CONFIG`……
+
+---
+
+## 项目结构
+
+```
+still-stream/
+├── src/stillstream/
+│   ├── cli.py           命令行入口（14 个子命令）
+│   ├── config.py        配置加载 + 环境变量兼容层
+│   ├── pipeline.py      CLI / Web 共用的编排（heal_jobs / run_targets）
+│   ├── runner.py        专辑循环、限速、风控熔断、TrackBudget
+│   ├── store.py         任务库（SQLite 状态机）
+│   ├── archive.py       标签、封面、后缀纠正
+│   ├── naming.py        书名/作者/演播解析、位宽、路径截断
+│   ├── ratelimit.py     三层闸
+│   ├── notify.py        Webhook 模板推送
+│   ├── adapters/        PC 通道、签名、解密、曲目列表
+│   ├── domain/          模型与选质
+│   └── web/             Web 控制台（ui.html / ui.css / ui.js + 线程与 API）
+├── docker/              Dockerfile、entrypoint、wsl-test.sh
+├── tests/               179 条测试（含真实录音样本的标识向量）
+└── docs/                设计规格（设计-静流.md）与早期方案稿
+```
+
+---
+
+## 从 `xmd-archive` 升级
+
+改名只改了展示层，**正在用的数据不会丢**：
+
+| 旧 | 新 | 兼容方式 |
+|---|---|---|
+| 命令 `xmd` | `stillstream` | 两个入口都装着，`xmd` 保留 |
+| 配置目录 `~/.xmd-archive` | `~/.still-stream` | 老目录存在就继续用它 |
+| `XMD_*` 环境变量 | `STILLSTREAM_*` | 新名优先，旧名回落 |
+| 头 `X-Xmd-Token` | `X-Stillstream-Token` | 两个都认 |
+| 镜像 `xmd-archive` | `still-stream` | 重建镜像即可 |
+
+浏览器里存的登录口令与主题偏好也会自动从旧键迁过来。
+
+---
+
+## 开发
+
+```bash
+python -m pytest -q            # 179 passed
+python -m compileall -q src
+bash docker/wsl-test.sh        # WSL/Linux 里构建镜像并冒烟（--down 关闭）
+```
+
+---
+
+## 合规与免责
+
+- 只下载**自己账号有权限**的内容，仅限个人离线收听；
+- 不绕过付费墙、不再分发、不商用；
+- 限速不是「技术手段」，是基本的体面——对方服务器和你的账号都受益；
+- 接口与签名随时可能变，本项目不保证长期可用；失效时请以 `doctor` 输出为准排查。

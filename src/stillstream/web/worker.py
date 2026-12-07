@@ -1,0 +1,459 @@
+# -*- coding: utf-8 -*-
+"""Web 形态的后台下载器。
+
+一个进程里只有**一个** worker 线程在下载——这不是省事，是必要条件：
+并发下载会同时吃掉多份配额，风控信号也会混在一起，分不清是哪本专辑触发的。
+
+Web 请求线程只读状态和写「暂停/开始」这类标志，碰不到下载逻辑：
+
+    HTTP 线程 ──快照读──> Worker._state
+              ──置位───> _stop_evt / _paused / job.state='paused'
+
+「暂停」走的是任务库状态（和命令行 `stillstream pause` 同一条路径），所以浏览器关掉
+也不影响；「停止」额外置 `_stop_evt`，让 autopilot 不再开下一轮。
+"""
+from __future__ import annotations
+
+import threading
+import time
+from collections import deque
+from pathlib import Path
+
+from ..adapters.source_pc import PcSource
+from ..config import config_write_path, load_config
+from ..errors import AuthError, XmdError
+from ..net import HttpClient
+from ..pipeline import RunOutcome, heal_jobs, run_targets
+from ..ratelimit import RateLimiter
+from ..naming import safe_name
+from ..notify import Notifier
+from ..runner import MAX_TRIES, TrackBudget
+from ..store import Store
+
+
+class Worker:
+    """后台下载线程 + 可读状态。整个进程只实例化一个。"""
+
+    def __init__(self, config_path: str | Path | None = None,
+                 log_limit: int = 600,
+                 default_autopilot: bool | None = None):
+        self.config_path = (str(config_path) if config_path
+                            else str(config_write_path()))
+        # CLI 的 --no-autostart 要能压过 config，而不是改用户的配置文件
+        self._autopilot_default = default_autopilot
+        self._lock = threading.RLock()
+        self._stop_evt = threading.Event()   # 停止（不再自动开下一轮）
+        self._wake = threading.Event()       # 唤醒自动模式的等待
+        self._paused = False
+        self._thread: threading.Thread | None = None
+        self._logs: deque[tuple[int, float, str]] = deque(maxlen=log_limit)
+        self._seq = 0
+        self._autopilot = False
+        self._mode = "single"                # single | queue
+        self._album_id = ""
+        self._started_at = 0.0
+        self._total_started = 0.0
+        self._tally = {"done": 0, "skipped": 0, "failed": 0, "forbidden": 0}
+        self._current = {"album_id": "", "album_title": "", "index": 0,
+                         "track_title": "", "pos": 0, "total": 0}
+        self._limiter: RateLimiter | None = None
+        self._limiter_key: tuple | None = None
+        self._budget: TrackBudget | None = None
+        self._http: HttpClient | None = None
+        self._last = ""
+
+    # ---- 日志 ----
+    def log(self, message: str) -> None:
+        text = str(message).rstrip()
+        if not text:
+            return
+        with self._lock:
+            self._seq += 1
+            self._logs.append((self._seq, time.time(), text))
+            self._last = text
+        # 同时写 stdout：docker logs 里也要能看到，排查问题不能只靠网页
+        print(text, flush=True)
+
+    def logs_since(self, seq: int) -> tuple[list[dict], int]:
+        with self._lock:
+            rows = [{"seq": s, "ts": t, "text": m}
+                    for s, t, m in self._logs if s > int(seq)]
+            return rows, self._seq
+
+    @property
+    def log_seq(self) -> int:
+        """当前日志序号，给「数据变没变」的指纹用。"""
+        with self._lock:
+            return self._seq
+
+    # ---- 状态 ----
+    @property
+    def running(self) -> bool:
+        return bool(self._thread and self._thread.is_alive())
+
+    def status(self) -> dict:
+        with self._lock:
+            limiter = self._limiter
+            budget = self._budget
+            snapshot = {
+                "running": self.running,
+                "paused": self._paused,
+                "autopilot": self._autopilot,
+                "mode": self._mode,
+                "current": dict(self._current),
+                "tally": dict(self._tally),
+                "started_at": self._started_at,
+                "last": self._last,
+                "http_calls": getattr(self._http, "request_count", 0),
+            }
+        stats = limiter.stats() if limiter else None
+        snapshot["quota"] = stats
+        snapshot["budget"] = budget.brief() if budget else None
+        return snapshot
+
+    # ---- 控制 ----
+    def start(self, album_id: str | None = None, limit: int | None = None,
+              *, autopilot: bool | None = None) -> tuple[bool, str]:
+        if self.running:
+            if not self._paused:
+                return False, "已经在跑了"
+            # 自动模式（容器）下线程还活着，只是停在暂停分支：唤醒它继续
+            self._paused = False
+            self._wake.set()
+            stale, resumed, retried = self._prepare_queue()
+            self.log("[pause] 已继续。")
+            return True, _with_extra("已继续", stale, resumed, retried)
+        stale, resumed, retried = self._prepare_queue()
+        # 队列是空的就别起线程：起了也是 0.2 秒后自己结束，
+        # 界面上看起来就是「点了开始什么也没发生」。
+        if not album_id and not self._has_pending():
+            return False, "队列里没有待下载的任务，先在上面识别并加入专辑"
+        cfg = load_config(self.config_path)
+        self._paused = False
+        self._stop_evt.clear()
+        self._wake.clear()
+        if autopilot is None:
+            autopilot = (self._autopilot_default if self._autopilot_default
+                         is not None else cfg.auto_start)
+        self._autopilot = bool(autopilot)
+        self._mode = "single" if album_id else "queue"
+        self._album_id = album_id or ""
+        # 「本次上限」是整轮运行的余额，跨专辑、跨自动调度的每一轮共享。
+        # 每轮 autopilot 重新给满额的话，用户填的 1 会变成每 30 分钟 1 集。
+        self._budget = TrackBudget(limit)
+        self._started_at = time.time()
+        self._total_started = 0.0
+        with self._lock:
+            self._tally = {"done": 0, "skipped": 0, "failed": 0, "forbidden": 0}
+            self._current = {"album_id": album_id or "", "album_title": "",
+                             "index": 0, "track_title": "", "pos": 0, "total": 0}
+        self._thread = threading.Thread(
+            target=self._run, args=(album_id, limit), name="stillstream-worker",
+            daemon=True)
+        self._write_run_state("running")
+        self._thread.start()
+        base = ("开始下载队列" if not album_id else f"开始下载 {album_id}")
+        return True, _with_extra(base, stale, resumed, retried)
+
+    def _prepare_queue(self) -> tuple[int, int, int]:
+        """启动前把队列整理到能跑的状态，返回 (接回孤儿, 恢复暂停, 重试失败)。
+
+        具体怎么整理在 `pipeline.heal_jobs`，这里只是选策略：网页的「开始
+        下载」＝「把队列跑起来」，所以 running / paused / failed 三者都接回。
+        （命令行那边有独立的 `stillstream resume`，所以只接孤儿。）
+        """
+        try:
+            cfg = load_config(self.config_path)
+            with Store(cfg.data_dir / "tasks.db") as store:
+                healed = heal_jobs(store, resume_paused=True, retry_failed=True,
+                                   max_tries=MAX_TRIES)
+        except Exception as e:      # noqa: BLE001 - 整理失败不该拦住启动
+            self.log(f"[warn] 整理队列失败：{e}")
+            return 0, 0, 0
+        if healed.stale:
+            self.log(f"[warn] 接回 {healed.stale} 个上次中断的任务"
+                     "（状态卡在「下载中」）")
+        return healed.stale, healed.resumed, healed.retried
+
+    def _has_pending(self) -> bool:
+        try:
+            cfg = load_config(self.config_path)
+            with Store(cfg.data_dir / "tasks.db") as store:
+                return bool(store.jobs(("pending",)))
+        except Exception:       # noqa: BLE001
+            return True         # 查不出来就别拦着用户
+
+    # ---- 运行状态（落库，重启后要知道上次是谁喊停的） ----
+    RUN_STATE_KEY = "run_state"
+
+    def _write_run_state(self, value: str) -> None:
+        """把「现在是谁让它在跑/停」写进任务库。
+
+        内存标志一重启就没了，而 `[web] auto_start` 又会自己开跑——
+        用户「我明明暂停过」的体感就是这么来的。
+        """
+        try:
+            cfg = load_config(self.config_path)
+            with Store(cfg.data_dir / "tasks.db") as store:
+                store.set_flag(self.RUN_STATE_KEY, value)
+        except Exception as e:      # noqa: BLE001 - 记状态失败不该拦住下载
+            self.log(f"[warn] 记录运行状态失败：{e}")
+
+    def run_state(self) -> str:
+        try:
+            cfg = load_config(self.config_path)
+            with Store(cfg.data_dir / "tasks.db") as store:
+                return store.get_flag(self.RUN_STATE_KEY, "")
+        except Exception:       # noqa: BLE001
+            return ""
+
+    def autostart_if_needed(self) -> tuple[bool, str]:
+        """`[web] auto_start` 的落地：进程起来后自己开跑。
+
+        但上次如果是用户主动暂停/停止的，就不自动开——用户点了停，
+        容器重启又自己跑起来，是最让人恼火的那种「智能」。
+        """
+        try:
+            cfg = load_config(self.config_path)
+        except Exception as e:      # noqa: BLE001
+            return False, f"读配置失败：{e}"
+        if not cfg.auto_start:
+            return False, "[web] auto_start 关着，等你点「开始下载」"
+        last = self.run_state()
+        if last in ("paused", "stopped"):
+            what = "暂停" if last == "paused" else "停止"
+            return False, f"上次是你主动{what}的，不自动开始，点「开始下载」继续"
+        return self.start(autopilot=True)
+
+    def _heal_running_jobs(self, store: Store | None = None) -> None:
+        """本轮异常退出时把「下载中」放回队列，别让任务被永久跳过。
+
+        `store` 有就复用（`_run_once` 里那个连接还开着，另开一条写同一张表
+        容易撞 database is locked）。
+        """
+        own = store is None
+        try:
+            if own:
+                cfg = load_config(self.config_path)
+                store = Store(cfg.data_dir / "tasks.db")
+            n = 0
+            for job in store.jobs(("running",)):
+                store.set_job_state(job["album_id"], "pending",
+                                    note="上次运行中断，已放回队列")
+                n += 1
+            if n:
+                self.log(f"[warn] {n} 个任务放回队列（上次运行中断）")
+        except Exception as e:      # noqa: BLE001
+            self.log(f"[warn] 复位中断任务失败：{e}")
+        finally:
+            if own and store is not None:
+                store.close()
+
+    def pause(self) -> tuple[bool, str]:
+        """软暂停：当前这集下完后停，并把在跑的任务标成 paused。
+
+        标记范围是「所有 state=running 的任务」而不是 `self._album_id`
+        一个：队列模式下 `_album_id` 只有在跑进某张专辑后才有值，
+        漏标的话暂停只停了这一集，库里状态还是 running，下次启动
+        就被 `_prepare_queue` 当孤儿接回——用户的体感是「暂停没生效」。
+        """
+        if not self.running:
+            return False, "当前没有在跑"
+        self._paused = True
+        self._write_run_state("paused")
+        marked = 0
+        try:
+            with Store(Path(load_config(self.config_path).data_dir)
+                       / "tasks.db") as store:
+                for job in store.jobs(("running",)):
+                    store.set_job_state(job["album_id"], "paused",
+                                        note="用户暂停")
+                    marked += 1
+                # 兜底：状态还没落库（刚开始跑）时按当前专辑记一笔
+                if not marked and self._album_id:
+                    store.set_job_state(self._album_id, "paused",
+                                        note="用户暂停")
+                    marked = 1
+        except Exception as e:      # noqa: BLE001 - 暂停不该因写库失败而失效
+            self.log(f"[warn] 写暂停状态失败：{e}")
+        self.log("[pause] 收到暂停指令，本集下载完后停止。")
+        return True, "本集结束后暂停"
+
+    def stop(self) -> tuple[bool, str]:
+        """硬停止：本集开始前退出，不再自动开下一轮。"""
+        if not self.running:
+            self._paused = False
+            self._stop_evt.clear()
+            return False, "当前没有在跑"
+        self._paused = False
+        self._stop_evt.set()
+        self._wake.set()
+        self._write_run_state("stopped")
+        self.log("[stop] 收到停止指令，本集开始前退出。")
+        return True, "正在停止"
+
+    def wait_idle(self, timeout: float = 5.0) -> bool:
+        if self._thread:
+            self._thread.join(timeout)
+        return not self.running
+
+    # ---- 线程主体 ----
+    def _run(self, album_id: str | None, limit: int | None) -> None:
+        try:
+            while True:
+                if self._stop_evt.is_set():
+                    break
+                if self._paused:
+                    # 暂停期间别空转查库：5 秒醒一次看有没有恢复/停止
+                    self._wake.wait(5)
+                    self._wake.clear()
+                    continue
+                worked = self._run_once(album_id, limit)
+                album_id = None          # 指定专辑只跑第一轮
+                if not self._autopilot:
+                    break
+                if self._budget is not None and self._budget.exhausted:
+                    self.log(f"[stop] 本次上限 {self._budget.limit} 集已用完。")
+                    break
+                if not worked:
+                    self.log("队列里没有待下载的任务，"
+                             f"{self._idle_seconds()} 秒后再看。")
+                if self._wake.wait(self._idle_seconds()):
+                    self._wake.clear()
+                    if self._stop_evt.is_set():
+                        break
+        except Exception as e:      # noqa: BLE001 - 线程不能把异常吞成静默
+            self.log(f"[error] 下载线程异常退出：{e}")
+        finally:
+            with self._lock:
+                # 限速器**不**清空：小时配额是滑动窗口，线程结束后再点开始
+                # 应该接着算这一小时用掉多少，而不是从头给满额。
+                self._current.update({"index": 0, "track_title": "",
+                                      "pos": 0, "total": 0})
+            self._thread = None
+            if not self._stop_evt.is_set():
+                self._write_run_state("idle")
+                self.log("本轮结束。")
+
+    def _idle_seconds(self) -> float:
+        try:
+            return max(30, int(load_config(self.config_path).idle_seconds))
+        except Exception:       # noqa: BLE001
+            return 300.0
+
+    def _run_once(self, album_id: str | None, limit: int | None) -> bool:
+        cfg = load_config(self.config_path)
+        db = cfg.data_dir / "tasks.db"
+        # 每轮重新读配置：设置页改完推送不用重启服务。没开就是 None，
+        # 下面所有调用点都用 `notify=notify` 一个形式传，不需要分叉。
+        notify = Notifier.from_config(cfg, log=self.log)
+        store = Store(db)
+        try:
+            if not album_id and not store.jobs(("pending",)):
+                return False
+
+            limiter = self._limiter_for(cfg)
+            self._limiter = limiter
+            self._http = HttpClient(cfg.impersonate, cfg.timeout)
+
+            def on_track(row, pos, total):
+                with self._lock:
+                    self._current.update({
+                        "album_id": row.album_id, "index": row.idx,
+                        "track_title": row.title, "pos": pos, "total": total})
+
+            with PcSource(cfg, http=self._http) as src:
+                outcome = run_targets(
+                    cfg, store=store, source=src, limiter=limiter,
+                    http=self._http, album_id=album_id,
+                    budget=self._budget, max_tracks=limit,
+                    on_track=on_track,
+                    on_album=lambda aid: self._enter_album(
+                        aid, _job_title(store, aid)),
+                    should_stop=self._stop_evt.is_set,
+                    notify=notify, log=self.log)
+            self._accumulate(outcome)
+            return True
+        except AuthError as e:
+            self.log(f"[error] 登录态失效：{e}")
+            self._heal_running_jobs(store)
+            return True
+        except XmdError as e:
+            self.log(f"[error] {e}")
+            self._heal_running_jobs(store)
+            return True
+        except Exception as e:      # noqa: BLE001 - 未知异常也不能把线程带走
+            # 之前这里只兜 XmdError，裸 OSError（比如打包漏了 data 里的
+            # device_info_default.json）会一路冒到 _run，线程直接死掉，
+            # 任务状态永远停在 running，用户再点开始就永远捡不到它。
+            self.log(f"[error] 本轮异常：{type(e).__name__}: {e}")
+            self._heal_running_jobs(store)
+            return True
+        finally:
+            store.close()
+
+    def _limiter_for(self, cfg) -> RateLimiter:
+        """限速器跨轮复用。
+
+        以前每轮 `_run_once` 都新建一个，滑动窗口从 0 开始：自动调度
+        30 分钟一轮，一小时内就能跑出 2×per_hour 集，界面的「本小时配额」
+        也跟着每轮归零。只有设置页真改了节奏参数才换新的。
+        """
+        key = (int(cfg.per_hour), float(cfg.gap_min), float(cfg.gap_max),
+               float(cfg.cooldown_min), float(cfg.cooldown_max),
+               int(cfg.max_risk_streak))
+        with self._lock:
+            if self._limiter is not None and self._limiter_key == key:
+                return self._limiter
+            fresh = RateLimiter(
+                per_hour=cfg.per_hour, gap=(cfg.gap_min, cfg.gap_max),
+                cooldown_min=(cfg.cooldown_min, cfg.cooldown_max),
+                max_risk_streak=cfg.max_risk_streak)
+            if self._limiter is not None:
+                # 配额按「已放行集数」展示；换了参数就从这一轮重新计数，
+                # 但别让界面上的数字突然掉回 0 像是丢了任务。
+                fresh.served = self._limiter.served
+                self.log("[warn] 下载节奏参数变了，限速器按新参数重置")
+            self._limiter = fresh
+            self._limiter_key = key
+            return fresh
+
+    def _enter_album(self, album_id: str, title: str = "") -> None:
+        """队列切到下一张专辑时记下来：暂停要知道该把谁标成 paused。"""
+        with self._lock:
+            self._album_id = album_id
+            self._current.update({"album_id": album_id, "album_title": title,
+                                  "index": 0, "track_title": "",
+                                  "pos": 0, "total": 0})
+
+    def _accumulate(self, outcome: RunOutcome) -> None:
+        """把一轮的结果累加进计数并打日志；单专辑和队列同一个形状。"""
+        with self._lock:
+            self._tally["done"] += outcome.done
+            self._tally["skipped"] += outcome.skipped
+            self._tally["failed"] += outcome.failed
+            self._tally["forbidden"] += outcome.forbidden
+        head = "本轮" if len(outcome.reports) > 1 else ""
+        self.log(f"{head}完成 {outcome.done} 集，跳过 {outcome.skipped}，"
+                 f"失败 {outcome.failed}，无权限 {outcome.forbidden}")
+        if outcome.stopped:
+            self.log(f"[stop] {outcome.stopped}")
+
+
+def _job_title(store, album_id: str) -> str:
+    """任务库里的书名（已去掉竖线后的运营说明）。"""
+    job = store.job(album_id) or {}
+    return safe_name(job.get("title"), drop_after_pipe=True, maxlen=60,
+                     default="")
+
+
+def _with_extra(base: str, stale: int, resumed: int, retried: int) -> str:
+    """把「接回 / 恢复 / 重试」的条数拼进提示，没有就不啰嗦。"""
+    parts = []
+    if stale:
+        parts.append(f"接回 {stale} 个中断任务")
+    if resumed:
+        parts.append(f"恢复 {resumed} 个暂停任务")
+    if retried:
+        parts.append(f"重试 {retried} 个失败任务")
+    return f"{base}（{'，'.join(parts)}）" if parts else base

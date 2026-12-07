@@ -1,0 +1,30 @@
+# 运行产物
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.tmp-ui/
+*.log
+
+# 本机私有数据，绝不入库
+config.toml
+*.cookie
+device-info.json
+data/
+downloads/
+staging/
+library/
+*.part
+.env
+
+# 容器冒烟测试的挂载目录
+still-stream-test/
+xmd-test/
+
+# 系统杂物
+.DS_Store
+Thumbs.db

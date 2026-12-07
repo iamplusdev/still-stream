@@ -1,0 +1,63 @@
+# 长期部署用这个：NAS / 服务器上跑容器，浏览器开控制台管任务。
+#
+# 用法：
+#   mkdir -p config data library
+#   cp config.example.toml config/config.toml     # 填 [cookie] value
+#   docker compose up -d --build
+#   浏览器打开 http://<NAS-IP>:8765
+#
+# 三个挂载是核心：
+#   ./config  → /config    配置（Cookie、音质、限速、Web 口令）
+#   ./data    → /data      任务库 tasks.db + 还没归档的原始音频
+#   ./library → /library   媒体库，Ting Reader 直接扫这里（可指向 NAS 已有目录）
+
+services:
+  still-stream:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    image: still-stream:latest
+    container_name: still-stream
+    restart: unless-stopped
+    ports:
+      # 左边是宿主机端口（浏览器访问用），右边是容器内固定 8765
+      - "${WEB_PORT:-8765}:8765"
+    environment:
+      TZ: Asia/Shanghai
+      # 容器内必须监听 0.0.0.0，否则宿主机映射不进来
+      STILLSTREAM_WEB_HOST: "0.0.0.0"
+      STILLSTREAM_WEB_PORT: "8765"
+      # 不开 Web 改用 `command: ["loop"]` 时，这是两次跑队列的间隔（秒）
+      STILLSTREAM_INTERVAL: "1800"
+      # 建议设一个口令：局域网里同网段的人都能点开这个页面
+      # STILLSTREAM_WEB_TOKEN: "换成你自己的口令"
+    volumes:
+      # 可写：网页「保存设置」就是改这个文件。想锁死配置就加 `:ro`，
+      # 代价是设置页保存会报错（命令行改配置仍然可用）。
+      - ./config:/config
+      - ./data:/data
+      - ${LIBRARY_DIR:-./library}:/library
+    # web = 浏览器控制台（默认）；想纯后台跑队列就改成 ["loop", "--per-hour", "300"]
+    command: ["web"]
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request;urlopen=urllib.request.urlopen;urlopen('http://127.0.0.1:8765/api/health',timeout=4).read()"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    # 单集约 10MB、每小时 300 集，磁盘 IO 不重；限制内存防止异常时吃满宿主
+    mem_limit: 512m
+
+# 常见改动：
+#   媒体库在别处（NAS 已有目录）：echo 'LIBRARY_DIR=/volume1/media/audiobooks' > .env
+#   换宿主机端口：echo 'WEB_PORT=9000' > .env
+#   不想开 Web：把 command 改成 ["loop", "--per-hour", "300"]
+#
+# 仍然可以在容器里用命令行（和网页等价，改的是同一个任务库）：
+#   docker compose exec stillstream add 33476331
+#   docker compose exec stillstream jobs
+#   docker compose exec stillstream pause 33476331
+#   docker compose exec stillstream rm 33476331 --with-files --yes
+#
+# 看日志：docker compose logs -f still-stream

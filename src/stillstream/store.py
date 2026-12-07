@@ -1,0 +1,397 @@
+# -*- coding: utf-8 -*-
+"""任务库：SQLite 记录专辑与章节状态，重启后接着下。
+
+设计原则：
+- **状态机在库里，不在内存**。挂服务器跑几万集，断电/重启是常态，
+  「已下载」必须落盘，否则每次都从第 1 集重来。
+- 章节用 `INSERT OR IGNORE` 同步：专辑更新只新增，不覆盖已 done 的状态。
+- 一个 track_id 一行（喜马拉雅同一集可能属于多个专辑，但音频是同一份）。
+"""
+from __future__ import annotations
+
+import sqlite3
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS album (
+    album_id   TEXT PRIMARY KEY,
+    title      TEXT DEFAULT '',
+    author     TEXT DEFAULT '',
+    narrator   TEXT DEFAULT '',
+    cover_url  TEXT DEFAULT '',
+    total      INTEGER DEFAULT 0,
+    synced_at  REAL,
+    started_at REAL,
+    updated_at REAL
+);
+
+CREATE TABLE IF NOT EXISTS track (
+    track_id   TEXT PRIMARY KEY,
+    album_id   TEXT NOT NULL,
+    idx        INTEGER NOT NULL,
+    title      TEXT NOT NULL DEFAULT '',
+    state      TEXT NOT NULL DEFAULT 'pending',
+    qtype      TEXT DEFAULT '',
+    bitrate    INTEGER DEFAULT 0,
+    file_size  INTEGER DEFAULT 0,
+    path       TEXT DEFAULT '',
+    tries      INTEGER DEFAULT 0,
+    note       TEXT DEFAULT '',
+    updated_at REAL
+);
+
+CREATE INDEX IF NOT EXISTS ix_track_album ON track(album_id, state, idx);
+CREATE INDEX IF NOT EXISTS ix_track_state ON track(state);
+
+CREATE TABLE IF NOT EXISTS job (
+    album_id   TEXT PRIMARY KEY,
+    title      TEXT DEFAULT '',
+    folder     TEXT DEFAULT '',
+    state      TEXT NOT NULL DEFAULT 'pending',
+    order_no   INTEGER NOT NULL DEFAULT 0,
+    note       TEXT DEFAULT '',
+    created_at REAL,
+    updated_at REAL,
+    started_at REAL,
+    finished_at REAL
+);
+
+CREATE INDEX IF NOT EXISTS ix_job_state ON job(state, order_no);
+
+-- 进程级的零碎状态（比如「上次是暂停还是停止」）。放库里而不是内存：
+-- 容器重启后要能知道用户上次是主动喊停的，别自己又开跑。
+CREATE TABLE IF NOT EXISTS kv (
+    k TEXT PRIMARY KEY,
+    v TEXT DEFAULT ''
+);
+"""
+
+# pending → 待下；done → 已落地；failed → 可重试失败；forbidden → 无权限，别重试
+STATES = ("pending", "done", "failed", "forbidden", "skipped")
+
+# 任务状态：pending 排队 / running 正在跑 / paused 用户暂停 / done 全部完成
+# failed 跑完但有失败集（可继续）；只有 paused 会被下载循环实时响应
+JOB_STATES = ("pending", "running", "paused", "done", "failed")
+
+
+@dataclass
+class TrackRow:
+    track_id: str
+    album_id: str
+    idx: int
+    title: str
+    state: str
+    qtype: str = ""
+    bitrate: int = 0
+    file_size: int = 0
+    path: str = ""
+    tries: int = 0
+    note: str = ""
+    updated_at: float = 0.0
+
+
+class Store:
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(self.path), timeout=15)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.executescript(SCHEMA)
+        self._migrate()
+        self._conn.commit()
+
+    def _migrate(self) -> None:
+        """老库补列。`CREATE TABLE IF NOT EXISTS` 不会给已存在的表加字段，
+        而用户手里的 tasks.db 里已经有几万条记录，不能靠重建。"""
+        for table, column, decl in (("album", "synced_at", "REAL"),):
+            cols = {r["name"] for r in
+                    self._conn.execute(f"PRAGMA table_info({table})")}
+            if column not in cols:
+                self._conn.execute(
+                    f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+
+    def close(self) -> None:
+        self._conn.commit()
+        self._conn.close()
+
+    def __enter__(self) -> "Store":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    # ---- 专辑 ----
+    def upsert_album(self, album_id: str, *, title: str = "", author: str = "",
+                     narrator: str = "", cover_url: str = "", total: int = 0) -> None:
+        now = time.time()
+        self._conn.execute(
+            """INSERT INTO album (album_id, title, author, narrator, cover_url,
+                                  total, started_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?)
+               ON CONFLICT(album_id) DO UPDATE SET
+                   title=excluded.title,
+                   author=CASE WHEN excluded.author<>'' THEN excluded.author
+                               ELSE album.author END,
+                   narrator=CASE WHEN excluded.narrator<>'' THEN excluded.narrator
+                                 ELSE album.narrator END,
+                   cover_url=CASE WHEN excluded.cover_url<>'' THEN excluded.cover_url
+                                  ELSE album.cover_url END,
+                   total=MAX(album.total, excluded.total),
+                   updated_at=excluded.updated_at""",
+            (album_id, title, author, narrator, cover_url, total, now, now))
+        self._conn.commit()
+
+    def album(self, album_id: str) -> dict | None:
+        row = self._conn.execute(
+            "SELECT * FROM album WHERE album_id=?", (album_id,)).fetchone()
+        return dict(row) if row else None
+
+    def mark_synced(self, album_id: str) -> None:
+        """记一次章节列表刷新时间，给「同一专辑 N 分钟才刷一次」用。"""
+        self._conn.execute("UPDATE album SET synced_at=? WHERE album_id=?",
+                           (time.time(), album_id))
+        self._conn.commit()
+
+    # ---- 章节 ----
+    def sync_tracks(self, album_id: str, tracks) -> int:
+        """插入新章节；已存在的保持原状态（关键：不覆盖 done）。"""
+        now = time.time()
+        rows = [(str(t.track_id), album_id, int(t.index), str(t.title), now)
+                for t in tracks]
+        before = self._conn.total_changes
+        self._conn.executemany(
+            """INSERT OR IGNORE INTO track
+                   (track_id, album_id, idx, title, state, updated_at)
+               VALUES (?,?,?,?,'pending',?)""", rows)
+        self._conn.commit()
+        return self._conn.total_changes - before
+
+    def pending(self, album_id: str, *, limit: int | None = None,
+                include_failed: bool = True) -> list[TrackRow]:
+        states = ("pending", "failed") if include_failed else ("pending",)
+        marks = ",".join("?" * len(states))
+        sql = (f"SELECT * FROM track WHERE album_id=? AND state IN ({marks}) "
+               "ORDER BY idx")
+        args: list = [album_id, *states]
+        if limit:
+            sql += " LIMIT ?"
+            args.append(int(limit))
+        return [TrackRow(**dict(r)) for r in self._conn.execute(sql, args)]
+
+    def all_tracks(self, album_id: str) -> list[TrackRow]:
+        rows = self._conn.execute(
+            "SELECT * FROM track WHERE album_id=? ORDER BY idx", (album_id,))
+        return [TrackRow(**dict(r)) for r in rows]
+
+    def mark(self, track_id: str, state: str, *, path: str | None = None,
+             qtype: str | None = None, bitrate: int | None = None,
+             file_size: int | None = None, note: str | None = None,
+             bump_tries: bool = False) -> None:
+        if state not in STATES:
+            raise ValueError(f"未知状态: {state}")
+        sets = ["state=?", "updated_at=?"]
+        args: list = [state, time.time()]
+        for name, value in (("path", path), ("qtype", qtype),
+                            ("bitrate", bitrate), ("file_size", file_size),
+                            ("note", note)):
+            if value is not None:
+                sets.append(f"{name}=?")
+                args.append(value)
+        if bump_tries:
+            sets.append("tries=tries+1")
+        args.append(track_id)
+        self._conn.execute(f"UPDATE track SET {', '.join(sets)} WHERE track_id=?",
+                           args)
+        self._conn.commit()
+
+    # ---- 统计 ----
+    def counts(self, album_id: str) -> dict[str, int]:
+        rows = self._conn.execute(
+            "SELECT state, COUNT(*) AS n FROM track WHERE album_id=? "
+            "GROUP BY state", (album_id,))
+        counts = {s: 0 for s in STATES}
+        for r in rows:
+            counts[r["state"]] = r["n"]
+        return counts
+
+    def requeue(self, album_id: str, state: str = "failed", *,
+                reset_tries: bool = True, max_tries: int = 3) -> int:
+        """把某专辑里处于 `state` 的章节放回 pending。
+
+        `reset_tries=False` 用于「全局开始」：只给还没撞满上限的失败集
+        剩下的次数，不清零。否则每点一次开始就会把死链重新锤满
+        MAX_TRIES 遍。
+        """
+        if reset_tries:
+            cur = self._conn.execute(
+                "UPDATE track SET state='pending', note='', tries=0 "
+                "WHERE album_id=? AND state=?", (album_id, state))
+        else:
+            cur = self._conn.execute(
+                "UPDATE track SET state='pending', note='' "
+                "WHERE album_id=? AND state=? AND tries < ?",
+                (album_id, state, int(max_tries)))
+        self._conn.commit()
+        return cur.rowcount
+
+    # ---- 任务队列 ----
+    def add_job(self, album_id: str, *, title: str = "",
+                folder: str = "", total: int = 0) -> bool:
+        """加入下载队列；已存在时只更新标题/目录/集数，**不改状态**。
+
+        返回 True 表示新建，False 表示本来就在队列里。一个专辑只允许
+        一个任务，重复添加是幂等的——否则同一个专辑会被两个任务抢着下。
+
+        `total` 是识别时拿到的集数：先写进 album 表，列表在第一次同步
+        章节之前就能显示「共 N 集 / 待下 N 集」，而不是「待下载 0 集」。
+        """
+        now = time.time()
+        if not title:
+            # 已同步过章节的专辑，从 album 表拿书名，免得列表里显示成空
+            row = self._conn.execute(
+                "SELECT title FROM album WHERE album_id=?", (album_id,)).fetchone()
+            if row and row["title"]:
+                title = row["title"]
+        if title or total:
+            self.upsert_album(album_id, title=title, total=int(total or 0))
+        # 先查再插：ON CONFLICT 的 UPDATE 也会计入 total_changes，
+        # 用 total_changes 判断「是否新建」会把重复添加误判成新建。
+        existed = self._conn.execute(
+            "SELECT 1 FROM job WHERE album_id=?", (album_id,)).fetchone() is not None
+        self._conn.execute(
+            """INSERT INTO job (album_id, title, folder, state, order_no,
+                               created_at, updated_at)
+               VALUES (?,?,?,'pending',
+                       (SELECT COALESCE(MAX(order_no),0)+1 FROM job), ?, ?)
+               ON CONFLICT(album_id) DO UPDATE SET
+                   title=CASE WHEN excluded.title<>'' THEN excluded.title
+                              ELSE job.title END,
+                   folder=CASE WHEN excluded.folder<>'' THEN excluded.folder
+                               ELSE job.folder END,
+                   updated_at=excluded.updated_at""",
+            (album_id, title, folder, now, now))
+        self._conn.commit()
+        return not existed
+
+    def job(self, album_id: str) -> dict | None:
+        row = self._conn.execute(
+            "SELECT * FROM job WHERE album_id=?", (album_id,)).fetchone()
+        return dict(row) if row else None
+
+    def job_state(self, album_id: str) -> str | None:
+        row = self._conn.execute(
+            "SELECT state FROM job WHERE album_id=?", (album_id,)).fetchone()
+        return row["state"] if row else None
+
+    def jobs(self, states: tuple[str, ...] | None = None) -> list[dict]:
+        """任务列表，附带进度；按入队顺序。书名缺失时回落到 album 表。
+
+        `track_count` 优先数章节表；一张还没同步过章节的专辑（刚识别完
+        就入队）退回 album.total，列表才不会显示成「0 集」。
+        """
+        sql = ("SELECT j.album_id, "
+               "  COALESCE(NULLIF(j.title,''), a.title, '') AS title, "
+               "  j.folder, j.state, j.order_no, j.note, "
+               "  j.created_at, j.updated_at, j.started_at, j.finished_at, "
+               "  COALESCE(NULLIF((SELECT COUNT(*) FROM track t "
+               "      WHERE t.album_id=j.album_id), 0), a.total, 0) "
+               "      AS track_count, "
+               "  (SELECT COUNT(*) FROM track t WHERE t.album_id=j.album_id "
+               "      AND t.state='done') AS done_count, "
+               "  (SELECT COUNT(*) FROM track t WHERE t.album_id=j.album_id "
+               "      AND t.state='forbidden') AS forbidden_count "
+               "FROM job j LEFT JOIN album a ON a.album_id=j.album_id")
+        args: list = []
+        if states:
+            sql += f" WHERE j.state IN ({','.join('?' * len(states))})"
+            args.extend(states)
+        sql += " ORDER BY j.order_no"
+        return [dict(r) for r in self._conn.execute(sql, args)]
+
+    def next_job(self, states: tuple[str, ...] = ("pending",),
+                 exclude: set[str] | None = None) -> dict | None:
+        """按入队顺序取下一个任务；`exclude` 里的专辑本次跳过。
+
+        `--limit` 跑完的专辑会回到 pending（还有集没轮到，不算失败），
+        如果循环不带 exclude，同一轮里会立刻把它再捡起来，变成死循环。
+        """
+        marks = ",".join("?" * len(states))
+        sql = f"SELECT * FROM job WHERE state IN ({marks})"
+        args: list = list(states)
+        if exclude:
+            sql += f" AND album_id NOT IN ({','.join('?' * len(exclude))})"
+            args.extend(exclude)
+        sql += " ORDER BY order_no LIMIT 1"
+        row = self._conn.execute(sql, args).fetchone()
+        return dict(row) if row else None
+
+    def set_job_state(self, album_id: str, state: str, *,
+                      note: str | None = None, title: str | None = None,
+                      folder: str | None = None) -> None:
+        if state not in JOB_STATES:
+            raise ValueError(f"未知任务状态: {state}")
+        now = time.time()
+        sets = ["state=?", "updated_at=?"]
+        args: list = [state, now]
+        if state == "running":
+            sets.append("started_at=COALESCE(started_at, ?)")
+            args.append(now)
+        if state in ("done", "failed"):
+            sets.append("finished_at=?")
+            args.append(now)
+        if note is not None:
+            sets.append("note=?")
+            args.append(note)
+        if title is not None:
+            sets.append("title=?")
+            args.append(title)
+        if folder is not None:
+            sets.append("folder=?")
+            args.append(folder)
+        args.append(album_id)
+        self._conn.execute(
+            f"UPDATE job SET {', '.join(sets)} WHERE album_id=?", args)
+        self._conn.commit()
+
+    def recorded_paths(self, album_id: str) -> list[str]:
+        rows = self._conn.execute(
+            "SELECT path FROM track WHERE album_id=? AND path<>''",
+            (album_id,)).fetchall()
+        return [r["path"] for r in rows]
+
+    def delete_job(self, album_id: str) -> tuple[int, list[str]]:
+        """删除任务及其章节记录，返回 (章节数, 已落地文件路径)。
+
+        只删库，不删文件——是否连文件一起删由调用方决定，且必须显式确认。
+        """
+        rows = self._conn.execute(
+            "SELECT path FROM track WHERE album_id=? AND path<>''",
+            (album_id,)).fetchall()
+        paths = [r["path"] for r in rows]
+        n = self._conn.execute("DELETE FROM track WHERE album_id=?",
+                               (album_id,)).rowcount
+        self._conn.execute("DELETE FROM album WHERE album_id=?", (album_id,))
+        self._conn.execute("DELETE FROM job WHERE album_id=?", (album_id,))
+        self._conn.commit()
+        return n, paths
+
+    def all_tracks_for_dir(self, album_dir) -> list[TrackRow]:
+        """某个目录下的章节（改名后同步 path 用）。"""
+        rows = self._conn.execute(
+            "SELECT * FROM track WHERE path LIKE ? ORDER BY idx",
+            (f"{album_dir}%",))
+        return [TrackRow(**dict(r)) for r in rows]
+
+    # ---- 杂项状态 ----
+    def set_flag(self, key: str, value: str) -> None:
+        self._conn.execute(
+            "INSERT INTO kv (k, v) VALUES (?, ?) "
+            "ON CONFLICT(k) DO UPDATE SET v=excluded.v", (key, str(value)))
+        self._conn.commit()
+
+    def get_flag(self, key: str, default: str = "") -> str:
+        row = self._conn.execute("SELECT v FROM kv WHERE k=?", (key,)).fetchone()
+        return row["v"] if row and row["v"] is not None else default

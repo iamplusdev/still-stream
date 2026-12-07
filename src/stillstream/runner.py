@@ -1,0 +1,584 @@
+# -*- coding: utf-8 -*-
+"""专辑循环：M2 的主流程。
+
+一集的完整生命周期：
+  pending → 取播放地址 → 按降级链下载 → 校验尺寸 → done
+                  ↓失败                        ↓无权限
+               failed（可重试）              forbidden（不重试）
+
+三个刻意的设计：
+1. **先落盘再标记**。文件写成功才 mark done，避免库里说「下完了」而磁盘上没有。
+2. **尺寸校验**。接口报的 fileSize 和实际字节数对不上（>5%）就丢掉重试下一个
+   档位——CDN 偶尔返回错误体或截断流，这种文件混进媒体库最难查。
+3. **中途可以停**。每次 mark 都 commit，Ctrl-C 或熔断退出后重跑只补缺失。
+"""
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .adapters.catalog import fetch_album_meta
+from .archive import AudioInfo, fetch_cover, finalize, fix_extension, save_cover
+from .domain.models import AlbumMeta, Quality
+from .errors import (AuthError, CircuitOpenError, RiskControlError,
+                     SignError, XmdError)
+from .naming import (GROUP_SIZE, album_folder, book_name, clean_title,
+                     group_dir, index_width, track_path)
+from .ratelimit import RateLimiter
+from .store import Store
+
+SIZE_TOLERANCE = 0.05          # 与接口 fileSize 的允许偏差
+MAX_TRIES = 3                  # 单集最多尝试次数（跨运行累计）
+
+
+@dataclass
+class RunReport:
+    album_id: str
+    title: str = ""
+    folder: str = ""
+    done: int = 0
+    skipped: int = 0
+    failed: int = 0
+    forbidden: int = 0
+    planned: int = 0
+    stopped: str = ""
+    elapsed: float = 0.0
+    failures: list[tuple[str, str]] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return not self.stopped
+
+
+def _fmt_dur(sec: float) -> str:
+    sec = int(max(0, sec))
+    h, rest = divmod(sec, 3600)
+    m, s = divmod(rest, 60)
+    return f"{h}h{m:02d}m{s:02d}s" if h else f"{m}m{s:02d}s"
+
+
+def _emit(notify, event: str, title: str, content: str, **fields) -> None:
+    """推送一个事件。推送失败绝不该影响下载，所以异常在这里吃掉。"""
+    if not notify:
+        return
+    try:
+        notify(event, title, content, **fields)
+    except Exception:       # noqa: BLE001 - 通知是旁路，不能反过来打断主流程
+        pass
+
+
+@dataclass
+class _CachedAlbum:
+    """--no-sync 时用任务库里的章节清单顶上，省掉 80+ 次列表请求。"""
+    album_id: str
+    title: str
+    total: int
+    tracks: list = field(default_factory=list)
+
+
+class TrackBudget:
+    """「本次最多下 N 集」的全局余额：跨专辑、跨自动调度轮次共享。
+
+    以前是把这个数传给**每一张**专辑，队列里 10 张就是 10×N；自动调度
+    每 30 分钟开一轮又会重新给满额，用户填的「1」实际能下几十集。
+    余额放在一个对象里递减，才算真的「本次上限」。
+    """
+
+    def __init__(self, limit: int | None = None):
+        self.limit = int(limit) if limit and int(limit) > 0 else None
+        self.used = 0
+
+    @property
+    def left(self) -> int | None:
+        if self.limit is None:
+            return None
+        return max(0, self.limit - self.used)
+
+    @property
+    def exhausted(self) -> bool:
+        return self.left == 0
+
+    def consume(self, n: int) -> None:
+        if n > 0:
+            self.used += int(n)
+
+    def brief(self) -> dict:
+        return {"limit": self.limit, "used": self.used, "left": self.left}
+
+
+def run_album(cfg, album_id: str, *,
+              source,
+              store: Store,
+              limiter: RateLimiter,
+              http,
+              quality: Quality | None = None,
+              staging: Path | None = None,
+              library: Path | None = None,
+              max_tracks: int | None = None,
+              dry_run: bool = False,
+              sync: bool = True,
+              on_track=None,
+              should_stop=None,
+              notify=None,
+              log=print) -> RunReport:
+    started = time.time()
+    quality = quality or Quality.parse(cfg.quality)
+    report = RunReport(album_id=album_id)
+
+    # 1-2) 章节列表 + 元信息。--no-sync 且库里有数据时全走缓存：
+    #      2632 集的列表要 89 次请求，反复 --limit 试跑时这笔开销不该重复付。
+    existing = store.album(album_id) or {}
+    cached_total = int(existing.get("total") or 0)
+    synced_at = float(existing.get("synced_at") or 0)
+
+    # 章节列表别每轮都重拉：Docker 的 loop 每 30 分钟跑一次，2632 集的列表
+    # 一次 89 个请求，白烧。间隔内直接用库里的清单，新集下轮再补也不迟。
+    interval = int(getattr(cfg, "sync_minutes", 0) or 0) * 60
+    throttled = False
+    if sync and cached_total and interval and time.time() - synced_at < interval:
+        sync = False
+        throttled = True
+
+    if sync or not cached_total:
+        album = source.album(album_id)
+        report.title = album.title
+
+        # 元信息 best-effort：失败就用章节列表里的标题
+        meta = AlbumMeta(album_id=album_id, title=album.title)
+        try:
+            fetched = fetch_album_meta(http, album_id)
+            meta.author = fetched.author
+            meta.narrator = fetched.narrator
+            meta.cover_url = fetched.cover_url
+            meta.category = fetched.category
+            if fetched.title:
+                report.title = fetched.title
+                meta.title = fetched.title
+        except Exception as e:        # noqa: BLE001 - 元信息不该阻断下载
+            log(f"[warn] 专辑元信息获取失败（不影响下载）：{e}")
+
+        store.upsert_album(album_id, title=meta.title, author=meta.author,
+                           narrator=meta.narrator, cover_url=meta.cover_url,
+                           total=album.total)
+        added = store.sync_tracks(album_id, album.tracks)
+        store.mark_synced(album_id)
+        log(f"专辑   {report.title}   [{album_id}]")
+    else:
+        album = _CachedAlbum(album_id, existing.get("title") or "", cached_total)
+        meta = AlbumMeta(album_id=album_id, title=existing.get("title") or "",
+                         author=existing.get("author") or "",
+                         narrator=existing.get("narrator") or "",
+                         cover_url=existing.get("cover_url") or "")
+        report.title = meta.title
+        added = 0
+        why = (f"距上次同步不足 {cfg.sync_minutes} 分钟" if throttled
+               else "任务库缓存")
+        log(f"专辑   {report.title}   [{album_id}]（{why}，跳过章节同步）")
+
+    folder = album_folder(meta)
+    report.folder = folder
+    log(f"目录   {folder}")
+    if sync or not cached_total:
+        log(f"章节   {album.total} 集，本次新增 {added} 集待下")
+
+    staging = Path(staging) if staging else (cfg.staging_dir or
+                                             cfg.data_dir / "staging")
+    # 配了 library 就直接下到媒体库目录，省一次搬移；否则留在 staging
+    album_dir = (Path(library) / folder) if library else (staging / folder)
+    # Windows MAX_PATH=260 是字符数；给专辑目录之外的固定开销留 20 字符余量
+    path_budget = max(60, 240 - len(str(album_dir)))
+
+    cover_bytes = None
+    if library and meta.cover_url:
+        cover_bytes = fetch_cover(http, meta.cover_url)
+        if cover_bytes:
+            try:
+                cover_path = save_cover(cover_bytes, album_dir)
+                log(f"封面   {cover_path.name}"
+                    f"（{len(cover_bytes) / 1024:.0f} KB）")
+            except OSError as e:
+                log(f"[warn] 封面写入失败：{e}")
+
+    pending = store.pending(album_id, limit=max_tracks)
+    report.planned = len(pending)
+    if not pending:
+        log("没有待下载章节（全部已完成）。")
+        report.elapsed = time.time() - started
+        return report
+
+    if dry_run:
+        total_hint = album.total or len(pending)
+        width = index_width(total_hint)
+        for row in pending:
+            sub = group_dir(row.idx, width=width) + "/" if total_hint > GROUP_SIZE else ""
+            log(f"  {row.idx:>4}  {row.track_id:<12} {row.title}"
+                f"   [dry-run] → {folder}/{sub}{row.idx:0{width}d} "
+                f"{clean_title(row.title, meta.title)[:40]} …")
+        report.elapsed = time.time() - started
+        return report
+
+    total = len(pending)
+    _emit(notify, "start", f"开始下载：{report.title or album_id}",
+          f"本次处理 {total} 集" +
+          (f"，专辑共 {album.total} 集" if album.total else "") + "。",
+          album=report.title or album_id, album_id=album_id,
+          total=album.total or total, left=total)
+    for pos, row in enumerate(pending, 1):
+        prefix = f"[{pos}/{total}] {row.idx:>4} {row.title[:28]}"
+
+        # Web 的「停止」要能打断一张几千集的专辑，不能等整张跑完
+        if should_stop and should_stop():
+            report.stopped = "外部停止"
+            log("\n[stop] 收到停止指令，本集开始前退出。")
+            break
+
+        # Web 界面要显示「现在在下第几集」，命令行要打日志，两边共用这个回调
+        if on_track:
+            try:
+                on_track(row, pos, total)
+            except Exception:       # noqa: BLE001 - 显示失败不该打断下载
+                pass
+
+        # 外部暂停：另开一个终端跑 `stillstream pause` 会把任务状态改成 paused，
+        # 这里每集开头读一次索引查询（成本可忽略），下一集边界生效。
+        if store.job_state(album_id) == "paused":
+            report.stopped = "用户暂停"
+            log("\n[paused] 收到暂停指令，本集结束后停止。")
+            break
+
+        # 反复失败的先搁置，别拿配额去撞同一堵墙（--requeue 可重置）
+        if row.tries >= MAX_TRIES:
+            store.mark(row.track_id, "failed",
+                       note=f"累计失败 {row.tries} 次，已暂停")
+            report.failed += 1
+            report.failures.append((row.track_id, f"累计失败 {row.tries} 次"))
+            log(f"{prefix}  已失败 {row.tries} 次，跳过（--requeue 重排）")
+            continue
+
+        # 配额 + 抖动（放在取地址之前，接口请求也算配额）
+        waited = limiter.acquire()
+        if waited >= 300:
+            log(f"      等待 {_fmt_dur(waited)}（跨小时窗口）")
+
+        try:
+            track = source.track(row.track_id, quality=quality)
+        except CircuitOpenError as e:
+            report.stopped = str(e)
+            log(f"\n[stop] {e}")
+            _emit(notify, "risk", f"连续命中风控，本轮停止：{report.title or album_id}",
+                  str(e), album=report.title, album_id=album_id, level="error")
+            break
+        except RiskControlError as e:
+            cool = limiter.penalize(str(e))
+            store.mark(row.track_id, "failed", note=f"风控：{e}",
+                       bump_tries=True)
+            report.failed += 1
+            report.failures.append((row.track_id, str(e)))
+            log(f"{prefix}  风控，冷却 {cool / 60:.0f} 分钟")
+            _emit(notify, "risk", f"命中风控：{report.title or album_id}",
+                  f"第 {row.idx} 集被拦下，冷却 {cool / 60:.0f} 分钟后自动继续"
+                  f"（连续 {limiter.risk_streak}/{limiter.max_risk_streak} 次会停下本轮）。",
+                  album=report.title, album_id=album_id,
+                  cooldown=f"{cool / 60:.0f} 分钟")
+            continue
+        except AuthError as e:
+            store.mark(row.track_id, "forbidden", note=str(e))
+            report.forbidden += 1
+            log(f"{prefix}  无权限，跳过（不重试）")
+            continue
+        except SignError as e:
+            # 签名器不可用（设备指纹缺失 / 上报接口变了）是全局问题：
+            # 后面的每一集都会一模一样地失败，继续跑只会把整张专辑刷成
+            # failed 再白等几千次配额间隔。这一集记一次失败就停下本轮。
+            store.mark(row.track_id, "failed", note=f"签名不可用：{e}")
+            report.failed += 1
+            report.failures.append((row.track_id, str(e)))
+            report.stopped = f"签名不可用：{e}"
+            log(f"\n[stop] 签名不可用：{e}")
+            _emit(notify, "risk", f"签名接口不可用：{report.title or album_id}",
+                  str(e), album=report.title, album_id=album_id, level="error")
+            break
+        except XmdError as e:
+            store.mark(row.track_id, "failed", note=str(e), bump_tries=True)
+            report.failed += 1
+            report.failures.append((row.track_id, str(e)))
+            log(f"{prefix}  失败：{e}")
+            continue
+
+        chain = track.candidates(quality)
+        if not chain:
+            store.mark(row.track_id, "failed", note="无可用地址", bump_tries=True)
+            report.failed += 1
+            log(f"{prefix}  无可用地址")
+            continue
+
+        title = clean_title(track.title or row.title, meta.title)
+        total_hint = album.total or total
+
+        # 已存在且非空：视为已完成（重启续传的主要命中点）。
+        # 逐个档位试后缀，因为上次可能是降级成 MP3 落地的。
+        existing = None
+        for cand in chain:
+            probe = _dest_for(album_dir, row.idx, title, cand.ext, total_hint,
+                              max_chars=path_budget)
+            if probe.exists() and probe.stat().st_size > 0:
+                existing = (cand, probe)
+                break
+        if existing:
+            cand, dest = existing
+            if library:
+                dest, info = _finalize(dest, meta, album_id, row, title,
+                                       total_hint, cover_bytes, log)
+            store.mark(row.track_id, "done", path=str(dest), qtype=cand.type,
+                       bitrate=cand.bitrate, file_size=dest.stat().st_size,
+                       note="")
+            report.skipped += 1
+            log(f"{prefix}  已存在，跳过")
+            limiter.mark_ok()
+            continue
+
+        saved = _download_first(http, chain, album_dir=album_dir, index=row.idx,
+                               title=title, total=total_hint,
+                               max_chars=path_budget, log=log)
+        if saved is None:
+            store.mark(row.track_id, "failed", note="所有档位均下载失败",
+                       bump_tries=True)
+            report.failed += 1
+            report.failures.append((row.track_id, "所有档位均下载失败"))
+            log(f"{prefix}  全部档位失败")
+            continue
+
+        cand, dest, size = saved
+        info = AudioInfo()
+        if library:
+            dest, info = _finalize(dest, meta, album_id, row, title,
+                                   total_hint, cover_bytes, log)
+            size = dest.stat().st_size if dest.exists() else size
+        store.mark(row.track_id, "done", path=str(dest), qtype=cand.type,
+                   bitrate=info.bitrate or cand.bitrate, file_size=size, note="")
+        report.done += 1
+        limiter.mark_ok()
+        measured = f"  实测 {info.bitrate}k" if info.bitrate else ""
+        log(f"{prefix}  {cand.type:<8} {size / 1048576:.1f} MB{measured}"
+            f"  → {dest.name}")
+
+    report.elapsed = time.time() - started
+    return report
+
+
+def _dest_for(album_dir: Path, index: int, title: str, ext: str,
+              total: int, *, max_chars: int = 240) -> Path:
+    return album_dir / track_path(index, title, ext, total=total,
+                                  max_chars=max_chars)
+
+
+def _finalize(dest: Path, meta, album_id: str, row, title: str, total: int,
+              cover: bytes | None, log=print):
+    """改正后缀 + 写标签；失败只告警，不让这一集作废。"""
+    try:
+        return finalize(
+            dest, title=title, album=book_name(meta),
+            artist=meta.author or meta.narrator or "", index=row.idx,
+            total=total, genre=meta.category or "",
+            comment=f"ximalaya:{album_id}/{row.track_id}", cover=cover)
+    except XmdError as e:
+        log(f"      [warn] {e}（文件保留，重新归档可补）")
+        return fix_extension(dest), AudioInfo()
+
+
+def _download_first(http, chain, *, album_dir: Path, index: int, title: str,
+                    total: int, max_chars: int = 240, log=print):
+    """按降级链试地址；返回 (candidate, 落地路径, 字节数) 或 None。
+
+    尺寸偏差超过 5% 的文件会被删掉再换下一个档位，避免残缺文件混进媒体库。
+    后缀跟着实际档位走——降级到 MP3 就存 .mp3，不能沿用首选的 .m4a。
+    """
+    for cand in chain:
+        dest = _dest_for(album_dir, index, title, cand.ext, total,
+                         max_chars=max_chars)
+        try:
+            size = http.download(cand.url, dest)
+        except XmdError as e:
+            log(f"      {cand.type} 下载失败：{e}")
+            continue
+
+        if cand.file_size and abs(size / cand.file_size - 1) > SIZE_TOLERANCE:
+            log(f"      {cand.type} 尺寸异常（{size} vs {cand.file_size}），丢弃")
+            try:
+                dest.unlink()
+            except OSError:
+                pass
+            continue
+        return cand, dest, size
+    return None
+
+
+@dataclass
+class QueueReport:
+    albums: list[RunReport] = field(default_factory=list)
+    stopped: str = ""
+
+    @property
+    def done(self) -> int:
+        return sum(r.done for r in self.albums)
+
+    @property
+    def skipped(self) -> int:
+        return sum(r.skipped for r in self.albums)
+
+    @property
+    def failed(self) -> int:
+        return sum(r.failed for r in self.albums)
+
+    @property
+    def forbidden(self) -> int:
+        return sum(r.forbidden for r in self.albums)
+
+    @property
+    def elapsed(self) -> float:
+        return sum(r.elapsed for r in self.albums)
+
+
+def finish_job(store, album_id: str, report: RunReport, *,
+               dry_run: bool = False, notify=None) -> str:
+    """把一次运行的结果落成任务状态，返回最终状态。
+
+    四种结局：
+    - `done`    全下完了
+    - `pending` 还有集没轮到（--limit 截断、列表又更新），下次继续，不算失败
+    - `failed`  有失败集等着重试，不会在循环里自动空转，要 `stillstream resume`
+    - `paused`  用户主动暂停
+
+    也是**唯一**的「专辑级结局」出口，所以推送（完成/失败/暂停）挂在这里，
+    免得每个调用点各写一遍、还写得不一样。
+    """
+    if dry_run:
+        return ""
+
+    counts = store.counts(album_id)
+    left = counts["pending"] + counts["failed"]
+    if report.stopped == "用户暂停":
+        state, note = "paused", report.stopped
+    elif report.stopped == "外部停止":
+        # 「停止」不是失败：放回队列，下次点开始就接着下
+        state, note = "pending", "用户停止"
+    elif report.stopped:
+        state, note = "failed", report.stopped
+    elif left and not counts["failed"]:
+        # 只是这次没轮完（--limit 截断 / 列表又更新了），下次接着下，别算成失败
+        state, note = "pending", f"剩余 {left} 集未下"
+    elif left:
+        state, note = "failed", f"剩余 {left} 集待重试"
+    else:
+        state, note = "done", ""
+
+    store.set_job_state(album_id, state, note=note,
+                        title=report.title or None,
+                        folder=report.folder or None)
+
+    album = report.title or album_id
+    total = sum(counts.values())
+    common = dict(album=report.title or album_id, album_id=album_id,
+                  total=total, done=counts["done"], left=left,
+                  failed=counts["failed"], forbidden=counts["forbidden"],
+                  elapsed=_fmt_dur(report.elapsed))
+    if state == "done":
+        extra = (f"（其中 {counts['forbidden']} 集会员专享，跳过）"
+                 if counts["forbidden"] else "")
+        _emit(notify, "album_done", f"《{album}》下载完成",
+              f"全部 {total} 集已入库，本次新增 {report.done} 集，"
+              f"耗时 {_fmt_dur(report.elapsed)}{extra}。", **common)
+    elif state == "failed":
+        why = f"首个失败：{report.failures[0][1][:80]}" if report.failures else ""
+        _emit(notify, "album_failed", f"《{album}》有 {left} 集没下成功",
+              f"本次失败 {report.failed} 集，共 {total} 集。"
+              f"下次点「开始下载」会继续重试。{why}", **common)
+    elif state == "paused":
+        _emit(notify, "paused", f"《{album}》已暂停",
+              f"剩 {left} 集没下，点「开始下载」接着下。", **common)
+    return state
+
+
+def run_queue(cfg, *, source, store: Store, limiter: RateLimiter, http,
+              quality: Quality | None = None,
+              staging: Path | None = None,
+              library: Path | None = None,
+              max_tracks: int | None = None,
+              budget: TrackBudget | None = None,
+              dry_run: bool = False,
+              sync: bool = True,
+              on_track=None,
+              on_album=None,
+              should_stop=None,
+              notify=None,
+              log=print) -> QueueReport:
+    """按入队顺序依次跑完所有 pending 任务。
+
+    顺序执行而不是并发：并发会同时占用多份配额，还会让风控信号混在一起，
+    分不清是哪本专辑触发的。
+
+    `budget` 是本次运行的全局集数余额；给了它就以它为准，`max_tracks`
+    退化成「单张专辑最多几集」的旧语义（仅命令行 --limit 单专辑路径用）。
+    """
+    queue = QueueReport()
+
+    # 一轮里每张专辑只跑一次。`--limit` 跑完会回到 pending（还有集没轮到），
+    # 不带这个集合的话 `next_job()` 会立刻把它再捡起来，原地打转。
+    # --dry-run 同样不改状态，靠它避免死循环。
+    seen: set[str] = set()
+
+    while True:
+        if budget is not None and budget.exhausted:
+            log(f"本次上限 {budget.limit} 集已用完，停下。")
+            break
+
+        job = store.next_job(exclude=seen)
+        if not job:
+            if not queue.albums:
+                log("队列里没有待下载的任务。用 `stillstream add <albumId>` 添加。")
+            break
+
+        if should_stop and should_stop():
+            queue.stopped = "外部停止"
+            break
+
+        album_id = job["album_id"]
+        seen.add(album_id)
+        if not dry_run:
+            store.set_job_state(album_id, "running", note="")
+        if on_album:
+            try:
+                on_album(album_id)
+            except Exception:       # noqa: BLE001 - 回调不该影响下载
+                pass
+        log(f"\n{'=' * 60}")
+
+        album_limit = budget.left if budget is not None else max_tracks
+        if album_limit == 0:        # 余额刚好用完，别为 0 集起一轮
+            break
+
+        report = run_album(
+            cfg, album_id, source=source, store=store, limiter=limiter,
+            http=http, quality=quality, staging=staging, library=library,
+            max_tracks=album_limit, dry_run=dry_run, sync=sync,
+            on_track=on_track, should_stop=should_stop, notify=notify, log=log)
+        queue.albums.append(report)
+        if budget is not None:
+            # 按「实际排进本轮」的集数扣，不是按成功集数：跳过的、失败的
+            # 也占用了配额和请求，算成没花掉就会超上限。
+            budget.consume(report.planned)
+
+        if report.stopped:
+            queue.stopped = report.stopped
+            finish_job(store, album_id, report, notify=notify)
+            log(f"[stop] {report.stopped}")
+            break
+
+        if dry_run:
+            continue
+
+        finish_job(store, album_id, report, notify=notify)
+
+    return queue
+

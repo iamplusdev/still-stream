@@ -1,0 +1,706 @@
+# -*- coding: utf-8 -*-
+"""Web 接口：起一个真的 HTTP 服务打请求，不 mock 传输层。
+
+这些测试全部在临时目录里跑，碰不到用户的真实任务库和媒体库。
+"""
+from __future__ import annotations
+
+import json
+import threading
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+from stillstream.domain.models import AlbumMeta, AlbumTrack
+from stillstream.store import Store
+from stillstream.web import api as api_mod
+from stillstream.web.api import Api
+from stillstream.web.server import Handler
+from stillstream.web import worker as worker_mod
+from stillstream.web.worker import Worker
+
+TOKEN = "s3cret"
+
+
+def _config(tmp_path: Path, *, token: str = "", data_dir: Path | None = None) -> Path:
+    data = data_dir or (tmp_path / "data")
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        "# 用户注释要保住\n"
+        "[paths]\n"
+        f'data_dir = "{data.as_posix()}"\n'
+        f'staging_dir = "{(tmp_path / "staging").as_posix()}"\n'
+        "\n[rate]\n"
+        "per_hour = 300\n"
+        "gap_min = 9\n"
+        "gap_max = 16\n"
+        "\n[web]\n"
+        "port = 8765\n"
+        f'token = "{token}"\n'
+        "auto_start = false\n",
+        encoding="utf-8",
+    )
+    return cfg
+
+
+class Client:
+    def __init__(self, base: str, token: str = ""):
+        self.base = base
+        self.token = token
+
+    def text(self, path: str) -> tuple[int, str]:
+        """取非 JSON 资源（页面、样式、脚本）。"""
+        with urllib.request.urlopen(self.base + path, timeout=10) as resp:
+            return resp.status, resp.read().decode("utf-8")
+
+    def request(self, method: str, path: str, body: dict | None = None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.base + path, data=data, method=method)
+        if data:
+            req.add_header("Content-Type", "application/json")
+        if self.token:
+            req.add_header("X-Stillstream-Token", self.token)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, json.loads(resp.read().decode() or "{}")
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode()
+            try:
+                return e.code, json.loads(raw or "{}")
+            except json.JSONDecodeError:
+                return e.code, {"raw": raw}
+
+
+@pytest.fixture()
+def server(tmp_path, monkeypatch):
+    cfg = _config(tmp_path)
+    worker = Worker(config_path=cfg, default_autopilot=False)
+    api = Api(worker, config_path=cfg)
+
+    Handler.api = api
+    Handler.token = ""          # 不带口令的实例，token 单独测
+    Handler.ui_bytes = b"<html>ui</html>"
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    port = httpd.server_address[1]
+
+    store = Store(tmp_path / "data" / "tasks.db")
+    store.add_job("1001", title="三体 | 全本")
+    store.sync_tracks("1001", [])
+    store.close()
+
+    yield Client(f"http://127.0.0.1:{port}"), tmp_path, cfg, api
+    httpd.shutdown()
+    httpd.server_close()
+
+
+def test_ui_and_state(server):
+    client, tmp_path, _cfg, _api = server
+    status, body = client.request("GET", "/api/state")
+    assert status == 200
+    assert body["queue"]["jobs"] == 1
+    assert body["worker"]["running"] is False
+    assert body["paths"]["data"].endswith("data")
+    assert body["settings_brief"]["per_hour"] == 300
+
+
+def test_jobs_uses_clean_title(server):
+    client, *_ = server
+    status, body = client.request("GET", "/api/jobs")
+    assert status == 200
+    job = body["jobs"][0]
+    assert job["album_id"] == "1001"
+    assert job["title"] == "三体"          # 竖线后的运营说明去掉了
+    assert job["state"] == "pending"
+
+
+def test_add_rejects_bad_and_delisted(server, monkeypatch):
+    client, *_ = server
+
+    status, body = client.request("POST", "/api/add", {"album_id": "abc"})
+    assert status == 400
+
+    # 已下架专辑：接口字段全空
+    monkeypatch.setattr(api_mod, "fetch_album_meta",
+                        lambda http, aid: AlbumMeta(album_id=aid))
+    status, body = client.request("POST", "/api/add", {"album_id": "2002"})
+    assert status == 404
+    assert "下架" in body["error"]
+
+
+def test_add_ok(server, monkeypatch):
+    client, *_ = server
+    monkeypatch.setattr(
+        api_mod, "fetch_album_meta",
+        lambda http, aid: AlbumMeta(album_id=aid, title="沙丘 | 第一部",
+                                    author="弗兰克", narrator="某人"))
+    status, body = client.request("POST", "/api/add", {"album_id": "3003"})
+    assert status == 200
+    assert body["title"] == "沙丘"
+    assert "沙丘" in body["folder"]
+    status, body = client.request("GET", "/api/jobs")
+    assert [j["album_id"] for j in body["jobs"]] == ["1001", "3003"]
+
+
+def test_settings_roundtrip_keeps_comments(server):
+    client, tmp_path, cfg, _api = server
+    status, body = client.request("PUT", "/api/settings", {
+        "rate": {"per_hour": 150, "gap_min": 5, "gap_max": 9},
+        "risk": {"max_streak": 4},
+        "web": {"auto_start": True, "idle_seconds": 120},
+    })
+    assert status == 200, body
+    text = cfg.read_text(encoding="utf-8")
+    assert "# 用户注释要保住" in text
+    assert "per_hour = 150" in text
+    assert "max_streak = 4" in text
+    assert "auto_start = true" in text
+
+    status, body = client.request("GET", "/api/settings")
+    assert body["rate"]["per_hour"] == 150
+    assert body["risk"]["max_streak"] == 4
+
+
+def test_settings_rejects_bad_quality(server):
+    client, *_ = server
+    status, body = client.request("PUT", "/api/settings",
+                                  {"quality": {"prefer": "ultra"}})
+    assert status == 400
+
+
+def test_notify_settings_roundtrip(server):
+    client, _tmp, cfg, _api = server
+    status, body = client.request("GET", "/api/settings")
+    assert body["notify"]["enabled"] is False
+    assert "{log}" in body["notify"]["body"]
+
+    status, body = client.request("PUT", "/api/settings", {"notify": {
+        "enabled": True,
+        "url": "http://192.168.2.11:7404/message",
+        "timeout": 6,
+        "body": '{"title": "{t}", "content": "{log}", "level": "{level}"}',
+        "on_done": True, "on_failed": True, "on_risk": True,
+        "on_paused": False, "on_start": True,
+    }})
+    assert status == 200, body
+    status, body = client.request("GET", "/api/settings")
+    assert body["notify"]["url"] == "http://192.168.2.11:7404/message"
+    assert body["notify"]["enabled"] is True
+    assert body["notify"]["on_start"] is True
+    assert body["notify"]["on_paused"] is False
+    # 模板存进去要还能读回来（字面量字符串，不带一堆转义）
+    assert '"title": "{t}"' in cfg.read_text(encoding="utf-8")
+
+
+def test_notify_settings_reject_bad_url_template_and_empty_url(server):
+    client, *_ = server
+    status, body = client.request("PUT", "/api/settings",
+                                  {"notify": {"url": "192.168.2.11:7404"}})
+    assert status == 400 and "http" in body["error"]
+
+    status, body = client.request("PUT", "/api/settings",
+                                  {"notify": {"body": '{"a": }'}})
+    assert status == 400 and "JSON" in body["error"]
+
+    # 开了推送却没填地址：拦在保存之前，别等下载完才发现发不出去
+    status, body = client.request("PUT", "/api/settings",
+                                  {"notify": {"enabled": True, "url": ""}})
+    assert status == 400 and "地址" in body["error"]
+
+
+def test_notify_test_endpoint_posts_current_form(server, sink):
+    client, _tmp, _cfg, _api = server
+    status, body = client.request("POST", "/api/notify/test", {
+        "url": sink.url,
+        "body": '{"title": "{t}", "content": "{log}", "level": "{level}"}',
+        "timeout": 5,
+    })
+    assert status == 200, body
+    assert body["ok"] is True
+    assert len(sink.requests) == 1
+    sent = json.loads(sink.requests[0]["body"])
+    assert "测试推送" in sent["title"]
+    assert sent["level"] == "info"
+
+
+def test_notify_test_endpoint_rejects_garbage(server):
+    client, *_ = server
+    status, body = client.request("POST", "/api/notify/test", {"url": ""})
+    assert status == 400
+    status, body = client.request("POST", "/api/notify/test",
+                                  {"url": "ftp://x/y"})
+    assert status == 400
+
+
+def test_settings_masks_cookie_and_accepts_new_one(server):
+    client, _tmp, cfg, _api = server
+    status, body = client.request("GET", "/api/settings")
+    assert body["cookie"]["has_cookie"] is False
+
+    status, _ = client.request("PUT", "/api/settings",
+                               {"cookie": {"value": "1&_token=" + "x" * 40}})
+    assert status == 200
+    assert "1&_token=" in cfg.read_text(encoding="utf-8")
+
+    status, body = client.request("GET", "/api/settings")
+    assert body["cookie"]["has_cookie"] is True
+    assert "……" in body["cookie"]["masked"]          # 只回掩码
+
+
+def test_delete_preview_then_confirm(server):
+    client, tmp_path, _cfg, _api = server
+    audio = tmp_path / "staging" / "1001" / "0001 第1集.m4a"
+    audio.parent.mkdir(parents=True)
+    audio.write_bytes(b"x" * 10)
+
+    store = Store(tmp_path / "data" / "tasks.db")
+    store._conn.execute(
+        "INSERT INTO track (track_id, album_id, idx, title, state, path) "
+        "VALUES ('t1','1001',1,'第1集','done',?)", (str(audio),))
+    store._conn.commit()
+    store.close()
+
+    status, body = client.request("DELETE", "/api/jobs/1001?with_files=1")
+    assert status == 200
+    assert body["need_confirm"] is True
+    assert body["files"] == [str(audio)]
+    assert audio.exists()                       # 预览不动文件
+
+    store = Store(tmp_path / "data" / "tasks.db")
+    assert store.job("1001") is not None        # 预览也不动库
+    store.close()
+
+    status, body = client.request("DELETE", "/api/jobs/1001?with_files=1&yes=1")
+    assert status == 200
+    assert body["files_removed"] == 1
+    assert not audio.exists()
+    store = Store(tmp_path / "data" / "tasks.db")
+    assert store.job("1001") is None
+    store.close()
+
+
+def test_board_returns_snapshot_then_unchanged(server):
+    """/api/board 一次给全；rev 没变时只回空壳，前端连 DOM 都不用碰。"""
+    client, *_ = server
+    status, body = client.request("GET", "/api/board")
+    assert status == 200
+    assert body["state"]["queue"]["jobs"] == 1
+    assert [j["album_id"] for j in body["jobs"]] == ["1001"]
+    assert "logs" not in body          # 没传 since 就不带日志
+
+    status, again = client.request("GET", f"/api/board?rev={body['rev']}")
+    assert status == 200
+    assert again == {"rev": body["rev"], "unchanged": True}
+
+    status, full = client.request("GET", f"/api/board?rev=0&since=0")
+    assert "logs" in full              # 带 since 才回日志
+
+
+def test_board_rev_changes_after_write(server):
+    client, tmp_path, *_ = server
+    _, first = client.request("GET", "/api/board")
+
+    store = Store(tmp_path / "data" / "tasks.db")
+    store.set_job_state("1001", "paused", note="用户暂停")
+    store.close()
+
+    _, second = client.request("GET", f"/api/board?rev={first['rev']}")
+    assert second.get("unchanged") is not True
+    assert second["jobs"][0]["state"] == "paused"
+
+
+def test_add_writes_total_so_queue_shows_count(server, monkeypatch):
+    """刚识别完就入队时还没同步章节，读 album.total 才不会显示「0 集」。"""
+    client, *_ = server
+    monkeypatch.setattr(
+        api_mod, "fetch_album_meta",
+        lambda http, aid: AlbumMeta(album_id=aid, title="沙丘",
+                                    track_count=42))
+    status, body = client.request("POST", "/api/add", {"album_id": "4004"})
+    assert status == 200
+
+    _, jobs = client.request("GET", "/api/jobs")
+    added = next(j for j in jobs["jobs"] if j["album_id"] == "4004")
+    assert added["track_count"] == 42
+    assert added["left"] == 42
+
+
+def test_autostart_skips_after_user_stop(tmp_path, monkeypatch):
+    """上次是用户主动停止的，容器重启不该自己又跑起来。"""
+    cfg = tmp_path / "config.toml"
+    cfg.write_text('[paths]\n'
+                   f'data_dir = "{(tmp_path / "data").as_posix()}"\n'
+                   '\n[web]\nauto_start = true\n', encoding="utf-8")
+    worker = Worker(config_path=cfg, default_autopilot=False)
+
+    store = Store(tmp_path / "data" / "tasks.db")
+    store.add_job("7001", title="有待下的")
+    store.set_flag("run_state", "stopped")
+    store.close()
+
+    started: list = []
+    monkeypatch.setattr(worker, "start",
+                        lambda **kw: (started.append(kw), (True, "开跑"))[1])
+    ok, message = worker.autostart_if_needed()
+    assert ok is False
+    assert "停止" in message
+    assert started == []               # 没有偷偷开线程
+
+
+def test_autostart_runs_when_last_state_is_idle(tmp_path, monkeypatch):
+    cfg = tmp_path / "config.toml"
+    cfg.write_text('[paths]\n'
+                   f'data_dir = "{(tmp_path / "data").as_posix()}"\n'
+                   '\n[web]\nauto_start = true\n', encoding="utf-8")
+    worker = Worker(config_path=cfg, default_autopilot=False)
+    store = Store(tmp_path / "data" / "tasks.db")
+    store.add_job("7002", title="有待下的")
+    store.set_flag("run_state", "idle")
+    store.close()
+
+    started: list = []
+    monkeypatch.setattr(worker, "start",
+                        lambda **kw: (started.append(kw), (True, "开跑"))[1])
+    ok, _msg = worker.autostart_if_needed()
+    assert ok is True and started and started[0]["autopilot"] is True
+
+
+def test_autostart_respects_auto_start_off(tmp_path):
+    cfg = _config(tmp_path)            # 这份配置 auto_start = false
+    worker = Worker(config_path=cfg, default_autopilot=False)
+    ok, message = worker.autostart_if_needed()
+    assert ok is False
+    assert "auto_start" in message
+
+
+def test_limiter_is_reused_across_rounds(tmp_path):
+    """限速器跨轮复用：每轮新建等于每小时配额被清零。"""
+    from stillstream.config import load_config, patch_config
+
+    cfg_path = _config(tmp_path)
+    worker = Worker(config_path=cfg_path, default_autopilot=False)
+    cfg = load_config(cfg_path)
+
+    first = worker._limiter_for(cfg)
+    assert worker._limiter_for(cfg) is first       # 同一份配置不重建
+
+    first.served = 7
+    patch_config(cfg_path, {"rate": {"per_hour": 120}})
+    changed = worker._limiter_for(load_config(cfg_path))
+    assert changed is not first                    # 参数变了才换新的
+    assert changed.per_hour == 120
+    assert changed.served == 7                     # 界面上的数字别掉回 0
+
+
+def test_delete_keeps_files_outside_library_roots(server):
+    """库目录外的路径一律不删：换过目录 / 库被外部写过时，那可能是别人的文件。"""
+    client, tmp_path, _cfg, _api = server
+    inside = tmp_path / "staging" / "1001" / "0001 第1集.m4a"
+    outside = tmp_path / "elsewhere" / "别处.m4a"
+    for p in (inside, outside):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"x" * 10)
+
+    store = Store(tmp_path / "data" / "tasks.db")
+    store._conn.executemany(
+        "INSERT INTO track (track_id, album_id, idx, title, state, path) "
+        "VALUES (?,?,'1','x','done',?)",
+        [("t1", "1001", str(inside)), ("t2", "1001", str(outside))])
+    store._conn.commit()
+    store.close()
+
+    status, body = client.request("DELETE", "/api/jobs/1001?with_files=1")
+    assert status == 200
+    assert body["files"] == [str(inside)]
+    assert body["outside"] == [str(outside)]
+
+    status, body = client.request("DELETE", "/api/jobs/1001?with_files=1&yes=1")
+    assert status == 200
+    assert body["files_removed"] == 1
+    assert body["files_kept"] == 1
+    assert not inside.exists()
+    assert outside.exists()             # 白名单外的文件必须还在
+    assert "未删" in body["message"]
+
+
+def test_ui_assets_are_served_from_disk(tmp_path):
+    """ui.html 引用的 css/js 必须真的能取到——拆文件后最容易漏的就是这个。"""
+    from stillstream.web import server as server_mod
+
+    cfg = _config(tmp_path)
+    worker = Worker(config_path=cfg, default_autopilot=False)
+    Handler.api = Api(worker, config_path=cfg)
+    Handler.token = ""
+    Handler.ui_bytes = server_mod.UI_FILE.read_bytes()
+    Handler.assets = {p: ((server_mod.WEB_DIR / name).read_bytes(), ctype)
+                      for p, (name, ctype) in server_mod.ASSETS.items()}
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        client = Client(base)
+        status, html = client.text("/")
+        assert status == 200
+        assert "/ui.css" in html and "/ui.js" in html
+
+        status, css = client.text("/ui.css")
+        assert status == 200 and "--accent" in css
+
+        status, js = client.text("/ui.js")
+        assert status == 200 and "api/board" in js
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_token_required(tmp_path):
+    cfg = _config(tmp_path, token=TOKEN)
+    worker = Worker(config_path=cfg, default_autopilot=False)
+    api = Api(worker, config_path=cfg)
+    Handler.api = api
+    Handler.token = TOKEN
+    Handler.ui_bytes = b"<html>ui</html>"
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        anon = Client(base)
+        assert anon.request("GET", "/api/state")[0] == 401
+        ok = Client(base, token=TOKEN)
+        assert ok.request("GET", "/api/state")[0] == 200
+        # 页面本身不校验，口令只挡数据
+        with urllib.request.urlopen(base + "/", timeout=5) as resp:
+            assert resp.status == 200
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_stop_when_idle_is_harmless(tmp_path):
+    worker = Worker(config_path=_config(tmp_path), default_autopilot=False)
+    ok, message = worker.stop()
+    assert ok is False
+    assert "没有在跑" in message
+    assert worker.status()["running"] is False
+
+
+def test_settings_keeps_crlf_line_endings(tmp_path):
+    """Windows 上的 config.toml 是 CRLF，写回别把整份文件改成 LF。"""
+    data = tmp_path / "data"
+    cfg = tmp_path / "config.toml"
+    cfg.write_bytes(
+        ("# 注释\r\n[paths]\r\n"
+         f'data_dir = "{data.as_posix()}"\r\n'
+         "\r\n[rate]\r\nper_hour = 300\r\n").encode("utf-8"))
+
+    worker = Worker(config_path=cfg, default_autopilot=False)
+    api = Api(worker, config_path=cfg)
+    status, _ = api.save_settings({"rate": {"per_hour": 200}})
+    assert status == 200
+    raw = cfg.read_bytes()
+    assert b"\r\n" in raw and raw.count(b"\n") == raw.count(b"\r\n")
+    assert b"per_hour = 200" in raw
+    assert b"# \xe6\xb3\xa8\xe9\x87\x8a" in raw      # 注释还在
+
+
+def test_paused_job_still_counts_as_pending(tmp_path):
+    """暂停是队列的常态，首页不能因此显示「待下载 0 集」。"""
+    cfg = _config(tmp_path)
+    store = Store(tmp_path / "data" / "tasks.db")
+    store.add_job("1001", title="三体")
+    store.sync_tracks("1001", [AlbumTrack(f"t{i}", f"第{i}集", i) for i in (1, 2, 3)])
+    store.mark("t1", "done", path="a.m4a")
+    store.set_job_state("1001", "paused")
+    store.close()
+
+    api = Api(Worker(config_path=cfg, default_autopilot=False), config_path=cfg)
+    status, body = api.get("/api/state", {})
+    assert status == 200
+    assert body["queue"]["done"] == 1
+    assert body["queue"]["pending"] == 2
+    # 300 集/小时下 2 集不足 0.1 小时，ETA 会取整成 0；只验口径不验具体值
+    assert body["queue"]["eta_hours"] >= 0
+
+
+# ---- 识别（只读，不入队） ----
+def test_probe_reports_counts_and_does_not_enqueue(server, monkeypatch):
+    client, tmp_path, cfg, api = server
+    monkeypatch.setattr(
+        api_mod, "fetch_album_meta",
+        lambda http, aid: AlbumMeta(album_id=aid, title="沙丘 | 第一部",
+                                    author="弗兰克", narrator="某人",
+                                    track_count=100, avg_duration=600))
+    status, body = client.request("POST", "/api/probe", {"album_id": "4004"})
+    assert status == 200
+    assert body["title"] == "沙丘"                 # 竖线后的说明去掉
+    assert body["track_count"] == 100
+    assert body["avg_duration"] == 600
+    assert body["total_seconds"] == 60000
+    assert body["eta_hours"] == 0.3                # 100 集 / 300 集每小时
+    assert body["per_hour"] == 300
+    assert body["in_queue"] is False
+    # 只是认一认，不该写进队列
+    status, body = client.request("GET", "/api/jobs")
+    assert [j["album_id"] for j in body["jobs"]] == ["1001"]
+
+
+def test_probe_marks_album_already_in_queue(server, monkeypatch):
+    client, *_ = server
+    monkeypatch.setattr(
+        api_mod, "fetch_album_meta",
+        lambda http, aid: AlbumMeta(album_id=aid, title="三体",
+                                    track_count=10, avg_duration=60))
+    status, body = client.request("POST", "/api/probe", {"album_id": "1001"})
+    assert status == 200
+    assert body["in_queue"] is True
+    assert body["state"] == "pending"
+    assert body["label"] == "排队"
+
+
+def test_probe_rejects_bad_id(server):
+    client, *_ = server
+    status, body = client.request("POST", "/api/probe", {"album_id": "not-an-id"})
+    assert status == 400
+    assert "不合法" in body["error"]
+
+
+def test_probe_unknown_album(server, monkeypatch):
+    client, *_ = server
+    monkeypatch.setattr(api_mod, "fetch_album_meta",
+                        lambda http, aid: AlbumMeta(album_id=aid))
+    status, body = client.request("POST", "/api/probe", {"album_id": "9999"})
+    assert status == 404
+
+
+# ---- 全局控制：开始 / 暂停 / 停止 要真的能管整个队列 ----
+def test_prepare_queue_heals_orphan_running_job(tmp_path):
+    """线程死掉后任务卡在 running：next_job 只捡 pending，会被永久跳过。
+
+    这正是「点开始下载没反应」的来源，启动前必须接回来。
+    """
+    cfg = _config(tmp_path)
+    worker = Worker(config_path=cfg, default_autopilot=False)
+    store = Store(tmp_path / "data" / "tasks.db")
+    store.add_job("2002", title="孤儿任务")
+    store.set_job_state("2002", "running")
+    store.close()
+
+    stale, resumed, retried = worker._prepare_queue()
+    assert (stale, resumed, retried) == (1, 0, 0)
+    store = Store(tmp_path / "data" / "tasks.db")
+    assert store.job("2002")["state"] == "pending"
+    store.close()
+
+
+def test_prepare_queue_resumes_paused_and_failed(tmp_path):
+    cfg = _config(tmp_path)
+    worker = Worker(config_path=cfg, default_autopilot=False)
+    db = tmp_path / "data" / "tasks.db"
+    store = Store(db)
+    store.add_job("3001", title="暂停的")
+    store.add_job("3002", title="失败的")
+    store.sync_tracks("3002", [AlbumTrack(track_id="t1", title="第1集", index=1)])
+    store.mark("t1", "failed", bump_tries=True)
+    store.set_job_state("3001", "paused", note="用户暂停")
+    store.set_job_state("3002", "failed", note="剩余 1 集待重试")
+    store.close()
+
+    assert worker._prepare_queue() == (0, 1, 1)
+    store = Store(db)
+    assert {j["album_id"] for j in store.jobs(("pending",))} == {"3001", "3002"}
+    # 没撞满上限的失败集放回 pending，tries 不清零
+    assert store.counts("3002")["pending"] == 1
+    store.close()
+
+
+def test_start_on_empty_queue_says_why(tmp_path):
+    worker = Worker(config_path=_config(tmp_path), default_autopilot=False)
+    ok, msg = worker.start()
+    assert ok is False
+    assert "没有待下载" in msg
+    assert not worker.running
+
+
+def test_pause_marks_every_running_job(tmp_path, monkeypatch):
+    """队列模式下 _album_id 可能还是空的，只按它标就会漏。"""
+    cfg = _config(tmp_path)
+    worker = Worker(config_path=cfg, default_autopilot=False)
+    db = tmp_path / "data" / "tasks.db"
+    store = Store(db)
+    for aid in ("4001", "4002"):
+        store.add_job(aid, title=aid)
+        store.set_job_state(aid, "running")
+    store.close()
+
+    monkeypatch.setattr(Worker, "running", property(lambda self: True))
+    ok, _msg = worker.pause()
+    assert ok and worker._paused is True
+    store = Store(db)
+    assert {j["album_id"] for j in store.jobs(("paused",))} == {"4001", "4002"}
+    store.close()
+
+
+class _DummySrc:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_run_once_heals_job_when_round_raises(tmp_path, monkeypatch):
+    """未知异常（曾经是缺 device_info 的裸 OSError）不能把线程带走。"""
+    cfg = _config(tmp_path)
+    worker = Worker(config_path=cfg, default_autopilot=False)
+    db = tmp_path / "data" / "tasks.db"
+    store = Store(db)
+    store.add_job("5001", title="会崩的")
+    store.close()
+
+    def boom(*_a, **_k):
+        s = Store(db)
+        s.set_job_state("5001", "running", note="")
+        s.close()
+        raise OSError("模拟打包漏了 device_info_default.json")
+
+    # 编排已经收到 pipeline，Worker 只是把 run_targets 引进自己命名空间
+    monkeypatch.setattr(worker_mod, "run_targets", boom)
+    monkeypatch.setattr(worker_mod, "PcSource", lambda *_a, **_k: _DummySrc())
+
+    assert worker._run_once(None, None) is True      # 不抛
+    store = Store(db)
+    job = store.job("5001")
+    assert job["state"] == "pending"
+    assert "中断" in job["note"]
+    store.close()
+
+
+def test_retry_requeues_failed_tracks(server):
+    client, tmp_path, _cfg, _api = server
+    db = tmp_path / "data" / "tasks.db"
+    store = Store(db)
+    store.sync_tracks("1001", [AlbumTrack(track_id=f"9{i}", title=f"第{i}集",
+                                          index=i) for i in (1, 2, 3)])
+    for tid in ("91", "92", "93"):
+        for _ in range(3):
+            store.mark(tid, "failed", bump_tries=True)   # tries 撞满
+    store.set_job_state("1001", "failed", note="剩余 3 集待重试")
+    store.close()
+
+    status, body = client.request("POST", "/api/jobs/1001/retry")
+    assert status == 200
+    assert "3" in body["message"]
+    store = Store(db)
+    assert store.job("1001")["state"] == "pending"
+    assert store.counts("1001")["pending"] == 3
+    assert all(t.tries == 0 for t in store.all_tracks("1001"))
+    store.close()
+
+
+def test_retry_unknown_job(server):
+    client, *_ = server
+    status, body = client.request("POST", "/api/jobs/9999/retry")
+    assert status == 404

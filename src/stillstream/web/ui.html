@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="auto">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>静流 Stillstream · 控制台</title>
+<link rel="stylesheet" href="/ui.css">
+</head>
+<body>
+<div class="topbar">
+  <div class="topbar-in">
+    <div class="brand"><b>stillstream</b><small>静流 · 喜马拉雅归档</small></div>
+    <div class="status" id="status"><span class="dot"></span><span id="statusText">连接中…</span></div>
+    <div class="spacer"></div>
+    <div class="actions">
+      <!-- 运行控制不在这儿：挪到「下载队列」的区块头，和队列本身待在一起 -->
+      <button class="btn icon ghost" id="btnTheme" title="切换主题" aria-label="切换主题"></button>
+    </div>
+  </div>
+</div>
+
+<div class="wrap">
+  <div class="tabs" role="tablist">
+    <button class="tab" role="tab" id="tabBtn-jobs" data-tab="jobs"
+            aria-controls="tab-jobs" aria-selected="true">任务</button>
+    <button class="tab" role="tab" id="tabBtn-settings" data-tab="settings"
+            aria-controls="tab-settings" aria-selected="false">设置</button>
+    <button class="tab" role="tab" id="tabBtn-logs" data-tab="logs"
+            aria-controls="tab-logs" aria-selected="false">日志</button>
+  </div>
+
+  <!-- ========== 任务 ========== -->
+  <section id="tab-jobs" role="tabpanel" aria-labelledby="tabBtn-jobs">
+    <div class="card stats-band">
+      <div class="stat">
+        <div class="k">队列任务</div>
+        <div class="v" id="sJobs">–</div>
+        <div class="bar" style="visibility:hidden"><i></i></div>
+      </div>
+      <div class="stat">
+        <div class="k">已完成</div>
+        <div class="v" id="sDone">–<small>集</small></div>
+        <div class="bar ok"><i id="sDoneBar"></i></div>
+      </div>
+      <div class="stat">
+        <div class="k">待下载</div>
+        <div class="v" id="sLeft">–<small>集</small></div>
+        <div class="bar warn"><i id="sLeftBar"></i></div>
+      </div>
+      <div class="stat">
+        <div class="k">本小时配额</div>
+        <div class="v" id="sQuota">–<small>集</small></div>
+        <div class="bar"><i id="sQuotaBar"></i></div>
+      </div>
+    </div>
+
+    <div class="card now" id="now">
+      <div class="now-top">
+        <div class="now-title" id="nowTitle">正在下载</div>
+        <div class="now-sub" id="nowSub"></div>
+      </div>
+      <div class="bar"><i id="nowBar"></i></div>
+      <div class="now-meta">
+        <span id="nowTrack"></span>
+        <span id="nowCount"></span>
+      </div>
+    </div>
+
+    <section class="block">
+      <div class="block-hd">
+        <div class="head">
+          <h2>新增专辑</h2>
+          <p class="sub">粘贴链接或 ID 先识别，看清集数和下载耗时再决定加不加；可一次粘多个</p>
+        </div>
+      </div>
+      <div class="card add">
+        <input type="text" id="albumInput" placeholder="例如 33476331 或 https://www.ximalaya.com/album/33476331">
+        <button class="btn primary" id="btnProbe">识别专辑</button>
+      </div>
+      <div class="probes" id="probes"></div>
+    </section>
+
+    <section class="block">
+      <div class="block-hd">
+        <div class="head">
+          <h2>下载队列 <span class="count-badge" id="queueCount"></span></h2>
+          <p class="sub" id="queueHint"></p>
+        </div>
+        <div class="spacer"></div>
+        <div class="queue-ctl">
+          <label class="inline-num" for="runLimit" title="整轮运行总共下这么多集就停，跨专辑共享；留空或 0 = 不限">
+            本次最多 <input type="number" id="runLimit" min="0" step="10" placeholder="不限"> 集
+          </label>
+          <button class="btn primary" id="btnStart">开始下载</button>
+          <button class="btn" id="btnPause">暂停</button>
+          <button class="btn" id="btnStop">停止</button>
+        </div>
+      </div>
+      <div class="jobs" id="jobs"><div class="card empty"><b>还没有任务</b>先在上面识别一个专辑，点「加入队列」</div></div>
+    </section>
+  </section>
+
+  <!-- ========== 设置 ========== -->
+  <section id="tab-settings" role="tabpanel" aria-labelledby="tabBtn-settings" hidden>
+    <div class="set-layout">
+      <nav class="set-nav" id="setNav" aria-label="设置分区">
+        <div class="set-nav-title">设置项</div>
+        <button class="set-nav-item" data-set="quality">音质</button>
+        <button class="set-nav-item" data-set="pace">下载节奏</button>
+        <button class="set-nav-item" data-set="risk">风控保护</button>
+        <button class="set-nav-item" data-set="paths">目录</button>
+        <button class="set-nav-item" data-set="schedule">自动调度</button>
+        <button class="set-nav-item" data-set="notify">消息推送</button>
+        <button class="set-nav-item" data-set="account">账号与网络</button>
+      </nav>
+
+      <div class="set-body">
+        <section class="set-block" id="set-quality">
+          <div class="card form-card">
+            <div class="hd">
+              <h3>音质</h3>
+              <p>付费集向服务端申请的档位；服务端只返回账号已授权的音质，申请高一点不会变低。</p>
+            </div>
+            <div class="bd">
+              <div class="fields">
+                <div class="field">
+                  <label>首选音质</label>
+                  <select id="f-quality">
+                    <option value="high">高（优先 M4A_128）</option>
+                    <option value="standard">标准</option>
+                    <option value="low">省流量</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>付费集档位 level<span>2–3，默认 3</span></label>
+                  <input type="number" id="f-level" min="0" max="3" step="1">
+                  <span class="hint">越靠前越多 AAC；某些专辑上限就是 128k MP3</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="set-block" id="set-pace">
+          <div class="card form-card">
+            <div class="hd">
+              <h3>下载节奏</h3>
+              <p>宁慢勿封。每集之间随机间隔，叠加每小时上限，把平均速率压在平台的封控线以下。</p>
+            </div>
+            <div class="bd">
+              <div class="fields">
+                <div class="field">
+                  <label>每小时最多下载<span>集</span></label>
+                  <input type="number" id="f-per-hour" min="1" max="1500" step="10">
+                  <span class="hint">300 集/小时 ≈ 900 次请求，平台封控线约 400 集/小时</span>
+                </div>
+                <div class="field">
+                  <label>章节列表刷新间隔<span>分钟</span></label>
+                  <input type="number" id="f-sync" min="0" max="1440" step="10">
+                  <span class="hint">0 = 每次运行都重拉列表（新更快的专辑会费请求）</span>
+                </div>
+                <div class="field">
+                  <label>曲间间隔下限<span>秒</span></label>
+                  <input type="number" id="f-gap-min" min="0" max="300" step="1">
+                </div>
+                <div class="field">
+                  <label>曲间间隔上限<span>秒</span></label>
+                  <input type="number" id="f-gap-max" min="0" max="600" step="1">
+                  <span class="hint">9–16 秒均值 12.5 秒 ≈ 288 集/小时</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="set-block" id="set-risk">
+          <div class="card form-card">
+            <div class="hd">
+              <h3>风控保护</h3>
+              <p>命中风控后整批冷却，连续命中就保存进度退出，不硬撑。</p>
+            </div>
+            <div class="bd">
+              <div class="fields">
+                <div class="field">
+                  <label>风控冷却<span>分钟（最短–最长）</span></label>
+                  <div class="range-2">
+                    <input type="number" id="f-cool-min" min="1" max="600" step="5" aria-label="冷却最短分钟">
+                    <span class="dash">–</span>
+                    <input type="number" id="f-cool-max" min="1" max="600" step="5" aria-label="冷却最长分钟">
+                  </div>
+                </div>
+                <div class="field">
+                  <label>连续命中几次熔断<span>次</span></label>
+                  <input type="number" id="f-streak" min="1" max="20" step="1">
+                  <span class="hint">达到次数就保存进度退出，不硬撑</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="set-block" id="set-paths">
+          <div class="card form-card">
+            <div class="hd">
+              <h3>目录</h3>
+              <p>音频先落到工作目录；填了媒体库目录就直接下进媒体库并写标签，Ting Reader 扫这里。</p>
+            </div>
+            <div class="bd">
+              <div class="fields">
+                <div class="field full">
+                  <label>媒体库目录<span>留空则只下到工作目录</span></label>
+                  <input type="text" id="f-library" placeholder="例如 D:\Media\audiobooks 或 /library">
+                </div>
+                <div class="field">
+                  <label>工作目录<span>任务库与未归档音频</span></label>
+                  <input type="text" id="f-staging" placeholder="留空 = 数据目录/staging">
+                </div>
+                <div class="field">
+                  <label>数据目录<span>只读展示</span></label>
+                  <input type="text" id="f-data" disabled>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="set-block" id="set-schedule">
+          <div class="card form-card">
+            <div class="hd">
+              <h3>自动调度</h3>
+              <p>长期挂 NAS 时让它在队列有任务时自己开始，不用每天点按钮。</p>
+            </div>
+            <div class="bd">
+              <div class="fields">
+                <div class="field">
+                  <label>自动开始</label>
+                  <label class="switch"><input type="checkbox" id="f-autostart"><span>队列有待下任务就自动跑</span></label>
+                </div>
+                <div class="field">
+                  <label>检查间隔<span>秒</span></label>
+                  <input type="number" id="f-idle" min="30" max="86400" step="30">
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="set-block" id="set-notify">
+          <div class="card form-card">
+            <div class="hd">
+              <h3>消息推送</h3>
+              <p>下完一张专辑、有失败集、命中风控时，往你的地址 POST 一段消息。任何「POST 一段 JSON」的服务都能接：自建机器人、Bark、Server酱、ntfy、飞书都行。</p>
+            </div>
+            <div class="bd">
+              <div class="fields">
+                <div class="field">
+                  <label>启用推送</label>
+                  <label class="switch"><input type="checkbox" id="f-notify-on"><span>按下面的时机发消息</span></label>
+                </div>
+                <div class="field">
+                  <label>超时<span>秒</span></label>
+                  <input type="number" id="f-notify-timeout" min="1" max="30" step="1">
+                  <span class="hint">发不出去就放弃这一条，不会拖住下载</span>
+                </div>
+                <div class="field full">
+                  <label>推送地址<span>POST</span></label>
+                  <input type="url" id="f-notify-url" placeholder="http://192.168.2.11:7404/message">
+                </div>
+                <div class="field full">
+                  <label>推送时机<span>勾哪个发哪个</span></label>
+                  <div class="checks">
+                    <label><input type="checkbox" id="f-on-done"> 专辑下载完成</label>
+                    <label><input type="checkbox" id="f-on-failed"> 有失败集</label>
+                    <label><input type="checkbox" id="f-on-risk"> 命中风控</label>
+                    <label><input type="checkbox" id="f-on-paused"> 被暂停</label>
+                    <label><input type="checkbox" id="f-on-start"> 开始下载</label>
+                  </div>
+                </div>
+                <div class="field full">
+                  <label>消息模板<span>JSON；占位符在发送时替换</span></label>
+                  <textarea id="f-notify-body" class="code" spellcheck="false"></textarea>
+                  <span class="hint">
+                    可用占位符：<code>{t}</code> 标题 · <code>{log}</code> 正文 ·
+                    <code>{level}</code> info/warning/error · <code>{event}</code> ·
+                    <code>{album}</code> · <code>{album_id}</code> ·
+                    <code>{done}</code>/<code>{total}</code>/<code>{left}</code> ·
+                    <code>{failed}</code> · <code>{cooldown}</code> · <code>{elapsed}</code> ·
+                    <code>{time}</code>
+                  </span>
+                  <div class="inline-actions">
+                    <button class="btn sm" id="btnNotifySample">填入示例</button>
+                    <button class="btn sm" id="btnNotifyTest">发送测试</button>
+                    <span class="hint" id="notifyTestHint">改完不需要先保存，测试用当前填的内容</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="set-block" id="set-account">
+          <div class="card form-card">
+            <div class="hd">
+              <h3>账号与网络</h3>
+              <p>VIP 集需要登录 Cookie，否则拿不到播放地址；监听地址与口令决定谁能打开这个页面。</p>
+            </div>
+            <div class="bd">
+              <div class="fields">
+                <div class="field full">
+                  <label>Cookie<span id="cookieState"></span></label>
+                  <textarea id="f-cookie" spellcheck="false"
+                    placeholder="粘贴浏览器 F12 → Network → 任意请求里的 Cookie 整串"></textarea>
+                  <span class="hint">留空表示不改，填了完整串才会覆盖（这里只显示掩码）。形如
+                    <code>1&amp;_token=…; web_login=…</code>，不要带 <code>Cookie:</code> 前缀</span>
+                </div>
+                <div class="field">
+                  <label>监听地址<span>改完要重启</span></label>
+                  <!-- 输入框而不是下拉：配置里可能是某个具体内网 IP，下拉里
+                       没有这个值时 value 设不上，静默停在 127.0.0.1，用户
+                       一点保存就写回「仅本机」，远程访问自己就断了。 -->
+                  <input type="text" id="f-host" list="hostPresets" spellcheck="false"
+                         placeholder="127.0.0.1">
+                  <datalist id="hostPresets">
+                    <option value="127.0.0.1">仅本机（推荐给 Windows）</option>
+                    <option value="0.0.0.0">局域网（NAS 用，建议配口令）</option>
+                  </datalist>
+                  <span class="hint">0.0.0.0 = 所有网卡；也可以填某块网卡的具体 IP</span>
+                </div>
+                <div class="field">
+                  <label>端口<span>改完要重启</span></label>
+                  <input type="number" id="f-port" min="1024" max="65535" step="1">
+                </div>
+                <div class="field full">
+                  <label>访问口令<span>留空则不校验</span></label>
+                  <input type="text" id="f-token" placeholder="局域网暴露时强烈建议设置">
+                  <span class="hint" id="tokenState"></span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <div class="save-bar">
+          <button class="btn primary" id="btnSave">保存设置</button>
+          <!-- saveHint 与 cfgPath 必须平级：保存成功时会把 saveHint 的文本整体替换，
+               曾经把 cfgPath 嵌在里面，结果一次保存就把它连子树一起抹掉，
+               紧跟着的 loadSettings() 再写这个节点就报 null。 -->
+          <span class="hint"><span id="saveHint">保存后立即写入</span> · 当前配置：<code id="cfgPath">config.toml</code></span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ========== 日志 ========== -->
+  <section id="tab-logs" role="tabpanel" aria-labelledby="tabBtn-logs" hidden>
+    <div class="logbar">
+      <h2 style="font-size:14px;margin:0">运行日志</h2>
+      <div class="spacer"></div>
+      <label class="switch"><input type="checkbox" id="autoScroll" checked><span style="font-size:12.5px;color:var(--text-3)">自动滚动</span></label>
+      <button class="btn sm ghost" id="btnClearLog">清屏</button>
+    </div>
+    <div class="logbox" id="logbox"><div class="logempty">还没有日志。在「下载队列」里点「开始下载」后，这里会实时滚动。</div></div>
+  </section>
+</div>
+
+<div id="toast"></div>
+<div id="modalRoot"></div>
+<!-- 页面结构。样式在 ui.css、脚本在 ui.js，三者由 server.py 分别回；
+     改完都要重启服务（ui 是进程级缓存，Ctrl+F5 刷不出来）。 -->
+<script src="/ui.js" defer></script>
+</body>
+</html>
