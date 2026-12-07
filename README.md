@@ -45,7 +45,7 @@ Windows 上下了一半，把 `data/` 和媒体库搬到 NAS，接着下不会�
 ### Docker（NAS / 服务器，最省事）
 
 镜像已发布到 Docker Hub：[`iamplusdev/still-stream`](https://hub.docker.com/r/iamplusdev/still-stream)
-（`latest` 跟主干，另有 `0.2.1` / `0.2` 版本 tag）。
+（`latest` 跟主干，另有 `0.2.2` / `0.2` 版本 tag）。
 
 ```bash
 mkdir -p ~/still-stream/{config,data,library}
