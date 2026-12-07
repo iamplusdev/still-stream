@@ -312,6 +312,75 @@ def test_board_rev_changes_after_write(server):
     assert second["jobs"][0]["state"] == "paused"
 
 
+def test_running_job_without_worker_is_marked_interrupted(server):
+    """库里写着「下载中」而线程其实没跑（进程被杀 / 容器重启过）。
+
+    这时顶栏是「空闲」，卡片却还挂着绿色的「下载中」——看着像在下，其实
+    一动不动。状态不能改（自愈逻辑靠它认孤儿），但标签必须说实话。
+    """
+    client, tmp_path, *_ = server
+    store = Store(tmp_path / "data" / "tasks.db")
+    store.set_job_state("1001", "running")
+    store.close()
+
+    _, body = client.request("GET", "/api/jobs")
+    job = body["jobs"][0]
+    assert job["state"] == "running"          # 状态留着，交给 heal_jobs 接回
+    assert job["interrupted"] is True
+    assert job["label"] == "已中断"
+
+
+def test_running_job_with_live_worker_is_not_interrupted(server):
+    """线程在跑时，同一个状态就该是正常的「下载中」。"""
+    client, tmp_path, _, api = server
+    store = Store(tmp_path / "data" / "tasks.db")
+    store.set_job_state("1001", "running")
+    store.close()
+
+    class _FakeWorker:
+        def status(self):
+            return {"running": True, "current": {}, "quota": {}, "budget": {}}
+
+        log_seq = 0
+
+    api.worker = _FakeWorker()
+    _, body = client.request("GET", "/api/jobs")
+    job = body["jobs"][0]
+    assert job["interrupted"] is False
+    assert job["label"] == "下载中"
+
+
+def test_finished_job_reports_finished_at(server):
+    """下完的卡片右下角要能说清「什么时候下完的」，而不是留一片空白。"""
+    client, tmp_path, *_ = server
+    store = Store(tmp_path / "data" / "tasks.db")
+    store.set_job_state("1001", "done")
+    store.close()
+
+    _, body = client.request("GET", "/api/jobs")
+    job = body["jobs"][0]
+    assert job["label"] == "已完成"
+    assert job["finished_at"] and job["finished_at"] > 0
+
+
+def test_queue_reports_effective_rate_and_finished_jobs(server):
+    """ETA 按「配额与曲间抖动里较小的那层」算。
+
+    配额 300 集/h，曲间 9~16s（均值 12.5s ≈ 288 集/h），真实速度是 288。
+    按 300 报时间会乐观 4%，几百集的专辑差出小半个钟头。
+    """
+    client, tmp_path, *_ = server
+    _, body = client.request("GET", "/api/state")
+    assert body["queue"]["rate"] == 288.0
+    assert body["queue"]["jobs_done"] == 0
+
+    store = Store(tmp_path / "data" / "tasks.db")
+    store.set_job_state("1001", "done")
+    store.close()
+    _, body = client.request("GET", "/api/state")
+    assert body["queue"]["jobs_done"] == 1
+
+
 def test_add_writes_total_so_queue_shows_count(server, monkeypatch):
     """刚识别完就入队时还没同步章节，读 album.total 才不会显示「0 集」。"""
     client, *_ = server

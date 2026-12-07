@@ -167,6 +167,7 @@ stillstream run                    # 探完水再跑整个队列
 - `running / pending / paused / failed / done` 状态落 SQLite，**每集落地后才写库**，
   不会出现「库里说完成、磁盘上没有」；
 - **状态自愈**：进程被杀后残留的 `running` 会在下次启动时接回 `pending`；
+  这之前页面会把它标成「已中断」而不是假装还在下，点「继续」就能接回；
   暂停的任务在「开始下载」时恢复；失败章节按 `tries` 上限重试，撞满的不再重锤；
 - 暂停/继续/停止可作用于**整条队列**，也可以对单个任务操作；
 - `--limit N` 是**整轮共享的预算**（跨专辑递减），不是每张专辑都给 N 集。
@@ -178,7 +179,8 @@ stillstream run                    # 探完水再跑整个队列
 - 队列区块自带开始/暂停/停止与本次上限，控制的就是下面这一列任务。
 - 任务卡显示进度条、已下/总集数、预计剩余时间，失败可一键重试。
 - 设置页改完即写 `config.toml`（保留原行尾），日志页增量拉取。
-- 轮询走单接口 `/api/board` 并带 `rev` 指纹，数据没变只回「没变」；
+- 轮询走单接口 `/api/board` 并带 `rev` 指纹，数据没变只回「没变」；标签页切到后台
+  就停掉轮询，回来先强制取一次——不为一屏看不见的界面白烧请求；
   任务列表按 `albumId` 复用节点，不整块重画。
 - 无构建步骤：`ui.html` / `ui.css` / `ui.js` 三个静态文件，标准库直接托管。
 
@@ -344,7 +346,7 @@ still-stream/
 │   └── web/             Web 控制台（ui.html / ui.css / ui.js + 线程与 API）
 ├── docker/              Dockerfile、entrypoint、wsl-test.sh、push.sh、hub-push.py
 ├── docs/                设计规格（设计-静流.md）、控制台截图
-├── tests/               180 条测试（含真实录音样本的标识向量）
+├── tests/               184 条测试（含真实录音样本的标识向量）
 └── config.example.toml  配置模板```
 
 ---
@@ -352,7 +354,7 @@ still-stream/
 ## 开发
 
 ```bash
-python -m pytest -q            # 180 passed
+python -m pytest -q            # 184 passed
 python -m compileall -q src
 bash docker/wsl-test.sh        # WSL/Linux 里构建镜像并冒烟（--down 关闭）
 ```

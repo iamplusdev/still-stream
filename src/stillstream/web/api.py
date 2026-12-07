@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import time
+import zlib
 from pathlib import Path
 from .. import __version__
 from ..adapters.catalog import fetch_album_meta
@@ -33,6 +34,23 @@ def _mask(value: str) -> str:
     if len(v) <= 16:
         return "已设置（" + str(len(v)) + " 字符）"
     return f"{v[:8]}……{v[-6:]}（{len(v)} 字符）"
+
+
+def _eff_rate(cfg) -> float:
+    """有效集速：配额与曲间抖动里较小的那一层。
+
+    页面上的「剩余约 x 小时」原先直接拿 `per_hour` 算，但实际节流是三层串联：
+    配额、曲间 9~16s 抖动（均值 12.5s ≈ 288 集/h）、撞风控冷却。默认设置下
+    按 300/h 报时间会乐观 4% 左右，几百集的专辑差出小半个钟头；配额调低时
+    抖动不再起作用，这时又以配额为准。取两层的最小值，宁可报得慢一点。
+
+    冷却按「不该发生」处理，没算进去——真要天天撞风控，先该看的是节奏太急。
+    """
+    per_hour = max(1.0, float(cfg.per_hour or 1))
+    gap = (float(cfg.gap_min or 0) + float(cfg.gap_max or 0)) / 2
+    if gap <= 0:                     # 抖动关掉了（gap 填 0），只看配额
+        return per_hour
+    return max(1.0, min(per_hour, 3600.0 / gap))
 
 
 def _num(raw, default: float, *, lo: float, hi: float) -> float:
@@ -213,10 +231,14 @@ class Api:
         if client_rev == rev:
             return 200, {"rev": rev, "unchanged": True}
 
+        st = self._render_state(cfg, rows)
         payload = {
             "rev": rev,
-            "state": self._render_state(cfg, rows),
-            "jobs": self._render_jobs(cfg, rows),
+            "state": st,
+            # 把已经取到的线程状态传进去，省掉一次 worker.status()——
+            # 两处各查一次的话，「有没有在下」这件事可能读到两个时刻
+            "jobs": self._render_jobs(cfg, rows,
+                                      running=bool(st["worker"].get("running"))),
         }
         if "since" in query:
             try:
@@ -241,9 +263,10 @@ class Api:
             len(rows),
             _db_stamp(Path(cfg.data_dir) / "tasks.db"),
         )
-        # 同一进程里两侧算的是同一个值，不需要稳定哈希；取 31 位是为了
-        # 让 URL 里的数字不至于长得离谱。
-        return hash(stamp) & 0x7FFFFFFF
+        # 同一进程里两侧算的是同一个值，但**不能**用内置 hash()：stamp 里有
+        # 字符串，CPython 的 str 哈希带 PYTHONHASHSEED 随机化，进程一重启
+        # rev 就整体变一遍，前端缓存的指纹必然作废一次。crc32 稳定且够用。
+        return zlib.crc32(repr(stamp).encode("utf-8")) & 0x7FFFFFFF
 
     def state(self) -> dict:
         cfg, rows = self._snapshot()
@@ -259,13 +282,15 @@ class Api:
                       for r in rows if r["state"] != "done")
         done = sum(r["done_count"] or 0 for r in rows)
         total = sum(r["track_count"] or 0 for r in rows)
-        per_hour = cfg.per_hour or 1
+        jobs_done = sum(1 for r in rows if r["state"] == "done")
+        rate = _eff_rate(cfg)
         return {
             "version": __version__,
             "worker": self.worker.status(),
             "queue": {"jobs": len(rows), "done": done, "total": total,
-                      "pending": pending,
-                      "eta_hours": round(pending / per_hour, 1)},
+                      "pending": pending, "jobs_done": jobs_done,
+                      "rate": round(rate, 1),
+                      "eta_hours": round(pending / rate, 1)},
             "paths": {
                 "data": str(cfg.data_dir),
                 "library": str(cfg.library_dir or ""),
@@ -284,27 +309,38 @@ class Api:
         cfg, rows = self._snapshot()
         return self._render_jobs(cfg, rows)
 
-    def _render_jobs(self, cfg, rows: list[dict]) -> list[dict]:
-        per_hour = cfg.per_hour or 1
+    def _render_jobs(self, cfg, rows: list[dict],
+                     *, running: bool | None = None) -> list[dict]:
+        rate = _eff_rate(cfg)
+        if running is None:
+            running = bool(self.worker.status().get("running"))
         out = []
         for r in rows:
             total = r["track_count"] or 0
             done = r["done_count"] or 0
             # left 与首页「待下载」同口径：扣掉会员专享、下不动的那些集
             left = max(0, total - done - (r["forbidden_count"] or 0))
+            # 库里写着「下载中」、线程其实没在跑（进程被杀 / 容器重启过），
+            # 这张卡就是假的：顶栏明明「空闲」，卡片却说在下载。别改状态，
+            # 只换标签——点「继续」还能把它接回来，改状态反而会让自愈逻辑
+            # 分不清哪些是真的在下。
+            interrupted = r["state"] == "running" and not running
+            state = r["state"]
             out.append({
                 "album_id": r["album_id"],
                 "title": safe_name(r["title"], drop_after_pipe=True,
                                    maxlen=60, default=""),
                 "folder": r["folder"] or "",
-                "state": r["state"],
-                "label": JOB_LABEL.get(r["state"], r["state"]),
+                "state": state,
+                "label": "已中断" if interrupted else JOB_LABEL.get(state, state),
+                "interrupted": interrupted,
                 "track_count": total,
                 "done_count": done,
                 "forbidden_count": r["forbidden_count"] or 0,
                 "left": left,
                 "percent": round(done * 100 / total, 1) if total else 0,
-                "eta_hours": round(left / per_hour, 1) if total else None,
+                "eta_hours": round(left / rate, 1) if total else None,
+                "finished_at": r.get("finished_at"),
                 "note": r["note"] or "",
                 "order_no": r["order_no"],
             })

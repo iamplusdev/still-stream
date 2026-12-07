@@ -126,6 +126,15 @@ const fmtHours = (h) => {
   return (Math.round(h / 2.4) / 10) + " 天";
 };
 
+/* 完成时间只报「月-日 时:分」：任务卡上没人关心年份，写全了反而挤。
+   秒级时间戳（store 里存的 time.time()）不是毫秒，别忘乘 1000。 */
+const fmtWhen = (ts) => {
+  const d = new Date((ts || 0) * 1000);
+  if (!ts || isNaN(d.getTime())) return "–";
+  const p = (n) => String(n).padStart(2, "0");
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+};
+
 function setStatus(kind, text) {
   const pill = $("#status");
   pill.className = "status" + (kind ? " " + kind : "");
@@ -169,11 +178,16 @@ function renderState(s) {
 
   const donePct = q.total ? Math.min(100, (q.done / q.total) * 100) : 0;
   const leftPct = q.total ? Math.min(100, (q.pending / q.total) * 100) : 0;
+  const jobsPct = q.jobs ? Math.min(100, ((q.jobs_done || 0) / q.jobs) * 100) : 0;
   $("#sDoneBar").style.width = donePct + "%";
   $("#sLeftBar").style.width = leftPct + "%";
+  $("#sJobsBar").style.width = jobsPct + "%";
   $("#sQuotaBar").style.width = Math.min(100, (used / Math.max(1, cap)) * 100) + "%";
   const hintParts = [];
-  if (q.pending) hintParts.push(`剩余约 ${fmtHours(q.eta_hours)}（按 ${cap} 集/小时）`);
+  // cap 是「每小时配额」，但真实的集速是配额和曲间抖动里较小的那个；
+  // 报 ETA 的用后者，解释原因时才提配额，免得两个数字互相打架。
+  const rate = q.rate || cap;
+  if (q.pending) hintParts.push(`剩余约 ${fmtHours(q.eta_hours)}（按 ${rate} 集/小时）`);
   const budget = w.budget;
   if (budget && budget.limit) {
     hintParts.push(budget.left > 0
@@ -206,7 +220,13 @@ const jobNodes = new Map();      // album_id → { card, refs, state }
 
 function actionButtons(job) {
   const wrap = el("div", "job-side");
-  if (job.state === "paused") {
+  if (job.interrupted) {
+    // 「下载中」但线程其实停了（进程被杀 / 容器重启）：给的是「继续」，
+    // 不是「暂停」——对着一个没在跑的任务点暂停只会让人更糊涂。
+    const b = el("button", "btn sm", "继续");
+    b.onclick = () => jobAction(job.album_id, "resume");
+    wrap.appendChild(b);
+  } else if (job.state === "paused") {
     const b = el("button", "btn sm", "继续");
     b.onclick = () => jobAction(job.album_id, "resume");
     wrap.appendChild(b);
@@ -249,12 +269,15 @@ function buildJob(job) {
   const fill = el("i");
   bar.appendChild(fill);
   prog.appendChild(bar);
-  left.appendChild(prog);
 
   // 右侧一格装「状态标签 + 操作」，别分两列，窄屏才不会挤成一团
   const side = el("div", "job-side");
   card.appendChild(left);
   card.appendChild(side);
+  // 进度条直接挂在卡片上（不在左列里）：`.job` 是 1fr/auto 两列，右侧
+  // 按钮组宽度一变左列就跟着变，条子的右端会在每张卡之间错开几个像素。
+  // 让它跨两列，四张卡的条就永远等长。
+  card.appendChild(prog);
 
   return { card, refs: { title, note, countText, etaText, bar, fill, side }, state: "" };
 }
@@ -269,22 +292,30 @@ function updateJob(node, job) {
   refs.countText.textContent = job.track_count
     ? `${job.done_count} / ${job.track_count} 集`
     : "未同步章节";
-  refs.etaText.textContent = job.eta_hours ? "约 " + fmtHours(job.eta_hours) : "";
+  // 下完的任务「预计剩余」已经没有意义，那块位置改成说清什么时候下完的
+  if (job.state === "done" && job.finished_at) {
+    refs.etaText.textContent = "完成于 " + fmtWhen(job.finished_at);
+  } else {
+    refs.etaText.textContent = job.eta_hours ? "约 " + fmtHours(job.eta_hours) : "";
+  }
   refs.fill.style.width = (job.percent || 0) + "%";
   refs.bar.className = "bar" + (job.state === "done" ? " ok" : "");
 
-  // 状态没变就别重建右侧：按钮只在「暂停/继续/重试」之间切
-  if (node.state !== job.state) {
-    node.state = job.state;
+  // 状态没变就别重建右侧：按钮只在「暂停/继续/重试」之间切。
+  // 键里带上 interrupted——同样是 running，「真在下」和「已中断」要换按钮。
+  const chipKey = (job.interrupted ? "interrupted:" : "") + job.state;
+  if (node.state !== chipKey) {
+    node.state = chipKey;
     refs.side.innerHTML = "";
     const side = actionButtons(job);
     while (side.firstChild) refs.side.appendChild(side.firstChild);
-    const chip = el("span", "chip " + job.state, job.label);
+    const chip = el("span", "chip " + (job.interrupted ? "interrupted" : job.state),
+                    job.label);
     refs.side.prepend(chip);
   } else {
     const chip = refs.side.firstChild;
     if (chip) {
-      chip.className = "chip " + job.state;
+      chip.className = "chip " + (job.interrupted ? "interrupted" : job.state);
       chip.textContent = job.label;
     }
   }
@@ -913,4 +944,28 @@ document.querySelectorAll(".tab").forEach((tab) => {
 /* ---------------- 启动 ---------------- */
 refresh({ force: true });
 activateTab((location.hash || "#jobs").slice(1));
-store.timer = setInterval(() => refresh(), 2000);
+
+/* 后台标签页不该继续打接口：切走的页面每两秒一次请求纯属白烧，
+   手机上更是实打实费电。回前台先强制取一次——离开的这段时间里
+   队列可能已经跑完几集、状态全变了，靠 rev 还能对上但不如直接要全量。 */
+function startPolling() {
+  if (store.timer) return;
+  store.timer = setInterval(() => refresh(), 2000);
+}
+
+function stopPolling() {
+  if (!store.timer) return;
+  clearInterval(store.timer);
+  store.timer = null;
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    stopPolling();
+  } else {
+    refresh({ force: true });
+    startPolling();
+  }
+});
+
+if (!document.hidden) startPolling();
