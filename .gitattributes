@@ -8,3 +8,5 @@
 *.toml text eol=lf
 *.md   text eol=lf
 *.json text eol=lf
+# Docker Hub 的短描述是一行纯文本，进去什么字符就上什么字符
+docker/hub-short.txt text eol=lf
