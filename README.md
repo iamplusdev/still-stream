@@ -284,6 +284,16 @@ still-stream/
 
 浏览器里存的登录口令与主题偏好也会自动从旧键迁过来。
 
+包本身换了名字，所以**装过旧版的话要重装一次**（配置与任务库不受影响）：
+
+```bash
+python -m pip uninstall -y xmd-archive
+python -m pip install -e .
+```
+
+Docker 侧同理：`docker compose build --no-cache && docker compose up -d`，
+旧容器 `xmd-archive` 可以 `docker rm -f` 掉。
+
 ---
 
 ## 开发
