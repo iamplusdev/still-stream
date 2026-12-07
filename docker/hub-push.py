@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""把仓库 README 同步到 Docker Hub 的仓库页面（描述 + 完整 README）。
+
+Docker Hub 的仓库页有两块文字：一行短描述（搜索结果和列表页显示的那句）和
+一页完整 README。手动复制粘贴的问题是**会忘**——镜像更新了、README 还是三个月前
+的版本，装的人照着旧文档操作。所以放到发版流程里，跟 `docker push` 一起走。
+
+只依赖标准库：发版脚本跑在裸机、容器、WSL 里都可能，不为一次 HTTP PATCH 装 requests。
+
+用法：
+    python3 docker/hub-push.py                       # 用默认仓库与 README
+    python3 docker/hub-push.py --dry-run             # 只渲染，不发请求
+    python3 docker/hub-push.py --repo me/foo --readme README.md
+
+鉴权复用 `docker login` 写下的凭据（~/.docker/config.json 里的 base64 auth），
+所以正常情况下不需要额外配 token。支持 DOCKER_HUB_USER / DOCKER_HUB_TOKEN
+环境变量覆盖（CI 里用）。
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+try:
+    import pwd
+except ImportError:                      # Windows 上没有，退回 ~
+    pwd = None
+
+HUB_API = "https://hub.docker.com/v2/repositories"
+GH = "iamplusdev/still-stream"
+BRANCH = "main"
+SHORT_MAX = 100          # Docker Hub 的短描述上限，超了会被截断
+
+
+def _real_home() -> Path:
+    """取真实家目录。
+
+    从 Windows 侧 `wsl -e ...` 调过来时 `$HOME` 可能被改写指向 Windows 用户目录，
+    `~/.docker/config.json` 就找不到了。passwd 里的那一条才是真的。
+    """
+    if pwd is not None:
+        try:
+            return Path(pwd.getpwuid(os.getuid()).pw_dir)
+        except (KeyError, AttributeError):
+            pass
+    return Path(os.path.expanduser("~"))
+
+
+def _credentials() -> tuple[str, str]:
+    """从 docker 凭据文件里解出 (用户名, 令牌)。"""
+    user = os.environ.get("DOCKER_HUB_USER", "").strip()
+    token = os.environ.get("DOCKER_HUB_TOKEN", "").strip()
+    if user and token:
+        return user, token
+
+    cfg_dir = Path(os.environ.get("DOCKER_CONFIG") or (_real_home() / ".docker"))
+    cfg_path = cfg_dir / "config.json"
+    if not cfg_path.exists():
+        raise SystemExit(f"[错误] 找不到 {cfg_path}，先执行 docker login")
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+
+    auths = cfg.get("auths") or {}
+    for key, entry in auths.items():
+        if "docker.io" not in key and "index.docker.io" not in key:
+            continue
+        raw = (entry or {}).get("auth")
+        if raw:
+            name, _, secret = base64.b64decode(raw).decode("utf-8").partition(":")
+            if name and secret:
+                return name, secret
+    if cfg.get("credsStore") or cfg.get("credHelpers"):
+        raise SystemExit(
+            "[错误] 凭据存在 credential helper 里，本脚本读不到。"
+            "改用 DOCKER_HUB_USER / DOCKER_HUB_TOKEN 环境变量传。"
+        )
+    raise SystemExit(f"[错误] {cfg_path} 里没有 docker.io 的凭据，先执行 docker login")
+
+
+def render(text: str) -> str:
+    """把 README 里指向仓库的相对路径换成绝对 URL。
+
+    Docker Hub 不解析相对链接：`![](docs/console.png)` 在 Hub 页面上是坏图，
+    `[LICENSE](LICENSE)` 点不动。GitHub 上又必须是相对路径才能在网页里相对跳转。
+    所以仓库里存相对路径，只在推送时做一次替换——保持一份 README。
+    """
+    base_raw = f"https://raw.githubusercontent.com/{GH}/{BRANCH}/"
+    base_blob = f"https://github.com/{GH}/blob/{BRANCH}/"
+
+    def fix(target: str, base: str) -> str | None:
+        if re.match(r"^[a-z][a-z0-9+.-]*://", target) or target.startswith(("#", "/", "mailto:")):
+            return None                      # 外链、锚点、绝对路径都不动
+        return base + target
+
+    def do_image(m: re.Match) -> str:
+        target = fix(m.group(2), base_raw)
+        return m.group(0) if target is None else f"![{m.group(1)}]({target})"
+
+    # 图片先走（要换成 raw 直链），剩下的相对链接再统一换 blob 页。
+    # 链接用「](target)」而不是整串匹配，是为了照顾 `[![徽章](图)](LICENSE)`
+    # 这种方括号套方括号的写法——按 alt 去匹配的话内层 ] 会把正则截断。
+    text = re.sub(r"!\[([^\]]*)\]\(([^)\s]+)\)", do_image, text)
+
+    def do_tail(m: re.Match) -> str:
+        target = fix(m.group(1), base_blob)
+        return m.group(0) if target is None else f"]({target})"
+
+    text = re.sub(r"\]\(([^)\s]+)\)", do_tail, text)
+    return text.strip() + "\n"
+
+
+def short_description(path: Path) -> str:
+    line = path.read_text(encoding="utf-8").strip().splitlines()[0].strip()
+    if len(line) > SHORT_MAX:
+        line = line[: SHORT_MAX - 1] + "…"
+    return line
+
+
+def push(repo: str, desc: str, full: str) -> None:
+    user, token = _credentials()
+    url = f"{HUB_API}/{repo}/"
+    body = json.dumps({"description": desc,
+                       "full_description": full}).encode("utf-8")
+    req = urllib.request.Request(url, data=body, method="PATCH")
+    req.add_header("Content-Type", "application/json")
+    req.add_header("Authorization", "Basic " + base64.b64encode(
+        f"{user}:{token}".encode()).decode())
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            if resp.status not in (200, 201, 202):
+                raise SystemExit(f"[失败] Hub 返回 {resp.status}")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:400]
+        hint = ""
+        if exc.code in (401, 403):
+            hint = "（令牌失效或没有该仓库的写权限，重新 docker login 试试）"
+        raise SystemExit(f"[失败] Hub 返回 {exc.code}{hint}：{detail}")
+    except urllib.error.URLError as exc:
+        raise SystemExit(f"[失败] 连不上 Docker Hub：{exc.reason}")
+
+
+def main() -> int:
+    here = Path(__file__).resolve().parent
+    root = here.parent
+    ap = argparse.ArgumentParser(description="同步 README 到 Docker Hub 仓库页")
+    ap.add_argument("--repo", default=os.environ.get("DOCKER_REPO", GH))
+    ap.add_argument("--readme", default=str(root / "README.md"))
+    ap.add_argument("--short", default=str(here / "hub-short.txt"))
+    ap.add_argument("--dry-run", action="store_true", help="只渲染并打印摘要")
+    args = ap.parse_args()
+
+    readme = Path(args.readme)
+    if not readme.exists():
+        raise SystemExit(f"[错误] 读不到 {readme}")
+    desc = short_description(Path(args.short))
+    full = render(readme.read_text(encoding="utf-8"))
+
+    print(f"==> Hub 仓库页 {args.repo}")
+    print(f"    短描述  {desc}（{len(desc)} 字符）")
+    print(f"    完整页  {len(full)} 字符 / {full.count(chr(10)) + 1} 行")
+
+    if args.dry_run:
+        bad = [ln for ln in full.splitlines()
+               if re.search(r"\]\((?!https?://|#|mailto:)[^)]+\)", ln)]
+        print(f"    相对链接剩 {len(bad)} 处"
+              + ("：" if bad else "（都换成了绝对 URL）"))
+        for ln in bad[:5]:
+            print("      " + ln.strip()[:110])
+        return 0
+
+    push(args.repo, desc, full)
+    print(f"    已更新 https://hub.docker.com/r/{args.repo}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

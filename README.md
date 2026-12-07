@@ -12,17 +12,112 @@
 按你自己的节奏慢慢下（默认 300 集/小时），撞到风控就停，下完自动整理成
 「书名 - 作者 ／ 演播/0001 标题.m4a」——带标签、带封面，媒体库软件直接扫得动。
 
-它有两个外壳，同一个内核：
+![控制台](docs/console.png)
+
+两个外壳，同一个内核、同一个任务库：
 
 | | Windows | Docker（NAS / 服务器） |
 |---|---|---|
-| 启动 | 双击 `stillstream-web.cmd` | `docker compose up -d` |
+| 启动 | 双击 `stillstream-web.cmd` | `docker run …` / `docker compose up -d` |
 | 界面 | 自动打开 `http://127.0.0.1:8765` | 浏览器开 `http://<NAS-IP>:8765` |
 | 监听 | 仅本机 | `0.0.0.0`，建议配访问口令 |
 | 适合 | 试音质、下一两本就听 | 挂机慢慢下完几百集 |
 
-两边用的是**同一个任务库**：Windows 上下了一半，把 `data/` 和媒体库搬到 NAS，
-接着下不会重来。
+Windows 上下了一半，把 `data/` 和媒体库搬到 NAS，接着下不会重来。
+
+---
+
+## 目录
+
+- [快速开始](#快速开始)（Docker / Windows / Linux，第一次填 Cookie）
+- [为什么叫「静流」](#为什么叫静流)
+- [能做什么](#能做什么)（相对两个上游新增的六件事）
+- [项目参考与致谢](#项目参考与致谢)
+- [命令一览](#命令一览) · [命名与归档](#命名与归档) · [配置](#配置)
+- [常见问题](#常见问题)
+- [项目结构](#项目结构) · [开发](#开发) · [发布镜像](#发布镜像)
+- [从 `xmd-archive` 升级](#从-xmd-archive-升级) · [合规与免责](#合规与免责)
+
+---
+
+## 快速开始
+
+### Docker（NAS / 服务器，最省事）
+
+镜像已发布到 Docker Hub：[`iamplusdev/still-stream`](https://hub.docker.com/r/iamplusdev/still-stream)
+（`latest` 跟主干，另有 `0.2.1` / `0.2` 版本 tag）。
+
+```bash
+mkdir -p ~/still-stream/{config,data,library}
+docker run -d --name still-stream --restart unless-stopped \
+  -p 8765:8765 \
+  -e TZ=Asia/Shanghai \
+  -e STILLSTREAM_WEB_TOKEN='换成你自己的口令' \
+  -v ~/still-stream/config:/config \
+  -v ~/still-stream/data:/data \
+  -v ~/still-stream/library:/library \
+  --memory 512m \
+  iamplusdev/still-stream:latest
+```
+
+浏览器打开 `http://<NAS-IP>:8765`，设置页填 Cookie 保存即可——**不必提前准备
+`config.toml`**：没有配置文件时按内置默认值跑，点一次「保存设置」才会在 `/config`
+里生成一份（只写你改过的项）。
+
+三个挂载各有分工：`/config` 放配置（Cookie、音质、限速、访问口令），`/data` 放任务库
+`tasks.db` 和还没归档的原始音频，`/library` 是媒体库——Ting Reader 之类直接扫这里，
+也可以指到你 NAS 上已有的目录。
+
+用 compose 的话（从源码构建，或删掉 `build:` 四行直接拉镜像）：
+
+```bash
+git clone https://github.com/iamplusdev/still-stream.git && cd still-stream
+mkdir -p config data library
+cp config.example.toml config/config.toml     # 填 [cookie] value；也可跳过，用网页填
+docker compose up -d --build
+```
+
+镜像架构是 `linux/amd64`。ARM（树莓派 / 部分 NAS）需要多架构清单，见
+[发布镜像](#发布镜像)。
+
+### Windows
+
+```bat
+python -m pip install -e .
+```
+
+然后双击 `stillstream-web.cmd`（控制台）或 `stillstream.cmd`（命令行）。两个 `.cmd`
+会优先用安装时记录的 Python 解释器，PATH 上没有 `python` 也能跑。
+
+### Linux / macOS
+
+```bash
+python3 -m pip install -e ".[tls]"    # 装 curl_cffi 拿真实 TLS 指纹
+stillstream doctor                    # 自检：Cookie、登录态、传输指纹、签名
+```
+
+### 第一次用：把 Cookie 填进去
+
+登录 [喜马拉雅网页版](https://www.ximalaya.com)，F12 → Network → 随便点一个
+`ximalaya.com` 请求 → 复制整条 `Cookie`。三种填法选一种：
+
+| 方式 | 怎么做 |
+|---|---|
+| 网页（推荐） | 设置 → 账号与网络 → 粘进 Cookie → 保存 |
+| 配置文件 | `config.toml` 里 `[cookie] value = "…"` |
+| 环境变量 | `STILLSTREAM_COOKIE='…'`（容器里用 `-e`） |
+
+填完跑一次 `stillstream doctor`，四项都打勾就可以入队了。
+
+```bash
+stillstream probe 836788992        # 标定音质：这集到底能给到哪一档
+stillstream add 33476331           # 加入队列（可一次给多个 ID）
+stillstream run 33476331 --limit 3 --dry-run   # 只看计划和落盘路径
+stillstream run 33476331 --limit 3             # 真下 3 集，看看风控反应
+stillstream run                    # 探完水再跑整个队列
+```
+
+中断了直接重跑同一条命令，**已完成的不会重下**，`Ctrl-C` 也安全。
 
 ---
 
@@ -37,28 +132,7 @@
 
 ---
 
-## 项目参考与致谢
-
-静流不是任何一个上游的 fork，而是**按模块取货**：接口口径、解密、签名搬过来，
-归档层、限速器、任务库、控制台是自己写的。原料来自这三个地方：
-
-| 来源 | 取用了什么 | 许可 |
-|---|---|---|
-| [844704781/ximalaya_downloader](https://github.com/844704781/ximalaya_downloader) | 章节列表接口口径（`mobile/v1/album/track`）、错误码语义（`999` / `1001` / `924` / `403`）、双通道降级经验、两年多的对抗实测结论 | AGPL-3.0 |
-| [aLIEz233/Ximalaya-Downloader-Next](https://github.com/aLIEz233/Ximalaya-Downloader-Next) | 纯 Python 的 `py_sign`（数划算 hdaa 上报换 `cadd&&sid`）、`decoder`（置换表 / 双轮 XOR / AES 密钥）、按「码率 → 编码」排序的选质算法、`.part` Range 续传与原子落盘思路 | AGPL-3.0 |
-| **Ting Reader** | 媒体库目录与命名约定（`书名 - 作者 ／ 演播`、`001-150/` 区间子目录等），按官方 FAQ 逐条实现 | 约定，非代码 |
-
-两者强项几乎不重叠：JS 版有两年对抗积累但缺归档质量，Python 版分层干净、
-纯 Python 签名免浏览器但标注 WIP。所以取货比 fork 任何一个都便宜——
-真正需要新写的只有**归档层 + 限速器 + 调度 + 控制台**。
-
-> **许可**：因为移植了 AGPL-3.0 的签名与解码实现，本仓库也是
-> **AGPL-3.0-only**（见 [LICENSE](LICENSE)）。个人自用无影响；若部署成对他人
-> 提供服务的网站，必须向使用者提供完整源码。
-
----
-
-## 相对两个上游，新增了什么
+## 能做什么
 
 ### 1. 归档层（两个上游都没有）
 
@@ -68,8 +142,8 @@
   固定三位的话 `1000` 会被字典序排到 `999` 前面——2632 集不用手工改名。
 - **标签 + 封面**：MP4 原子 / ID3v2.4，写标题、专辑、艺术家、音轨号、流派、
   回溯注释 `ximalaya:<albumId>/<trackId>`，内嵌封面并存 `cover.jpg`。
-- **按真实容器改后缀**：上游按 `Content-Type` 猜后缀，会把 MP3 存成 `.mpeg`、
-  MP4 存成 `.mp4`；这里用 `mutagen` 嗅探真实格式——纯 Python，NAS 上不用装 ffmpeg。
+- **按真实容器改后缀**：上游按 `Content-Type` 猜后缀，会把 MP3 存成 `.mpeg`；
+  这里用 `mutagen` 嗅探真实格式——纯 Python，NAS 上不用装 ffmpeg。
 - **`renumber`**：命名规则改了、或从别的工具搬来一堆文件，只改名不重下。
 
 ### 2. 限速与风控
@@ -103,9 +177,10 @@
   预计下载时长；确认无误再点「加入队列」。批量粘贴支持多个，一次识别成卡片。
 - 队列区块自带开始/暂停/停止与本次上限，控制的就是下面这一列任务。
 - 任务卡显示进度条、已下/总集数、预计剩余时间，失败可一键重试。
-- 设置页改完即写 `config.toml`（保留原行尾），日志页实时增量拉取。
+- 设置页改完即写 `config.toml`（保留原行尾），日志页增量拉取。
 - 轮询走单接口 `/api/board` 并带 `rev` 指纹，数据没变只回「没变」；
   任务列表按 `albumId` 复用节点，不整块重画。
+- 无构建步骤：`ui.html` / `ui.css` / `ui.js` 三个静态文件，标准库直接托管。
 
 ### 5. 消息推送
 
@@ -122,76 +197,24 @@ Profile、也不需要 Node sidecar。整个项目只用标准库 + `requests` /
 
 ---
 
-## 安装
+## 项目参考与致谢
 
-**Windows（免安装 Python 包）**
+静流不是任何一个上游的 fork，而是**按模块取货**：接口口径、解密、签名搬过来，
+归档层、限速器、任务库、控制台是自己写的。原料来自这三个地方：
 
-```bat
-python -m pip install -e .
-```
+| 来源 | 取用了什么 | 许可 |
+|---|---|---|
+| [844704781/ximalaya_downloader](https://github.com/844704781/ximalaya_downloader) | 章节列表接口口径（`mobile/v1/album/track`）、错误码语义（`999` / `1001` / `924` / `403`）、双通道降级经验、两年多的对抗实测结论 | AGPL-3.0 |
+| [aLIEz233/Ximalaya-Downloader-Next](https://github.com/aLIEz233/Ximalaya-Downloader-Next) | 纯 Python 的 `py_sign`（数划算 hdaa 上报换 `cadd&&sid`）、`decoder`（置换表 / 双轮 XOR / AES 密钥）、按「码率 → 编码」排序的选质算法、`.part` Range 续传与原子落盘思路 | AGPL-3.0 |
+| **Ting Reader** | 媒体库目录与命名约定（`书名 - 作者 ／ 演播`、`001-150/` 区间子目录等），按官方 FAQ 逐条实现 | 约定，非代码 |
 
-然后双击 `stillstream-web.cmd`（控制台）或 `stillstream.cmd`（命令行）。
-两个 `.cmd` 会优先用安装时记录的 Python 解释器，PATH 上没有 `python` 也能跑。
+两者强项几乎不重叠：JS 版有两年对抗积累但缺归档质量，Python 版分层干净、
+纯 Python 签名免浏览器但标注 WIP。所以取货比 fork 任何一个都便宜——
+真正需要新写的只有**归档层 + 限速器 + 调度 + 控制台**。
 
-**Linux / macOS**
-
-```bash
-python3 -m pip install -e ".[tls]"    # 装 curl_cffi 拿真实 TLS 指纹
-stillstream doctor                   # 自检：Cookie、登录态、传输指纹、签名
-```
-
-**Docker（NAS 长期跑）**
-
-镜像已发布到 Docker Hub：`iamplusdev/still-stream`（`latest` 跟主干，另有 `0.2.1` / `0.2` 版本 tag）。
-只想跑起来、不想碰源码的话，一条 `docker run` 就够：
-
-```bash
-mkdir -p ~/still-stream/{config,data,library}
-docker run -d --name still-stream --restart unless-stopped \
-  -p 8765:8765 \
-  -e TZ=Asia/Shanghai \
-  -e STILLSTREAM_WEB_TOKEN='换成你自己的口令' \
-  -v ~/still-stream/config:/config \
-  -v ~/still-stream/data:/data \
-  -v ~/still-stream/library:/library \
-  --memory 512m \
-  iamplusdev/still-stream:latest
-```
-
-起来后打开 `http://<NAS-IP>:8765`，在设置页填 Cookie 就行——**不必提前准备 `config.toml`**：
-没有配置文件时按内置默认值跑，点一次「保存设置」会在 `/config` 里生成一份（只写你改过的项）。
-
-用 compose 的话（从源码构建，或删掉 `build:` 直接拉镜像）：
-
-```bash
-git clone https://github.com/iamplusdev/still-stream.git && cd still-stream
-mkdir -p config data library
-cp config.example.toml config/config.toml     # 填 [cookie] value；也可跳过，用网页填
-docker compose up -d --build
-# 浏览器打开 http://<NAS-IP>:8765
-```
-
-架构是 `linux/amd64`。ARM（树莓派 / 部分 NAS）需要多架构清单，见下面「发布镜像」。
-
----
-
-## 快速开始
-
-```bash
-stillstream doctor                 # 1. 先自检：Cookie 有没有、登录态对不对
-stillstream probe 836788992        # 2. 标定音质：这集到底能给到哪一档
-stillstream add 33476331           # 3. 加入队列（可一次给多个 ID）
-stillstream run                    # 4. 按队列顺序慢慢下
-```
-
-想先试水就别省 `--limit`：
-
-```bash
-stillstream run 33476331 --limit 3 --dry-run   # 只看计划和落盘路径
-stillstream run 33476331 --limit 3             # 真下 3 集，看看风控反应
-```
-
-中断了直接重跑同一条命令，**已完成的不会重下**。`Ctrl-C` 也安全。
+> **许可**：因为移植了 AGPL-3.0 的签名与解码实现，本仓库也是
+> **AGPL-3.0-only**（见 [LICENSE](LICENSE)）。个人自用无影响；若部署成对他人
+> 提供服务的网站，必须向使用者提供完整源码。
 
 ---
 
@@ -271,6 +294,37 @@ stillstream run 33476331 --limit 3             # 真下 3 集，看看风控反�
 
 ---
 
+## 常见问题
+
+**下载很慢，能加速吗？**
+能，但不建议。`--per-hour 600 --gap 2,4` 是平台的封控线以内偏上的值；再快就是在赌
+账号。真要快，宁可多挂几天——一晚上 300 集已经够听很久了。
+
+**报 403 / 提示登录态失效？**
+Cookie 掉了。重新从浏览器复制一条整串 Cookie（只复制 `1&_token` 之类单个值不行），
+在设置页覆盖保存，然后 `stillstream doctor` 复查。
+
+**某些集下不动，一直「会员专享」？**
+付费集的音质需要真实设备指纹签名，服务端只返回账号有权限的档位。这些集会记成
+`forbidden`，不影响其它集，也不会被反复重试。
+
+**下下来的是 `.m4a` 还是 `.mp3`？**
+按服务端给的真实容器走：MP4 存 `.m4a`，MP3 存 `.mp3`。想知道某集能给到哪一档，
+用 `stillstream probe <trackId>`；`fetch --dry-run` 只列地址不下载。
+
+**容器里要装 ffmpeg 吗？**
+不用。标签和封面用 `mutagen` 写，纯 Python。镜像里也没有 ffmpeg。
+
+**Windows 上双击 `.cmd` 闪退？**
+先在 PowerShell 里跑 `python -m stillstream web` 看报错。多数是没 `pip install -e .`
+或者 PATH 里的 Python 不是装依赖的那个。
+
+**数据在哪？换机器怎么搬？**
+`data_dir`（默认 `~/.still-stream`，容器里 `/data`）下的 `tasks.db` 就是全部状态，
+连同媒体库一起拷到新机器、指好 `[paths]` 即可，已完成的不会重下。
+
+---
+
 ## 项目结构
 
 ```
@@ -288,10 +342,56 @@ still-stream/
 │   ├── adapters/        PC 通道、签名、解密、曲目列表
 │   ├── domain/          模型与选质
 │   └── web/             Web 控制台（ui.html / ui.css / ui.js + 线程与 API）
-├── docker/              Dockerfile、entrypoint、wsl-test.sh（本地冒烟）、push.sh（发版）
+├── docker/              Dockerfile、entrypoint、wsl-test.sh、push.sh、hub-push.py
+├── docs/                设计规格（设计-静流.md）、控制台截图
 ├── tests/               180 条测试（含真实录音样本的标识向量）
-└── docs/                设计规格（设计-静流.md）与早期方案稿
+└── config.example.toml  配置模板```
+
+---
+
+## 开发
+
+```bash
+python -m pytest -q            # 180 passed
+python -m compileall -q src
+bash docker/wsl-test.sh        # WSL/Linux 里构建镜像并冒烟（--down 关闭）
 ```
+
+前端是三个静态文件，**改完要重启进程**：启动时一次性读进内存，不读盘。
+
+### 发布镜像
+
+`docker/push.sh` 一把做完：读 `pyproject.toml` 的版本号 → 构建 → 起容器冒烟
+（`/api/health`、`/ui.css`、`/ui.js` 三个 200）→ 打 `latest` / 版本号 / 次版本
+三个 tag → 推送 → 同步 Docker Hub 仓库页。
+
+```bash
+bash docker/push.sh                 # 正常发版
+bash docker/push.sh --no-push       # 只本地构建，先自己验
+bash docker/push.sh --no-hub        # 只推镜像，不动仓库页文案
+bash docker/push.sh --multiarch     # 额外出 amd64+arm64 清单（NAS/树莓派）
+```
+
+**仓库页文案也是发版的一部分**：`docker/hub-push.py` 把 `README.md` 和
+`docker/hub-short.txt`（一行短描述）同步到 Docker Hub 的仓库页，鉴权直接复用
+`docker login` 的凭据。相对链接在推送时替换成 GitHub 绝对地址——Hub 不解析
+`docs/console.png` 这种路径。所以**改 README 就等于改 Hub 页**，下次发版自动跟上：
+
+```bash
+python3 docker/hub-push.py --dry-run   # 只渲染，看有多少相对链接没换掉
+python3 docker/hub-push.py             # 单独同步，不重新构建镜像
+```
+
+镜像里的版本、git 提交、构建时间写进了 OCI label，`docker inspect` 能看到：
+
+```bash
+docker inspect iamplusdev/still-stream:latest \
+  --format '{{index .Config.Labels "org.opencontainers.image.version"}}'
+```
+
+`--multiarch` 有个坑：arm64 走 QEMU 模拟，`pip install curl_cffi` 没有预编译轮子会转源码编译，
+慢十几分钟还可能失败。真发 arm64 就用 `WITH_TLS=0 bash docker/push.sh --multiarch`——
+退回 `requests`，功能不受影响，只是少了真实 TLS 指纹。
 
 ---
 
@@ -318,38 +418,6 @@ python -m pip install -e .
 
 Docker 侧同理：`docker compose build --no-cache && docker compose up -d`，
 旧容器 `xmd-archive` 可以 `docker rm -f` 掉。
-
----
-
-## 开发
-
-```bash
-python -m pytest -q            # 180 passed
-python -m compileall -q src
-bash docker/wsl-test.sh        # WSL/Linux 里构建镜像并冒烟（--down 关闭）
-```
-
-### 发布镜像
-
-`docker/push.sh` 一把做完：读 `pyproject.toml` 的版本号 → 构建 → 起容器冒烟
-（`/api/health`、`/ui.css`、`/ui.js` 三个 200）→ 打 `latest` / `0.2.1` / `0.2` 三个 tag → 推送。
-
-```bash
-bash docker/push.sh                 # 正常发版
-bash docker/push.sh --no-push       # 只本地构建，先自己验
-bash docker/push.sh --multiarch     # 额外出 amd64+arm64 清单（NAS/树莓派）
-```
-
-镜像里的版本、git 提交、构建时间写进了 OCI label，`docker inspect` 能看到：
-
-```bash
-docker inspect iamplusdev/still-stream:latest \
-  --format '{{index .Config.Labels "org.opencontainers.image.version"}}'
-```
-
-`--multiarch` 有个坑：arm64 走 QEMU 模拟，`pip install curl_cffi` 没有预编译轮子会转源码编译，
-慢十几分钟还可能失败。真发 arm64 就用 `WITH_TLS=0 bash docker/push.sh --multiarch`——
-退回 `requests`，功能不受影响，只是少了真实 TLS 指纹。
 
 ---
 

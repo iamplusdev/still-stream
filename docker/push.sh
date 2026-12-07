@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 # 构建并推送官方镜像到 Docker Hub：iamplusdev/still-stream
 #
-#   bash docker/push.sh                构建 -> 冒烟 -> 打 tag -> 推送 latest + 版本号
+#   bash docker/push.sh                构建 -> 冒烟 -> 打 tag -> 推送 + 同步仓库页
 #   bash docker/push.sh --no-smoke     跳过冒烟（网络差、只想发镜像时用）
 #   bash docker/push.sh --no-push      只构建本地镜像，不推送（先验证）
+#   bash docker/push.sh --no-hub       只推镜像，不同步 Docker Hub 仓库页文案
 #   bash docker/push.sh --multiarch    额外构建 amd64 + arm64 多架构清单（NAS/树莓派用）
 #   bash docker/push.sh --tag dev      额外推一个自定义 tag
 #
 # 版本号取自 pyproject.toml 的 version；镜像标签写成 latest / 0.2.0 / 0.2。
+#
+# 为什么顺手同步仓库页：镜像更新了、Hub 上还是三个月前的说明，装的人照着旧文档
+# 操作——这一步就是防这个。文案来源是仓库 README（见 docker/hub-push.py）。
 #
 # 多架构为什么要单开关：buildx 的 arm64 走 QEMU 模拟，`pip install curl_cffi`
 # 在模拟环境下没有预编译轮子，会退化到源码编译并折腾十几分钟。默认只发本机架构；
@@ -21,12 +25,14 @@ PLATFORMS="${PLATFORMS:-linux/amd64,linux/arm64}"
 
 SMOKE=1
 PUSH=1
+HUB=1
 MULTIARCH=0
 EXTRA_TAG=""
 for arg in "$@"; do
     case "$arg" in
         --no-smoke) SMOKE=0 ;;
         --no-push)  PUSH=0 ;;
+        --no-hub)   HUB=0 ;;
         --multiarch) MULTIARCH=1 ;;
         --tag) EXTRA_TAG="${2:-}"; shift 2 ;;
         *) echo "未知参数：$arg" >&2; exit 2 ;;
@@ -125,6 +131,18 @@ else
         for t in latest "$VERSION" "$MINOR" ${EXTRA_TAG:+"$EXTRA_TAG"}; do
             docker push "$REPO:$t"
         done
+    fi
+fi
+
+# 镜像推完再动仓库页文案：这一步失败不该让整条发版命令变红——
+# 镜像已经上去了，文案可以事后补（单独跑 hub-push.py 即可）。
+if [ "$PUSH" = "1" ] && [ "$HUB" = "1" ]; then
+    echo "==> 同步 Docker Hub 仓库页（描述 + README）"
+    if command -v python3 >/dev/null 2>&1; then
+        DOCKER_REPO="$REPO" python3 "$ROOT/docker/hub-push.py" \
+            || echo "[警告] 仓库页没同步成功（镜像已推送）。网络好了单独跑：python3 docker/hub-push.py" >&2
+    else
+        echo "[警告] 没有 python3，跳过仓库页同步" >&2
     fi
 fi
 
