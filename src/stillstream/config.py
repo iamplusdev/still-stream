@@ -334,7 +334,9 @@ def _patch_key(text: str, section: str, key: str, rendered: str) -> str:
         block = [f"[{section}]", f"{key} = {rendered}"]
         if lines and not lines[-1].strip():
             lines.pop()
-        return "\n".join(lines + [""] + block) + "\n"
+        # 空文件（第一次从网页保存设置就是这种情况）不能先补空行，
+        # 否则写出来开头是一个孤零零的换行。
+        return "\n".join(lines + ([""] if lines else []) + block) + "\n"
 
     pos = end if end is not None else len(lines)
     lines.insert(pos, f"{key} = {rendered}")

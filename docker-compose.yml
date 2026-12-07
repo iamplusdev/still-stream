@@ -1,10 +1,14 @@
 # 长期部署用这个：NAS / 服务器上跑容器，浏览器开控制台管任务。
 #
-# 用法：
+# 用法（仓库里，从源码构建）：
 #   mkdir -p config data library
 #   cp config.example.toml config/config.toml     # 填 [cookie] value
 #   docker compose up -d --build
 #   浏览器打开 http://<NAS-IP>:8765
+#
+# 用法（只想要镜像，连仓库都不用拉）：
+#   把下面 services 里 `build:` 那四行删掉，然后 `docker compose up -d`，
+#   会自动从 Docker Hub 拉 iamplusdev/still-stream:latest。
 #
 # 三个挂载是核心：
 #   ./config  → /config    配置（Cookie、音质、限速、Web 口令）
@@ -13,10 +17,13 @@
 
 services:
   still-stream:
+    # 源码构建和拉现成镜像用的是同一个 tag，本地构建出来的也能直接
+    # `docker push` 回这个仓库，不会出现「本地叫 still-stream:latest、
+    # 别人拉的是 iamplusdev/still-stream:latest」两套名字对不上的情况。
+    image: iamplusdev/still-stream:latest
     build:
       context: .
       dockerfile: docker/Dockerfile
-    image: still-stream:latest
     container_name: still-stream
     restart: unless-stopped
     ports:

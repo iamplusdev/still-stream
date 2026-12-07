@@ -6,6 +6,7 @@
 
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0--only-blue)](LICENSE)
 ![Python](https://img.shields.io/badge/python-%3E%3D3.10-3776ab)
+[![Docker](https://img.shields.io/docker/pulls/iamplusdev/still-stream?logo=docker&label=iamplusdev%2Fstill-stream)](https://hub.docker.com/r/iamplusdev/still-stream)
 
 静流是一个**个人自用**的喜马拉雅下载与归档工具：走 PC 桌面端通道，按码率挑最高音质，
 按你自己的节奏慢慢下（默认 300 集/小时），撞到风控就停，下完自动整理成
@@ -141,12 +142,36 @@ stillstream doctor                   # 自检：Cookie、登录态、传输指�
 
 **Docker（NAS 长期跑）**
 
+镜像已发布到 Docker Hub：`iamplusdev/still-stream`（`latest` 跟主干，另有 `0.2.1` / `0.2` 版本 tag）。
+只想跑起来、不想碰源码的话，一条 `docker run` 就够：
+
 ```bash
+mkdir -p ~/still-stream/{config,data,library}
+docker run -d --name still-stream --restart unless-stopped \
+  -p 8765:8765 \
+  -e TZ=Asia/Shanghai \
+  -e STILLSTREAM_WEB_TOKEN='换成你自己的口令' \
+  -v ~/still-stream/config:/config \
+  -v ~/still-stream/data:/data \
+  -v ~/still-stream/library:/library \
+  --memory 512m \
+  iamplusdev/still-stream:latest
+```
+
+起来后打开 `http://<NAS-IP>:8765`，在设置页填 Cookie 就行——**不必提前准备 `config.toml`**：
+没有配置文件时按内置默认值跑，点一次「保存设置」会在 `/config` 里生成一份（只写你改过的项）。
+
+用 compose 的话（从源码构建，或删掉 `build:` 直接拉镜像）：
+
+```bash
+git clone https://github.com/iamplusdev/still-stream.git && cd still-stream
 mkdir -p config data library
-cp config.example.toml config/config.toml     # 填 [cookie] value
+cp config.example.toml config/config.toml     # 填 [cookie] value；也可跳过，用网页填
 docker compose up -d --build
 # 浏览器打开 http://<NAS-IP>:8765
 ```
+
+架构是 `linux/amd64`。ARM（树莓派 / 部分 NAS）需要多架构清单，见下面「发布镜像」。
 
 ---
 
@@ -263,8 +288,8 @@ still-stream/
 │   ├── adapters/        PC 通道、签名、解密、曲目列表
 │   ├── domain/          模型与选质
 │   └── web/             Web 控制台（ui.html / ui.css / ui.js + 线程与 API）
-├── docker/              Dockerfile、entrypoint、wsl-test.sh
-├── tests/               179 条测试（含真实录音样本的标识向量）
+├── docker/              Dockerfile、entrypoint、wsl-test.sh（本地冒烟）、push.sh（发版）
+├── tests/               180 条测试（含真实录音样本的标识向量）
 └── docs/                设计规格（设计-静流.md）与早期方案稿
 ```
 
@@ -299,10 +324,32 @@ Docker 侧同理：`docker compose build --no-cache && docker compose up -d`，
 ## 开发
 
 ```bash
-python -m pytest -q            # 179 passed
+python -m pytest -q            # 180 passed
 python -m compileall -q src
 bash docker/wsl-test.sh        # WSL/Linux 里构建镜像并冒烟（--down 关闭）
 ```
+
+### 发布镜像
+
+`docker/push.sh` 一把做完：读 `pyproject.toml` 的版本号 → 构建 → 起容器冒烟
+（`/api/health`、`/ui.css`、`/ui.js` 三个 200）→ 打 `latest` / `0.2.1` / `0.2` 三个 tag → 推送。
+
+```bash
+bash docker/push.sh                 # 正常发版
+bash docker/push.sh --no-push       # 只本地构建，先自己验
+bash docker/push.sh --multiarch     # 额外出 amd64+arm64 清单（NAS/树莓派）
+```
+
+镜像里的版本、git 提交、构建时间写进了 OCI label，`docker inspect` 能看到：
+
+```bash
+docker inspect iamplusdev/still-stream:latest \
+  --format '{{index .Config.Labels "org.opencontainers.image.version"}}'
+```
+
+`--multiarch` 有个坑：arm64 走 QEMU 模拟，`pip install curl_cffi` 没有预编译轮子会转源码编译，
+慢十几分钟还可能失败。真发 arm64 就用 `WITH_TLS=0 bash docker/push.sh --multiarch`——
+退回 `requests`，功能不受影响，只是少了真实 TLS 指纹。
 
 ---
 

@@ -506,6 +506,37 @@ def test_settings_keeps_crlf_line_endings(tmp_path):
     assert b"# \xe6\xb3\xa8\xe9\x87\x8a" in raw      # 注释还在
 
 
+def test_settings_on_empty_dir_writes_clean_config(tmp_path):
+    """容器里没有 config.toml 时，网页保存是唯一入口——写出来的文件要能直接用。
+
+    之前这里是「空文件 -> 先补一个空行 -> 再写 section」，结果是开头一个
+    孤零零的换行，看着像文件坏了（内容其实能解析）。顺带确认多段之间有空行。
+    """
+    from stillstream.config import load_config
+    from stillstream.web.api import Api
+    from stillstream.web.worker import Worker
+
+    data = tmp_path / "data"
+    cfg = tmp_path / "config.toml"
+    assert not cfg.exists()
+
+    worker = Worker(config_path=cfg, default_autopilot=False)
+    api = Api(worker, config_path=cfg)
+    status, _ = api.save_settings({"rate": {"per_hour": 240, "sync_minutes": 30}})
+    assert status == 200
+
+    text = cfg.read_text(encoding="utf-8")
+    assert not text.startswith("\n")          # 别在开头留空行
+    assert text.startswith("[rate]\n")
+    assert "sync_minutes = 30" in text
+    assert "\n\n[risk]\n" in text             # 段与段之间要断开
+
+    back = load_config(cfg)
+    assert back.per_hour == 240
+    assert back.sync_minutes == 30
+    assert back.cooldown_min == 60            # 没提交的段用默认值，不是被写坏
+
+
 def test_paused_job_still_counts_as_pending(tmp_path):
     """暂停是队列的常态，首页不能因此显示「待下载 0 集」。"""
     cfg = _config(tmp_path)
