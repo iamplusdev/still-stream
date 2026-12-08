@@ -954,9 +954,11 @@ def _audit_device_info(path: Path) -> tuple[str, bool]:
         return f"{path}（不是合法 JSON：{str(e)[:40]}）", False
     if not isinstance(info, dict):
         return f"{path}（内容不是 JSON 对象）", False
-    missing = [k for k in ("HW5", "GJ2", "ew1", "HK3") if not info.get(k)]
+    missing = [k for k in ("HW5", "GJ2", "ew1", "HK3", "acd", "adi")
+               if not info.get(k)]
     if missing:
-        return f"{path}（缺 {'/'.join(missing)}，建议重采）", False
+        why = "（canvas / GPU 指纹没采到）" if {"acd", "adi"} & set(missing) else ""
+        return f"{path}（缺 {'/'.join(missing)}{why}，建议重采）", False
     ua = user_agent_from_device_info(info) or ""
     if "Headless" in ua:
         return f"{path}（UA 是无头浏览器，请用日常 Chrome 重采）", False

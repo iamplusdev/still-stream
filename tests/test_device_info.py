@@ -72,6 +72,10 @@ def _snapshot() -> dict:
         "HW5": "t6pfoml9679z52kqw93uqu75eflqdg1bykhl",
         "GJ2": "31b33ada-785b-efc7-cbad-c985880ba125-fcs011",
         "HK3": {"iI1": 1},
+        "acd": "D2t6yNNzRqtSbN4GtZw4eGLn8tfc0Y1EYzqzMOCd9GiGMX17",
+        "adi": "070BF8:016D89:6BDE99:1600",
+        "acd": "D2t6yNNzRqtSbN4GtZw4eGLn8tfc0Y1EYzqzMOCd9GiGMX17",
+        "adi": "070BF8:016D89:6BDE99:1600",
         "ew1": {"Wg7": "Mozilla",
                 "yV2": "5.0 (Windows NT 10.0; Win64; x64) Chrome/143.0.0.0"},
     }
@@ -87,7 +91,7 @@ def test_audit_accepts_a_real_browser_snapshot(tmp_path):
     from stillstream.cli import _audit_device_info
 
     msg, ok = _audit_device_info(_save(tmp_path, _snapshot()))
-    assert ok and "4 字段" in msg
+    assert ok and "6 字段" in msg
 
 
 def test_audit_flags_headless_ua(tmp_path):
@@ -125,6 +129,10 @@ def _snapshot() -> dict:
         "HW5": "t6pfoml9679z52kqw93uqu75eflqdg1bykhl",
         "GJ2": "31b33ada-785b-efc7-cbad-c985880ba125-fcs011",
         "HK3": {"iI1": 1},
+        "acd": "D2t6yNNzRqtSbN4GtZw4eGLn8tfc0Y1EYzqzMOCd9GiGMX17",
+        "adi": "070BF8:016D89:6BDE99:1600",
+        "acd": "D2t6yNNzRqtSbN4GtZw4eGLn8tfc0Y1EYzqzMOCd9GiGMX17",
+        "adi": "070BF8:016D89:6BDE99:1600",
         "ew1": {"Wg7": "Mozilla",
                 "yV2": "5.0 (Windows NT 10.0; Win64; x64) Chrome/143.0.0.0"},
     }
@@ -140,7 +148,7 @@ def test_audit_accepts_a_real_browser_snapshot(tmp_path):
     from stillstream.cli import _audit_device_info
 
     msg, ok = _audit_device_info(_save(tmp_path, _snapshot()))
-    assert ok and "4 字段" in msg
+    assert ok and "6 字段" in msg
 
 
 def test_audit_flags_headless_ua(tmp_path):
@@ -170,3 +178,25 @@ def test_audit_survives_broken_json(tmp_path):
     p.write_text("{not json", encoding="utf-8")
     msg, ok = _audit_device_info(p)
     assert not ok and "JSON" in msg
+
+
+def test_audit_flags_empty_canvas_fingerprint(tmp_path):
+    """只等到身份齐就导出：acd/adi 是空的，比不换还糟（真实浏览器不会交白卷）。"""
+    from stillstream.cli import _audit_device_info
+
+    data = _snapshot()
+    data["acd"] = None
+    data["adi"] = None
+    msg, ok = _audit_device_info(_save(tmp_path, data))
+    assert not ok and "canvas" in msg
+
+
+def test_audit_flags_empty_canvas_fingerprint(tmp_path):
+    """只等到身份齐就导出：acd/adi 是空的，比不换还糟（真实浏览器不会交白卷）。"""
+    from stillstream.cli import _audit_device_info
+
+    data = _snapshot()
+    data["acd"] = None
+    data["adi"] = None
+    msg, ok = _audit_device_info(_save(tmp_path, data))
+    assert not ok and "canvas" in msg

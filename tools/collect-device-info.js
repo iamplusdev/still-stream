@@ -12,16 +12,21 @@
  */
 (async () => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const deadline = Date.now() + 25000;
+  const deadline = Date.now() + 30000;
   let sdk = null;
   let collector = null;
+
+  // 采集是分几步跑的：身份(ew1/HW5/GJ2)先出来，canvas 指纹(acd)和 GPU
+  // 编号(adi)要再等一会儿。只等前者会导出一份「身份齐、指纹空」的快照，
+  // 那比不换还糟——真实浏览器不会交白卷。
+  const ready = (c) => !!(c && c.ew1 && c.HW5 && c.GJ2 && c.acd && c.adi);
+  const hasIdentity = (c) => !!(c && c.ew1 && c.HW5 && c.GJ2);
 
   while (Date.now() < deadline) {
     sdk = window.du_web_sdk;
     collector = sdk && (sdk._deviceInfoCollector
       || (sdk._checkextensions && sdk._checkextensions._deviceInfoCollector));
-    // 关键字段齐了才算采完（ew1/HW5/GJ2 是设备身份三件套）
-    if (collector && collector.ew1 && collector.HW5 && collector.GJ2) break;
+    if (ready(collector)) break;
     await sleep(400);
   }
 
@@ -33,6 +38,12 @@
     if (sdk) console.log("du_web_sdk 的键：", Object.keys(sdk).slice(0, 40));
     return null;
   }
+  if (!hasIdentity(collector)) {
+    console.error(
+      "[采集失败] 30 秒内没能读完设备身份。刷新页面后再试一次，" +
+      "或换一个专辑页（/album/xxx）。");
+    return null;
+  }
 
   // 只留数据：collector 上还挂着一堆采集方法，stringify 会自然丢掉函数
   const data = JSON.parse(JSON.stringify(collector));
@@ -41,6 +52,8 @@
   const missing = need.filter((k) => !data[k]);
   const ua = (data.ew1 && data.ew1.yV2) || "";
   const flags = {
+    "canvas指纹": data.acd ? "有" : "空",
+    "GPU编号": data.adi ? "有" : "空",
     自动化: data._checkAutodriver,
     模拟器: data.checkSimulation,
     私密模式: data.detectPrivateMode,
@@ -51,7 +64,10 @@
     "color:#0a0;font-weight:700",
     { HW5: data.HW5, GJ2: data.GJ2, UA: ua, ...flags });
   if (missing.length) {
-    console.warn("[注意] 缺字段：", missing, "——换页面刷新重试，或换个浏览器");
+    console.warn(
+      "[注意] 缺字段：", missing,
+      "\n  少 acd / adi 说明 canvas 与 GPU 指纹没采到——这份文件比不换还糟，",
+      "请刷新页面、等十几秒再采一次。");
   }
   if (/Headless/i.test(ua)) {
     console.error("[注意] UA 里带 Headless，这是无头浏览器，别用这个");
