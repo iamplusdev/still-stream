@@ -1,0 +1,166 @@
+# -*- coding: utf-8 -*-
+"""取地址通道测试：付费集先走客户端下载接口，网页域只作兜底。
+
+背景（2026-12 实测）：同一个账号，浏览器全站 `ret=1001 系统繁忙`，官方 PC
+客户端和手机 App 都能播。风控是按**通道**算的，不是按账号算的——所以付费集
+取地址的顺序决定了「网页一被限，整轮还跑不跑得动」。
+"""
+from __future__ import annotations
+
+import base64
+
+import pytest
+from Crypto.Cipher import AES
+from Crypto.Util.Padding import pad
+
+from stillstream import platform
+from stillstream.adapters.source_pc import PcSource
+from stillstream.config import Config
+from stillstream.errors import AuthError, RiskControlError
+
+
+class FakeHttp:
+    """按 URL 片段路由的假 HTTP，记录每个请求。"""
+
+    def __init__(self, routes: dict):
+        self.routes = routes
+        self.calls: list[tuple[str, dict, dict]] = []
+
+    def get_json(self, url, params=None, headers=None):
+        self.calls.append((url, params or {}, headers or {}))
+        for frag, resp in self.routes.items():
+            if frag in url:
+                if isinstance(resp, Exception):
+                    raise resp
+                return resp
+        raise AssertionError(f"未预期的请求：{url}")
+
+    def urls(self) -> list[str]:
+        return [u for u, _p, _h in self.calls]
+
+
+class FakeSigner:
+    def __init__(self):
+        self.n = 0
+
+    def open(self):
+        return self
+
+    def close(self):
+        pass
+
+    def sign(self):
+        self.n += 1
+        return "1734000000000&0123456789abcdef"
+
+
+def _source(tmp_path, routes) -> PcSource:
+    cfg = Config(data_dir=tmp_path, cookie="1&_token=abc; 1&_device=win32&u&4.0.14")
+    return PcSource(cfg, http=FakeHttp(routes), signer=FakeSigner()).open()
+
+
+def _paid_quality(**extra):
+    """付费集的 track/quality：有档位元信息、没有明文地址。"""
+    return {"ret": 0, "data": {"title": "第888章", "trackQualities": [
+        {"type": "M4A_128", "fileSize": 6000}], **extra}}
+
+
+def _free_quality():
+    return {"ret": 0, "data": {"title": "第1章", "trackQualities": [
+        {"type": "MP3_64", "fileSize": 3000}], "playPathDto": {
+        "playPath64": "http://cdn/free.mp3", "mp364Size": 3000}}}
+
+
+def test_paid_track_goes_through_client_download(tmp_path):
+    """付费集第一次请求就打客户端下载接口，不碰网页域。"""
+    src = _source(tmp_path, {
+        "/playpage/track/quality/": _paid_quality(),
+        "/mobile/download/v2/track/": {
+            "ret": 0, "data": {"downloadAacUrl": "http://cdn/paid.m4a",
+                               "downloadType": 1}},
+        # 网页域的接口本不该被调用，放个必炸的桩
+        "/simple-revision-for-pc/": AssertionError("不该走网页域"),
+    })
+
+    track = src.track("888", level=3)
+
+    assert track.channel == "client"
+    assert [p.url for p in track.play_urls] == ["http://cdn/paid.m4a"]
+    assert track.play_urls[0].bitrate == 256      # 按 level=3 反推
+    assert not any("/simple-revision-for-pc/" in u for u in src._http.urls())
+
+
+def test_client_download_decrypts_encrypted_url(tmp_path):
+    """downloadAacUrl 可能是 AES-ECB 密文，跟 baseInfo 同一个密钥。"""
+    want = "http://cdn/paid-256.m4a?auth=1"
+    key = bytes.fromhex(platform.WIN_PLAY_URL_AES_KEY)
+    cipher = base64.urlsafe_b64encode(
+        AES.new(key, AES.MODE_ECB).encrypt(pad(want.encode(), 16))).decode()
+
+    src = _source(tmp_path, {
+        "/playpage/track/quality/": _paid_quality(),
+        "/mobile/download/v2/track/": {
+            "ret": 0, "data": {"downloadAacUrl": cipher}},
+    })
+
+    track = src.track("888", level=3)
+    assert track.play_urls[0].url == want
+
+
+def test_free_track_never_touches_signature_chain(tmp_path):
+    """免费集在 track/quality 就拿到明文，不该白花一次签名上报。"""
+    src = _source(tmp_path, {"/playpage/track/quality/": _free_quality()})
+
+    track = src.track("1")
+
+    assert track.play_urls and track.channel == "quality"
+    assert src._signer.n == 0
+    assert len(src._http.calls) == 1
+
+
+def test_client_download_forbidden_falls_back_to_authority_check(tmp_path):
+    """客户端通道说不行时别急着报风控：先问网页域的权限接口。
+
+    927/无权限和真风控要分开——把一张没买过的专辑判成风控，三集之后就是
+    4 小时熔断，几千集全卡住。
+    """
+    src = _source(tmp_path, {
+        "/playpage/track/quality/": _paid_quality(),
+        "/mobile/download/v2/track/": {"ret": 927, "msg": "无权限"},
+        "/simple-revision-for-pc/play/v1/audio": {
+            "ret": 200, "data": {"canPlay": False}},
+    })
+
+    with pytest.raises(AuthError):
+        src.track("888", level=3)
+
+
+def test_client_download_risk_control_surfaces_from_fallback(tmp_path):
+    """两条路都被限，报风控（由兜底那条给出，说明是账号/环境级）。"""
+    src = _source(tmp_path, {
+        "/playpage/track/quality/": _paid_quality(),
+        "/mobile/download/v2/track/": {"ret": 1001, "msg": "系统繁忙"},
+        "/simple-revision-for-pc/play/v1/audio": {"ret": 1001, "msg": "系统繁忙"},
+    })
+
+    with pytest.raises(RiskControlError) as exc:
+        src.track("888", level=3)
+    assert "ret=1001" in str(exc.value) or exc.value.ret == 1001
+
+
+def test_baseinfo_is_last_resort(tmp_path):
+    """客户端接口失败、但有权限时，仍用 baseInfo 老路拿到地址。"""
+    src = _source(tmp_path, {
+        "/playpage/track/quality/": _paid_quality(),
+        "/mobile/download/v2/track/": {"ret": -1, "msg": "接口不存在"},
+        "/simple-revision-for-pc/play/v1/audio": {
+            "ret": 200, "data": {"canPlay": True}},
+        "/track/v3/baseInfo/": {"ret": 0, "data": {"trackInfo": {
+            "title": "第888章", "playUrlList": []}}},
+    })
+
+    with pytest.raises(Exception) as exc:
+        src.track("888", level=3)
+    # baseInfo 没给地址 → 报「未返回可解密播放地址」，说明确实走到了最后一步
+    assert "baseInfo" in str(exc.value) or "播放地址" in str(exc.value)
+    assert any("/track/v3/baseInfo/" in u for u in src._http.urls())

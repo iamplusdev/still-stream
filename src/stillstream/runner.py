@@ -35,6 +35,12 @@ from .store import Store
 SIZE_TOLERANCE = 0.05          # 与接口 fileSize 的允许偏差
 MAX_TRIES = 3                  # 单集最多尝试次数（跨运行累计）
 
+# 付费集走哪条通道取地址（免费集走 track/quality，是常态，不报）。
+_CHANNEL_LABEL = {
+    "client": "客户端下载接口（mobile 域）",
+    "baseinfo": "baseInfo 兜底（网页域）",
+}
+
 
 def _risk_tag(e: Exception) -> str:
     """风控那一行的括注：把平台给的 ret 和原话带出来。
@@ -256,6 +262,7 @@ def run_album(cfg, album_id: str, *,
           album=report.title or album_id, album_id=album_id,
           total=album.total or total, left=total)
     risk_notified = False          # 这一张专辑只推第一条风控，别刷屏
+    channel = ""                   # 上一集走的是哪个通道，变了才打日志
     for pos, row in enumerate(pending, 1):
         prefix = f"[{pos}/{total}] {row.idx:>4} {row.title[:28]}"
 
@@ -361,6 +368,11 @@ def run_album(cfg, album_id: str, *,
             report.failures.append((row.track_id, str(e)))
             log(f"{prefix}  失败：{e}")
             continue
+
+        chan = getattr(track, "channel", "")
+        if chan in _CHANNEL_LABEL and chan != channel:
+            channel = chan
+            log(f"[通道] 取地址改走 {_CHANNEL_LABEL[chan]}")
 
         chain = track.candidates(quality)
         if not chain:

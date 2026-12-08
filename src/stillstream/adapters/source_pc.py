@@ -3,18 +3,24 @@
 
 链路（与官方 PC 客户端一致）：
   1. 曲目列表  pc.ximalaya.com/simple-revision-for-pc/play/v1/show
-  2. 权限校验  pc.ximalaya.com/simple-revision-for-pc/play/v1/audio
-  3. 音质地址  mobile.ximalaya.com/mobile-playpage/playpage/track/quality/{id}/{ts}
+  2. 音质地址  mobile.ximalaya.com/mobile-playpage/playpage/track/quality/{id}/{ts}
      - 免费集：playPathDto 直接给明文地址（最高一般是 MP3_128）
-     - 付费/VIP 集：playPathDto 只有 size，地址要走 baseInfo 加密链路
+     - 付费/VIP 集：playPathDto 只有 size，地址要走签名链路
+  3. 付费首选  mobile.ximalaya.com/mobile/download/v2/track/{id}/ts-{ms}
+     官方客户端自己的下载接口，一次请求给地址（device=win32 + xm-sign）
   4. 付费兜底  .../track/v3/baseInfo?device=win&trackQualityLevel=N  → WinEcbDecoder
+     以及权限校验 pc.ximalaya.com/simple-revision-for-pc/play/v1/audio
 
 关键点：
 - play/v1/* 的 xm-sign 只需「毫秒时间戳&16位hex」，无需真实设备指纹；
-  只有付费 baseInfo 才需要 PySignProvider 上报。
+  只有付费链路（download/v2、baseInfo）才需要 PySignProvider 上报。
+- **风控按通道算，不按账号算**：2026-12 实测同账号「浏览器全站 1001、官方
+  PC 客户端和 App 正常」。所以付费集先走 download/v2（mobile 域，与 App 同
+  策略），baseInfo（网页域）只作兜底——顺序颠倒的话网页一被限就整轮不动。
 - 音质选择必须按 type(「编码_码率」) 排序，不能取服务端返回的第一个。
 
-接口口径移植自 Ximalaya-Downloader-Next（AGPL-3.0）adapters/source_pc.py。
+接口口径移植自 Ximalaya-Downloader-Next（AGPL-3.0）adapters/source_pc.py；
+download/v2 口径读自官方客户端 4.0.15 的 app.asar。
 """
 from __future__ import annotations
 
@@ -25,7 +31,7 @@ from dataclasses import dataclass, field
 from .. import platform
 from ..domain.models import Album, AlbumTrack, PlayUrl, Quality, Track, type_score
 from ..errors import ApiError, AuthError, ConfigError, DecodeError, \
-    NetworkError, RiskControlError
+    NetworkError, RiskControlError, SignError, XmdError
 from ..net import HttpClient
 from .catalog import _dig
 from .cookies import is_logged_in, load_cookies_from_config, to_header
@@ -35,6 +41,10 @@ from .sign_py import PySignProvider
 _MAX_PAGES = 2000
 _PAGE_SLEEP = 0.3
 _AUTH_RETS = {927}
+
+# download/v2 的 trackQualityLevel 口径：官方客户端里是 [24,64,128,256].indexOf()
+# 的下标，跟 baseInfo 的 level 同一套（0 最低、3 最高）。
+_LEVEL_BITRATE = {0: 24, 1: 64, 2: 128, 3: 256}
 
 # playPathDto 字段 → 音质类型 / 大小字段。
 # 不映射 downloadPath / downloadAacPath：它们是「下载专用」地址，会 302 到
@@ -186,19 +196,76 @@ class PcSource:
     # ---- 单曲 ----
     def track(self, track_id: str, quality: Quality | None = None,
               level: int | None = None) -> Track:
-        """取单曲播放地址；免费集优先，付费集走 baseInfo 兜底。"""
+        """取单曲播放地址。
+
+        顺序是有讲究的：mobile 域的 track/quality（免费集一次到手）→ 官方
+        客户端的 download/v2（付费集首选，mobile 域）→ baseInfo（网页域兜底）。
+
+        把 download/v2 排在 baseInfo 前面不是省一次请求：网页域和 mobile 域
+        的风控分开算，网页被限时前者照样通（2026-12 实测：浏览器全站 1001，
+        官方客户端能播能下）。顺序颠倒，网页一被限整轮就停。
+        """
         if self._cookies is None:
             self.open()
         quality = quality or Quality.parse(self._cfg.quality)
         level = self._cfg.level if level is None else level
+
+        track = self._track_quality(track_id)
+        if track.play_urls:
+            return track
+
+        try:
+            return self._client_download(track_id, level)
+        except SignError:
+            # 签名器坏了换哪条路都一样，就地报上去让整轮停下。
+            raise
+        except XmdError:
+            # 客户端通道没成：可能是无权限，也可能是这条路也被限。
+            # 不在这里猜——退回网页域，那条路能把「无权限」和「风控」分开
+            # （927 → AuthError），猜错了会把整张未购专辑撞成熔断。
+            pass
+
         if not self._check_play_authority(track_id):
             raise AuthError(
                 f"该音频不可播放（trackId={track_id}）："
                 "付费未购、地区限制或账号无权限。")
-        track = self._track_quality(track_id)
-        if track.play_urls:
-            return track
         return self.paid_track(track_id, level=level)
+
+    def _client_download(self, track_id: str, level: int) -> Track:
+        """官方 PC 客户端的下载接口：一次请求直接给地址，走 mobile 域。
+
+        返回的 `downloadAacUrl` 可能是明文，也可能是 AES-ECB 密文（与 baseInfo
+        同一个密钥），两种都要容忍——客户端自己也是先判断 `http` 开头再解密。
+        """
+        url = platform.CLIENT_DOWNLOAD_URL.format(
+            track_id=track_id, ts=int(time.time() * 1000))
+        params = {"trackId": str(track_id), "device": "win32",
+                  "trackQualityLevel": str(level)}
+        headers = self._headers(
+            platform.SOUND_URL.format(track_id=track_id),
+            platform.MOBILE_BASE, with_sign=False)
+        headers["xm-sign"] = self._signer.sign()
+
+        body = self._http.get_json(url, params, headers)
+        ret = body.get("ret")
+        data = body.get("data") or {}
+        raw = str(data.get("downloadAacUrl") or "")
+        if ret not in (0, 200) or not raw:
+            _raise_for_ret(ret if ret is not None else -1, body.get("msg"),
+                           authenticated=self._authenticated)
+        real = self._win_decoder.decode(raw)
+        if not real.startswith("http"):
+            raise ApiError(f"下载接口未返回可用地址（trackId={track_id}）。",
+                           ret=ret, retryable=True)
+
+        # 这个接口不回声 fileSize，只回地址；码率按请求的 level 反推，
+        # 编码按扩展名认（客户端也是直接拿地址去下，不看 type）。
+        bitrate = _LEVEL_BITRATE.get(int(level), 128)
+        codec = "MP3" if real.split("?")[0].lower().endswith(".mp3") else "M4A"
+        return Track(track_id=str(track_id),
+                     title=str(data.get("trackName") or track_id),
+                     play_urls=[PlayUrl(type=f"{codec}_{bitrate}", url=real)],
+                     is_paid=True, channel="client")
 
     def _check_play_authority(self, track_id: str) -> bool:
         params = {"id": track_id, "ptype": 1}
@@ -234,6 +301,7 @@ class PcSource:
             title=str(_dig(data, "title") or track_id),
             play_urls=urls,
             is_paid=bool(_dig(data, "isPaid")) if urls else False,
+            channel="quality",
         )
 
     def paid_track(self, track_id: str, level: int | None = None) -> Track:
@@ -269,7 +337,7 @@ class PcSource:
                 "可能无权限或加密方式已变化。", ret=ret)
         return Track(track_id=str(track_id),
                      title=str(track_info.get("title") or track_id),
-                     play_urls=urls, is_paid=True)
+                     play_urls=urls, is_paid=True, channel="baseinfo")
 
     def base_info(self, track_id: str, level: int = 3) -> dict:
         """原始 baseInfo 响应（probe 标定用，暴露完整 playUrlList）。"""

@@ -105,6 +105,9 @@ class Track:
     title: str
     play_urls: list[PlayUrl] = field(default_factory=list)
     is_paid: bool = False
+    # 地址是哪个通道给的（quality / client / baseinfo）。风控是分通道算的，
+    # 日志里说清楚走的是哪条，出问题时才知道该换哪条。
+    channel: str = ""
 
     def available(self) -> list[PlayUrl]:
         return sorted((p for p in self.play_urls if p.url),
