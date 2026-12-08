@@ -974,14 +974,25 @@ def cmd_doctor(args) -> int:
     line("传输指纹", http.tls_fingerprint)
 
     if args.sign:
+        # 只测一次很容易骗人：这条链路是「偶发被掐」，平时一次就能过，
+        # 真跑起来一集一次，几百次里断几次就够整轮停手了。
+        times = max(1, int(getattr(args, "sign_times", 1) or 1))
+        done, last_len, first_err = 0, 0, ""
+        signer = PySignProvider(str(di) if di else None)
         try:
-            signer = PySignProvider(str(di) if di else None)
             signer.open()
-            value = signer.sign()
-            line("签名链路", f"ok，长度 {len(value)}", True)
-            line("签名通道", report_transport_name())
+            for _ in range(times):
+                last_len = len(signer.sign())
+                done += 1
         except Exception as e:       # noqa: BLE001
-            line("签名链路", f"{type(e).__name__}: {e}", False)
+            first_err = f"{type(e).__name__}: {e}"
+        finally:
+            signer.close()
+        if done == times:
+            line("签名链路", f"ok {times}/{times}，长度 {last_len}", True)
+            line("签名通道", report_transport_name())
+        else:
+            line("签名链路", f"ok {done}/{times} 次后失败 {first_err}", False)
 
     print()
     print("提示：付费集要拿到真实签名，请在 config.toml 配 [sign] device_info，"
@@ -1099,6 +1110,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     d = sub.add_parser("doctor", help="自检配置与链路")
     d.add_argument("--sign", action="store_true", help="顺带测一次签名上报")
+    d.add_argument("--sign-times", type=int, default=1, metavar="N",
+                   help="签名上报连续测 N 次（默认 1）。偶发断连只测一次看不出来")
     d.set_defaults(func=cmd_doctor)
 
     w = sub.add_parser("web", help="启动浏览器控制台（默认 127.0.0.1:8765）")

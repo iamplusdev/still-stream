@@ -335,8 +335,9 @@ Cookie 掉了。重新从浏览器复制一条整串 Cookie（只复制 `1&_toke
 `Connection aborted` 都是它被掐断的典型症状。程序现在会重试 3 次并复用连接，
 仍然失败时按这个顺序查：
 
-1. **这台机器能不能访问 `hdaa.shuzilm.cn`**：代理、防火墙、DNS 都可能拦；
-   用 `stillstream doctor --sign` 单独复现这一条，最省事；
+1. **这台机器能不能访问 `hdaa.shuzilm.cn`**：代理、防火墙、DNS 都可能拦。
+   用 `stillstream doctor --sign --sign-times 5` 连测 5 次——只测一次容易骗人，
+   这条链路是偶发被掐，平时一次就能过；
 2. **有没有装 `curl_cffi`**：`doctor` 里的「签名通道 / 传输指纹」两行会写明。
    没装时握手是 requests 的指纹，而 UA 是 Chrome，对端最容易直接断连——
    `pip install "still-stream[tls]"` 或重建镜像即可；
