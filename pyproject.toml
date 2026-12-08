@@ -7,11 +7,13 @@ name = "still-stream"
 version = "0.2.5"
 description = "静流 · 喜马拉雅 PC 通道批量下载与归档（Stillstream）"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = { text = "AGPL-3.0-only" }
 keywords = ["ximalaya", "audiobook", "downloader", "archive", "ting-reader"]
 classifiers = [
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
     "License :: OSI Approved :: GNU Affero General Public License v3",
     "Operating System :: OS Independent",
     "Topic :: Multimedia :: Sound/Audio",

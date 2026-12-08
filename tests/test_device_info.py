@@ -7,6 +7,8 @@
 """
 from __future__ import annotations
 
+import shutil
+import subprocess
 import tomllib
 from pathlib import Path
 
@@ -48,6 +50,40 @@ def test_package_data_declares_web_assets():
 def test_builtin_file_actually_exists():
     path = ROOT / "src" / "stillstream" / "data" / platform.DEFAULT_DEVICE_INFO_FILE
     assert path.exists() and path.stat().st_size > 100
+
+
+def test_builtin_file_is_tracked_by_git():
+    """上一条只能证明文件在磁盘上，证明不了它在仓库里。
+
+    本机跑的是 `pip install -e .`，Python 直接读源码目录，文件躺在磁盘上就够了；
+    所以 `.gitignore` 里一条裸 `data/` 会把 `src/stillstream/data/` 整个吞掉，
+    本地 237 条测试全绿，干净 clone 出来的副本却根本没有这个包。CI 上线第一天
+    就是这么红的：`ModuleNotFoundError: No module named 'stillstream.data'`。
+
+    这里问的是版本控制，不是磁盘——两者的差别正好藏住这个 bug。
+    """
+    git = shutil.which("git")
+    if not git or not (ROOT / ".git").exists():
+        pytest.skip("不在 git 工作副本里（sdist 安装场景）")
+
+    out = subprocess.run([git, "ls-files", "--", "src/stillstream/data"],
+                         cwd=ROOT, capture_output=True, text=True, check=True).stdout
+    names = {Path(p).name for p in out.split()}
+    assert platform.DEFAULT_DEVICE_INFO_FILE in names, (
+        "包内设备指纹没进版本控制：检查 .gitignore 里是不是写了裸 `data/`"
+    )
+    assert "__init__.py" in names, "少了 __init__.py，stillstream.data 不是包"
+
+    # 光看已跟踪的文件不够：规则被人写回裸 `data/` 时，老文件仍被跟踪（gitignore
+    # 管不着已跟踪的），只是往这个目录里新增的文件会被悄悄跳过。拿一个不存在的
+    # 名字探一下，问的是「将来加文件会不会被吞」。
+    probe = "src/stillstream/data/_new_package_file.json"
+    ignored = subprocess.run([git, "check-ignore", "--no-index", "-q", probe],
+                             cwd=ROOT, capture_output=True).returncode == 0
+    assert not ignored, (
+        f"{probe} 会被 .gitignore 忽略——包内数据目录必须保持可入库，"
+        "忽略规则请写成 /data/ 而不是裸 data/"
+    )
 
 
 def test_missing_builtin_raises_sign_error(monkeypatch):

@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/iamplusdev/still-stream/actions/workflows/ci.yml/badge.svg)](https://github.com/iamplusdev/still-stream/actions/workflows/ci.yml)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0--only-blue)](LICENSE)
-![Python](https://img.shields.io/badge/python-%3E%3D3.10-3776ab)
+![Python](https://img.shields.io/badge/python-%3E%3D3.11-3776ab)
 [![Docker](https://img.shields.io/docker/pulls/iamplusdev/still-stream?logo=docker&label=iamplusdev%2Fstill-stream)](https://hub.docker.com/r/iamplusdev/still-stream)
 [![官网](https://img.shields.io/badge/%E5%AE%98%E7%BD%91-still--stream-12545c)](https://iamplusdev.github.io/still-stream/)
 
@@ -89,7 +89,11 @@ compose 里钉的是**版本号**（`image: iamplusdev/still-stream:0.2.5`），
 树莓派这类 `armv7` 板子没有预编译的 `curl_cffi` 轮子，自己构建时加
 `--build-arg WITH_TLS=0` 退回 `requests`（功能不受影响，只是少了真实 TLS 指纹）。
 
-### Windows
+### 源码安装
+
+需要 **Python ≥ 3.11**（用到 `tomllib`，3.11 才进标准库；镜像里是 3.12）。
+
+#### Windows
 
 ```bat
 python -m pip install -e .
@@ -98,7 +102,7 @@ python -m pip install -e .
 然后双击 `stillstream-web.cmd`（控制台）或 `stillstream.cmd`（命令行）。两个 `.cmd`
 会优先用安装时记录的 Python 解释器，PATH 上没有 `python` 也能跑。
 
-### Linux / macOS
+#### Linux / macOS
 
 ```bash
 python3 -m pip install -e ".[tls]"    # 装 curl_cffi 拿真实 TLS 指纹
@@ -455,7 +459,7 @@ still-stream/
 ├── tools/               set-version.py（一处改版本）、check-site.py（官网自检）、诊断脚本
 ├── .github/workflows/   ci / docker-publish / site-deploy / hub-description
 ├── docs/                设计规格（设计-静流.md）、控制台截图
-├── tests/               234 条测试（含真实录音样本的标识向量）
+├── tests/               240 条测试（含真实录音样本的标识向量）
 └── config.example.toml  配置模板```
 
 ---
@@ -463,7 +467,7 @@ still-stream/
 ## 开发
 
 ```bash
-python -m pytest -q                    # 234 passed
+python -m pytest -q                    # 240 passed
 python -m compileall -q src
 python tools/set-version.py --check    # 五处版本号是否同一个值
 python tools/check-site.py             # 官网自检：死链、根绝对路径、.nojekyll
@@ -478,7 +482,7 @@ bash docker/wsl-test.sh                # WSL/Linux 里构建镜像并冒烟（--
 
 | workflow | 触发 | 做什么 |
 |---|---|---|
-| `ci.yml` | PR / push `main` | 版本口径、官网自检、单测矩阵（3.10 + 3.12）、镜像构建 + 起容器冒烟 |
+| `ci.yml` | PR / push `main` | 版本口径、官网自检、单测矩阵（3.11 + 3.12）、镜像构建 + 起容器冒烟 |
 | `docker-publish.yml` | 打 `v*` 标签 | 三道闸 → 构建 amd64+arm64 → 推 `latest` / 版本 / 次版本 |
 | `site-deploy.yml` | `site/**` 变更 | 把 `site/` 那棵树推到 `gh-pages`（内容没变就跳过） |
 | `hub-description.yml` | `README.md` 变更 | 把 README 渲染后同步到 Docker Hub 仓库页 |

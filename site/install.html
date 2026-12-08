@@ -111,12 +111,12 @@ docker compose up -d --build</code></pre></div>
       <h2 id="windows">Windows</h2>
       <div class="code"><pre data-code="bash"><code>python -m pip install -e .
 # 然后双击仓库里的 stillstream-web.cmd（控制台）或 stillstream.cmd（命令行）</code></pre></div>
-      <p>两个 <code>.cmd</code> 会优先用安装时记录的 Python 解释器，PATH 上没有 <code>python</code> 也能跑。控制台默认只监听 <code>127.0.0.1</code>，同一局域网里的别人打不开——这是有意的。</p>
+      <p>源码安装需要 <b>Python ≥ 3.11</b>（镜像里是 3.12）。两个 <code>.cmd</code> 会优先用安装时记录的 Python 解释器，PATH 上没有 <code>python</code> 也能跑。控制台默认只监听 <code>127.0.0.1</code>，同一局域网里的别人打不开——这是有意的。</p>
 
       <h2 id="linux">Linux / macOS</h2>
       <div class="code"><pre data-code="bash"><code>python3 -m pip install -e ".[tls]"   # 装 curl_cffi，拿真实 TLS 指纹
 stillstream doctor                    # 自检：Cookie、登录态、传输指纹、签名</code></pre></div>
-      <p><code>doctor</code> 会把四项逐个打勾。四项全过再入队，比下到第 200 集才发现 Cookie 过期省事得多。</p>
+      <p>同样需要 <b>Python ≥ 3.11</b>。<code>doctor</code> 会把四项逐个打勾，四项全过再入队，比下到第 200 集才发现 Cookie 过期省事得多。</p>
 
       <h2 id="cookie">第一次：把 Cookie 填进去</h2>
       <p>登录喜马拉雅网页版，F12 → Network → 随便点一个 <code>ximalaya.com</code> 的请求 → 复制整条 <code>Cookie</code>。三种填法选一种：</p>
