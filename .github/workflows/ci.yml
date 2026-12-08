@@ -31,9 +31,9 @@ jobs:
     name: 仓库自检（版本口径 / 官网链接）
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -58,9 +58,9 @@ jobs:
           - python: "3.10"   # pyproject 声明的下限，得真在一个 3.10 上跑过
           - python: "3.12"   # 镜像里的版本
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
           cache: pip
@@ -78,14 +78,35 @@ jobs:
       - name: 编译检查
         run: python -m compileall -q src
 
+      # 输出同时落一份到文件：失败时下一步要把它变成注解。
+      # --tb=line 是给注解用的——每个失败压成一行，点开 Checks 页就能看见是哪条断言。
       - name: 单测
-        run: python -m pytest -q
+        run: |
+          set -o pipefail
+          python -m pytest -q --tb=line 2>&1 | tee "$RUNNER_TEMP/pytest.log"
+
+      # 失败详情默认只在日志里，而日志要登录才能看。做成 ::error 注解之后，
+      # PR 的 Checks 页面与实际仓库的 check-run API 上都能直接读到——
+      # 别人（或者没登录的 CI 工具）排查时不用先要一份日志。
+      - name: 失败时把 pytest 摘要变成注解
+        if: failure()
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          log = Path(os.environ["RUNNER_TEMP"]) / "pytest.log"
+          if not log.exists():
+              raise SystemExit(0)
+          lines = [l.rstrip() for l in log.read_text(errors="replace").splitlines() if l.strip()]
+          for line in lines[-30:]:
+              print("::error title=pytest::" + line[:900])
+          PY
 
   image:
     name: 镜像构建 + 冒烟
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: docker/setup-buildx-action@v3
 
