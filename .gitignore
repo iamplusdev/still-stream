@@ -14,12 +14,19 @@ dist/
 config.toml
 *.cookie
 device-info*.json
-data/
-downloads/
-staging/
-library/
 *.part
 .env
+
+# 运行时数据目录：只忽略仓库根下的这几个。
+# 注意必须写前导斜杠——不加的话 `data/` 会把包内的
+# src/stillstream/data/（设备指纹模板）一起吞掉，clone 出来就少一个包。
+/data/
+/downloads/
+/staging/
+/library/
+
+# 包内数据是源码的一部分，显式放过（防以后又把上一条写回裸 `data/`）
+!src/stillstream/data/
 
 # 容器冒烟测试的挂载目录
 still-stream-test/
