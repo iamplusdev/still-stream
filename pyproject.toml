@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "still-stream"
-version = "0.2.2"
+version = "0.2.3"
 description = "静流 · 喜马拉雅 PC 通道批量下载与归档（Stillstream）"
 readme = "README.md"
 requires-python = ">=3.10"
