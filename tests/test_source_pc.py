@@ -148,6 +148,68 @@ def test_client_download_risk_control_surfaces_from_fallback(tmp_path):
     assert "ret=1001" in str(exc.value) or exc.value.ret == 1001
 
 
+def test_album_list_comes_from_mobile_batch_download(tmp_path):
+    """章节清单也走 mobile 域，顺带把每集的 downloadSize 收下来。
+
+    清单接口在 pc.ximalaya.com 上，跟被风控的是同一个域：那边一被限，新增
+    专辑直接「同步失败」，可下载/不可下载与内容无关。
+    """
+    src = _source(tmp_path, {
+        "/mobile/download/v1/album/batchDownload": {
+            "ret": 0, "data": {
+                "album": {"title": "谍影风云"},
+                "tracks": {
+                    "list": [{"trackId": 888, "title": "第888章 存心算计",
+                              "orderNo": 888, "downloadSize": 4446,
+                              "downloadQualityLevel": 3}],
+                    "maxPageId": 1, "totalCount": 4073,
+                }}},
+    })
+
+    album = src.album("63601691")
+
+    assert album.title == "谍影风云"
+    assert album.total == 4073                  # 用 totalCount，不是本页条数
+    assert [(t.track_id, t.index) for t in album.tracks] == [("888", 888)]
+    assert src._sizes["888"] == (3, 4446)
+
+
+def test_client_download_fills_size_from_album_list(tmp_path):
+    """清单里有对应档位的大小，就填进 PlayUrl，让尺寸校验重新生效。"""
+    src = _source(tmp_path, {
+        "/mobile/download/v1/album/batchDownload": {
+            "ret": 0, "data": {
+                "album": {"title": "谍影风云"},
+                "tracks": {"list": [{"trackId": 888, "title": "第888章",
+                                     "orderNo": 1, "downloadSize": 4446,
+                                     "downloadQualityLevel": 3}],
+                           "maxPageId": 1, "totalCount": 1}}},
+        "/playpage/track/quality/": _paid_quality(),
+        "/mobile/download/v2/track/": {
+            "ret": 0, "data": {"downloadAacUrl": "http://cdn/888.m4a"}},
+    })
+    src.album("63601691")
+
+    track = src.track("888", level=3)
+    assert track.play_urls[0].file_size == 4446
+
+
+def test_album_list_falls_back_to_pc_when_batch_blocked(tmp_path):
+    """mobile 清单不通时还能退回 PC 网页域，不能因为换了通道就更脆。"""
+    src = _source(tmp_path, {
+        "/mobile/download/v1/album/batchDownload": {"ret": 1001, "msg": "系统繁忙"},
+        "/simple-revision-for-pc/play/v1/show": {
+            "ret": 200, "data": {
+                "hasMore": False,
+                "tracksAudioPlay": [{"trackId": 888, "trackName": "第888章",
+                                     "albumName": "谍影风云", "index": 888}]}},
+    })
+
+    album = src.album("63601691")
+    assert album.title == "谍影风云"
+    assert album.tracks[0].track_id == "888"
+
+
 def test_baseinfo_is_last_resort(tmp_path):
     """客户端接口失败、但有权限时，仍用 baseInfo 老路拿到地址。"""
     src = _source(tmp_path, {

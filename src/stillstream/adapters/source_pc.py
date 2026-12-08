@@ -109,6 +109,10 @@ class PcSource:
         self._cookies: list[dict] | None = None
         self._cookie_header = ""
         self._authenticated: bool | None = None
+        # 章节清单里带的 downloadSize：{track_id: (level, size)}。
+        # download/v2 不回大小，靠它补齐尺寸校验——没有它就只能「下完算数」，
+        # CDN 返回错误体或截断流时会悄悄混进媒体库。
+        self._sizes: dict[str, tuple[int, int]] = {}
 
     # ---- 生命周期 ----
     def open(self) -> "PcSource":
@@ -155,8 +159,67 @@ class PcSource:
 
     # ---- 专辑曲目 ----
     def album(self, album_id: str) -> Album:
+        """章节清单：先走 mobile 域的批量下载清单，再退 PC 网页域。
+
+        顺序和取地址一样是「先避开被风控的域」：`pc.ximalaya.com` 被限时章节
+        同步会整张失败，而任务列表里只会写一句「同步失败」，看不出是被风控。
+        """
         if self._cookies is None:
             self.open()
+        try:
+            return self._album_batch(album_id)
+        except XmdError:
+            return self._album_pc(album_id)
+
+    def _album_batch(self, album_id: str) -> Album:
+        """官方客户端/App 的批量下载清单：分页 100 条，顺带带回每集大小。"""
+        tracks: list[AlbumTrack] = []
+        title: str | None = None
+        total = 0
+        page = 1
+        while page <= _MAX_PAGES:
+            params = {"albumId": str(album_id), "device": "android",
+                      "isAsc": "true", "pageId": str(page), "pageSize": "100",
+                      "trackQualityLevel": str(self._cfg.level),
+                      "ts": str(int(time.time() * 1000))}
+            body = self._http.get_json(
+                platform.CLIENT_ALBUM_URL, params,
+                self._headers(platform.SOUND_URL.format(track_id=album_id),
+                              platform.MOBILE_BASE, with_sign=False),
+            )
+            ret = body.get("ret")
+            data = body.get("data") or {}
+            chunk = data.get("tracks") or {}
+            batch = chunk.get("list") or []
+            if ret not in (0, 200) or not batch:
+                _raise_for_ret(ret if ret is not None else -1, body.get("msg"),
+                               authenticated=self._authenticated)
+            meta = data.get("album") or {}
+            title = title or meta.get("title")
+            total = int(chunk.get("totalCount") or total)
+            level = self._cfg.level
+            for t in batch:
+                tid = str(t.get("trackId"))
+                tracks.append(AlbumTrack(
+                    track_id=tid,
+                    title=t.get("title") or tid,
+                    index=int(t.get("orderNo") or len(tracks) + 1),
+                ))
+                size = int(t.get("downloadSize") or 0)
+                if size:
+                    self._sizes[tid] = (int(t.get("downloadQualityLevel", level)),
+                                        size)
+            max_page = int(chunk.get("maxPageId") or 0)
+            if not max_page or page >= max_page:
+                break
+            page += 1
+            time.sleep(_PAGE_SLEEP)
+        if not tracks:
+            raise ApiError("专辑无可下载曲目或不存在。")
+        return Album(album_id=album_id, title=title or album_id,
+                     total=total or len(tracks), tracks=tracks)
+
+    def _album_pc(self, album_id: str) -> Album:
         tracks: list[AlbumTrack] = []
         title: str | None = None
         page = 1
@@ -259,12 +322,21 @@ class PcSource:
                            ret=ret, retryable=True)
 
         # 这个接口不回声 fileSize，只回地址；码率按请求的 level 反推，
-        # 编码按扩展名认（客户端也是直接拿地址去下，不看 type）。
+        # 编码看地址后缀（客户端也是直接拿地址去下，不看 type）。大小从章节
+        # 清单里补——只有 level 对得上才用，免得拿错档位的尺寸去卡校验。
         bitrate = _LEVEL_BITRATE.get(int(level), 128)
-        codec = "MP3" if real.split("?")[0].lower().endswith(".mp3") else "M4A"
+        path = real.split("?")[0].lower()
+        codec = ("FLAC" if path.endswith(".flac") else
+                 "WAV" if path.endswith(".wav") else
+                 "MP3" if path.endswith(".mp3") else "M4A")
+        size = 0
+        cached = self._sizes.get(str(track_id))
+        if cached and cached[0] == int(level):
+            size = cached[1]
         return Track(track_id=str(track_id),
                      title=str(data.get("trackName") or track_id),
-                     play_urls=[PlayUrl(type=f"{codec}_{bitrate}", url=real)],
+                     play_urls=[PlayUrl(type=f"{codec}_{bitrate}", url=real,
+                                        file_size=size)],
                      is_paid=True, channel="client")
 
     def _check_play_authority(self, track_id: str) -> bool:

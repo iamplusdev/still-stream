@@ -47,6 +47,11 @@ CLIENT_DOWNLOAD_URL = (
     MOBILE_BASE + "/mobile/download/v2/track/{track_id}/ts-{ts}"
 )
 
+# 官方客户端/App 的「整张专辑批量下载」清单：分页 100 条，带回每集的
+# downloadSize 与 downloadQualityLevel。挂在 mobile 域，所以章节同步也不必
+# 去碰被风控的 pc.ximalaya.com。口径来自实测抓包（2026-09）。
+CLIENT_ALBUM_URL = MOBILE_BASE + "/mobile/download/v1/album/batchDownload"
+
 # PC 桌面端（device=win）playUrlList 密文解密：AES-ECB + PKCS7，
 # 密文为 URL-safe Base64。密钥提取自官方客户端 4.0.14 asar 的 Gt 函数。
 WIN_PLAY_URL_AES_KEY = "aaad3e4fd540b0f79dca95606e72bf93"
