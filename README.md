@@ -357,6 +357,16 @@ Profile、也不需要 Node sidecar。整个项目只用标准库 + `requests` /
 Cookie 掉了。重新从浏览器复制一条整串 Cookie（只复制 `1&_token` 之类单个值不行），
 在设置页覆盖保存，然后 `stillstream doctor` 复查。
 
+**日志里 `Timeout: Failed to perform, curl: (28) Operation too slow`，然后「本轮异常」？**
+
+CDN 那头 30 秒没吐数据。`[net] timeout = 30` 是**「N 秒没有数据」**，不是整集的总时长，
+所以大文件慢慢传并不会触发它——触发它的都是真的卡住。
+
+0.2.5 及以前，这类异常会以 curl 原样穿过降级链，把**整轮**下停（日志里还只有一句
+curl 原文，看不出是网络问题）。0.2.6 起只算这一集失败：换下一个地址重试，本轮继续；
+`.part` 留着，下一轮从断点续传，不白下已经收到的字节。想更宽容就把 `[net] timeout`
+调大（例如 60），代价是碰上真死的链接要多等一会儿。
+
 **某些集下不动，一直「会员专享」？**
 付费集的音质需要真实设备指纹签名，服务端只返回账号有权限的档位。这些集会记成
 `forbidden`，不影响其它集，也不会被反复重试。
@@ -459,7 +469,7 @@ still-stream/
 ├── tools/               set-version.py（一处改版本）、check-site.py（官网自检）、诊断脚本
 ├── .github/workflows/   ci / docker-publish / site-deploy / hub-description
 ├── docs/                设计规格（设计-静流.md）、控制台截图
-├── tests/               240 条测试（含真实录音样本的标识向量）
+├── tests/               244 条测试（含真实录音样本的标识向量）
 └── config.example.toml  配置模板```
 
 ---
@@ -467,7 +477,7 @@ still-stream/
 ## 开发
 
 ```bash
-python -m pytest -q                    # 240 passed
+python -m pytest -q                    # 244 passed
 python -m compileall -q src
 python tools/set-version.py --check    # 五处版本号是否同一个值
 python tools/check-site.py             # 官网自检：死链、根绝对路径、.nojekyll

@@ -163,6 +163,24 @@ def test_fallback_to_next_url_on_network_error(tmp_path):
     store.close()
 
 
+def test_all_urls_timeout_fails_one_track_and_round_goes_on(tmp_path):
+    """一集所有档位都超时，只该让这一集失败，不该把整轮下停。
+
+    `net.download` 以前让 curl_cffi 的 Timeout 以裸异常穿过去，于是它既没被
+    降级链（`except XmdError`）接住，也没被「记一次失败继续下一集」接住，
+    一路冒到 worker 最外层——用户看到的就是一句看不懂的 curl 原文，加
+    「本轮异常」，整轮从头再来。
+    """
+    src = FakeSource(_album(2), {"t1": _track("t1"), "t2": _track("t2")})
+    http = FakeHttp(fail_urls=("http://x/t1.m4a", "http://x/t1.mp3"))
+    report, store, logs = _run(tmp_path, src, http)
+
+    assert report.failed == 1 and report.done == 1, "第 2 集必须照下"
+    assert any("全部档位失败" in line for line in logs)
+    assert store.counts("a1")["failed"] == 1
+    store.close()
+
+
 def test_forbidden_is_not_retried(tmp_path):
     src = FakeSource(_album(1), {}, error=AuthError("付费未购"))
     report, store, _ = _run(tmp_path, src, FakeHttp())

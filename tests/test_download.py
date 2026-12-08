@@ -72,3 +72,107 @@ def test_download_resumes_from_part(tmp_path, base_url):
 def test_download_http_error(tmp_path, base_url):
     with pytest.raises(NetworkError):
         HttpClient().download(f"{base_url}/missing", tmp_path / "c.mp3")
+
+
+# ---- 传输层异常必须变成 NetworkError（而不是裸 curl 异常） ----
+#
+# curl_cffi 把 timeout 实现成「低速超时」，卡住时抛的是
+# `Failed to perform, curl: (28) Operation too slow. Less than 1 bytes/sec
+# transferred the last 30 seconds`。这类异常既不是 requests 的、也不是
+# XmdError，所以以前会一路穿过降级链和逐集失败处理，冒到 worker 最外层：
+# 一次 CDN 卡 30 秒 = 整轮下停，日志只有一句看不懂的 curl 原文。
+class _CurlTimeout(Exception):
+    code = 28
+
+    def __str__(self):
+        return ("Failed to perform, curl: (28) Operation too slow. Less than "
+                "1 bytes/sec transferred the last 30 seconds")
+
+
+class _BrokenStream:
+    """前两块能读，第三块断——模拟 CDN 传到一半停住。"""
+
+    status_code = 200
+
+    def __init__(self):
+        self._blocks = [b"x" * 1000, b"y" * 1000]
+
+    def iter_content(self, chunk_size=None):
+        for b in self._blocks:
+            yield b
+        raise _CurlTimeout
+
+
+def test_download_midstream_timeout_becomes_network_error(tmp_path, monkeypatch):
+    from stillstream import net
+
+    monkeypatch.setattr(net, "TRANSPORT_ERRORS", (_CurlTimeout,))
+    monkeypatch.setattr(net.HttpClient, "get",
+                        lambda self, *a, **k: _BrokenStream())
+
+    dest = tmp_path / "d.m4a"
+    with pytest.raises(NetworkError) as ei:
+        net.HttpClient().download("http://example.invalid/x.m4a", dest)
+
+    msg = str(ei.value)
+    assert "已收 2000 字节" in msg and "续传" in msg
+    assert "Operation too slow" not in msg, "curl 原文不该直接丢给用户"
+
+    # 已收到的字节必须留在 .part 里，下次 Range 接着下
+    assert (tmp_path / "d.m4a.part").stat().st_size == 2000
+    assert not dest.exists(), "没下完的不能落地成正式文件"
+
+
+def test_get_timeout_does_not_retry_with_requests(tmp_path, monkeypatch):
+    """超时不退到 requests 再试一次：同一条 URL 只会再等一个 timeout。"""
+    from stillstream import net
+
+    class _BoomSession:
+        def get(self, *a, **k):
+            raise _CurlTimeout
+
+    def _no_requests(*a, **k):
+        raise AssertionError("超时不该再用 requests 重打一次")
+
+    monkeypatch.setattr(net, "TRANSPORT_ERRORS", (_CurlTimeout,))
+    monkeypatch.setattr(net.requests, "get", _no_requests)
+
+    http = net.HttpClient(timeout=30)
+    http._impersonate = "chrome146"
+    http._session = _BoomSession()
+
+    with pytest.raises(NetworkError) as ei:
+        http.get("http://example.invalid/api?sign=abc&trackId=1")
+    assert "超时" in str(ei.value)
+    assert "sign=abc" not in str(ei.value), "日志别把签名串出来"
+
+
+def test_non_timeout_curl_error_still_falls_back(tmp_path, monkeypatch):
+    """连接重置这类才该换 requests 兜底——超时换了也没用。"""
+    from stillstream import net
+
+    class _Reset(Exception):
+        code = 56
+
+    calls = []
+
+    class _Dead:
+        def get(self, *a, **k):
+            raise _Reset("Connection reset by peer")
+
+    class _Resp:
+        status_code = 200
+
+        def json(self):
+            return {"ok": True}
+
+    monkeypatch.setattr(net, "TRANSPORT_ERRORS", (_Reset,))
+    monkeypatch.setattr(net.requests, "get",
+                        lambda *a, **k: calls.append(1) or _Resp())
+
+    http = net.HttpClient()
+    http._impersonate = "chrome146"
+    http._session = _Dead()
+
+    assert http.get_json("http://example.invalid/api") == {"ok": True}
+    assert calls == [1], "非超时的 curl 失败应该退回 requests 再试一次"

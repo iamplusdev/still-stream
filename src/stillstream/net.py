@@ -18,11 +18,50 @@ try:                                  # 可选依赖
     from curl_cffi.curl import CurlError
     from curl_cffi.requests.exceptions import RequestException as CffiError
     _HAS_CFFI = True
+    _CFFI_ERRORS: tuple = (CurlError, CffiError)
 except ImportError:                   # pragma: no cover - 取决于环境
     cffi_requests = None
     CurlError = ()
     CffiError = ()
     _HAS_CFFI = False
+    _CFFI_ERRORS = ()
+
+# 传输层能抛出来的东西。curl_cffi 的异常**不继承** requests 的异常体系，
+# 所以两套都得列上；漏掉任何一个，那类网络错误就会以裸异常的形式冒到最外层，
+# 上层按 `XmdError` 分流的重试/降级逻辑全部失效（见 download() 里的说明）。
+TRANSPORT_ERRORS: tuple = (requests.RequestException,) + _CFFI_ERRORS
+
+# curl 的 CURLE_OPERATION_TIMEDOUT。curl_cffi 把 timeout 实现成「低速超时」，
+# 所以卡住时报的是 (28) Operation too slow 而不是常见的 read timeout。
+_CURL_TIMEOUT = 28
+
+
+def _is_timeout(e: BaseException) -> bool:
+    code = getattr(e, "code", None)
+    try:
+        if code is not None and int(code) == _CURL_TIMEOUT:
+            return True
+    except (TypeError, ValueError):
+        pass
+    return type(e).__name__ in ("Timeout", "ReadTimeout", "ConnectTimeout")
+
+
+def _describe(e: BaseException) -> str:
+    """把 curl / requests 的原话压成一句能看懂的话。
+
+    原文长这样：`Failed to perform, curl: (28) Operation too slow. Less than
+    1 bytes/sec transferred the last 30 seconds`——用户看到只会以为程序坏了。
+    """
+    if _is_timeout(e):
+        return "超时（对端长时间没有数据；[net] timeout 嫌短可调大）"
+    text = str(e).strip()
+    return (text.splitlines()[0] if text else type(e).__name__)[:160]
+
+
+def _short(url: str) -> str:
+    """URL 只留路径：查询串里有签名和 trackId，日志里没必要，也太长。"""
+    return url.split("?", 1)[0]
+
 
 
 class HttpClient:
@@ -60,15 +99,22 @@ class HttpClient:
             try:
                 return session.get(url, params=params or {}, headers=headers,
                                    timeout=self._timeout, stream=stream)
-            except (CurlError, CffiError) as e:     # TLS 抖动，退回 requests 再试一次
-                print(f"[warn] curl_cffi 请求失败，改用 requests 兜底: {e}")
+            except TRANSPORT_ERRORS as e:
+                if _is_timeout(e):
+                    # 超时不是 TLS 指纹的问题：同一条 URL 换 requests 只会再等
+                    # 一个 timeout，还多打一次请求（多烧一份配额）。直接报上去，
+                    # 让降级链去换下一个地址，或者让这一集算失败继续下一集。
+                    raise NetworkError(
+                        f"请求超时（{self._timeout} 秒无数据）：{_short(url)}"
+                    ) from e
+                print(f"[warn] curl_cffi 请求失败，改用 requests 兜底: {_describe(e)}")
                 self._session = None
         headers.setdefault("User-Agent", platform.UA)
         try:
             return requests.get(url, params=params or {}, headers=headers,
                                 timeout=self._timeout, stream=stream)
         except requests.RequestException as e:
-            raise NetworkError(f"请求失败: {e}") from e
+            raise NetworkError(f"请求失败（{_short(url)}）：{_describe(e)}") from e
 
     def get_json(self, url: str, params: dict | None = None,
                  headers: dict | None = None) -> dict[str, Any]:
@@ -111,17 +157,27 @@ class HttpClient:
             return dest.stat().st_size
         if status >= 400:
             raise NetworkError(
-                f"HTTP {status} 下载失败：{url.split('?')[0]}")
+                f"HTTP {status} 下载失败：{_short(url)}")
 
         # 服务端忽略 Range 时返回 200，此时必须从 0 重写，不能追加
         mode = "ab" if (existing and status == 206) else "wb"
         written = existing if mode == "ab" else 0
         with open(part, mode) as fh:
-            for block in resp.iter_content(chunk_size=chunk):
-                if not block:
-                    continue
-                fh.write(block)
-                written += len(block)
+            try:
+                for block in resp.iter_content(chunk_size=chunk):
+                    if not block:
+                        continue
+                    fh.write(block)
+                    written += len(block)
+            except TRANSPORT_ERRORS as e:
+                # 断在流中间。以前这里什么都不接：curl_cffi 的 Timeout 不继承
+                # requests 的异常，也不是 XmdError，于是一路穿过 `except XmdError`
+                # 的降级链和逐集失败处理，冒到 worker 最外层——一次 CDN 卡 30 秒
+                # 就把整轮下停，日志只有一句看不懂的 curl 原文。
+                # `.part` 故意留着：下次 Range 从这里接着下，不白下已经收到的字节。
+                raise NetworkError(
+                    f"下载中断（已收 {written} 字节，重试会续传）：{_describe(e)}"
+                ) from e
         part.replace(dest)
         return written
 
