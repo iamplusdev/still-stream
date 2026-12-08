@@ -52,11 +52,11 @@ jobs:
     name: 构建并推送
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # 版本闸用仓库里的 tools/set-version.py 判，不在这里再写一遍正则：
       # 「哪五处必须一致」这件事只在那个脚本里定义一次，本地与 CI 才是同一套判据。
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 

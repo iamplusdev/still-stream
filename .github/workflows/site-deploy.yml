@@ -54,13 +54,13 @@ jobs:
     env:
       PUBLISH_BRANCH: gh-pages
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           # 新提交要挂在 gh-pages 现有那条后面（下面 commit-tree 带 -p）。
           # 浅克隆拿不到父链，push 会撞 "shallow update not allowed"。
           fetch-depth: 0
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
