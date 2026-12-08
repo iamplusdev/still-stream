@@ -65,6 +65,26 @@ def _hit_download(src, track_id: str, *, device: str, signed: bool) -> str:
 with PcSource(cfg, http=http) as src:
     print(f"Cookie {len(src._cookie_header)} 字符")
 
+    # 0) 先把 cookie 拆开看：名字、长度、非法字符。
+    #    mobile 域说「未登录」而 PC 域说「有权限」，多半是这份 Cookie 在
+    #    mobile 域眼里是坏的——最常见的原因是要么缺登录票据，要么值里带
+    #    换行/空格把后面的项一起吃掉了。
+    print("\n[0] Cookie 分解")
+    names = []
+    for part in src._cookie_header.split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        name, _, value = part.partition("=")
+        names.append(name)
+        print(f"    {name:<16} {len(value):>3} 字符  {value[:42]}")
+    for ch, label in (("\n", "换行"), ("\r", "回车"), ("\t", "制表符")):
+        if ch in src._cookie_header:
+            print(f"    [!] Cookie 里含{label}——HTTP 头会被截断，服务端读不到后面的项")
+    missing = {"1&_token", "1&_device"} - set(names)
+    if missing:
+        print(f"    [!] 缺少 {' / '.join(sorted(missing))}——这一定登不上")
+
     # 1) download/v2 的四种组合：device 取值 × 签名口径。
     #    网页口径的签名（fake）配 device=win32 是当前实现；若只有别的组合通，
     #    说明服务端认的是「device 与签名来自同一个端」。
@@ -99,6 +119,36 @@ with PcSource(cfg, http=http) as src:
         print(f"    ret={body.get('ret')}  msg={body.get('msg')}")
     except Exception as e:                                # noqa: BLE001
         print(f"    异常 {type(e).__name__}: {str(e)[:200]}")
+
+    # 4) 精简 cookie：只留登录四件套。
+    #    WAF 的会话 cookie（HWWAFSESID / HWWAFSESTIME）绑定 IP 与 UA，换热点后
+    #    往往失效并连带把整条 Cookie 判成匿名；v1 那个值里还带空格，能在 HTTP
+    #    头里把后半段（正好是 1&_token）切坏。两组都去掉再试一次。
+    print("\n[4] 精简 cookie（只留 1&_device / 1&_token / 1_l_flag / 1&remember_me）")
+    keep = {"1&_device", "1&_token", "1_l_flag", "1&remember_me"}
+    kept = [p.strip() for p in src._cookie_header.split(";")
+            if p.strip() and p.strip().split("=", 1)[0] in keep]
+    slim = "; ".join(kept)
+    print(f"    留下 {len(kept)} 项 / {len(slim)} 字符")
+    for name in sorted(keep):
+        print(f"    {'有' if any(k.startswith(name + '=') for k in kept) else '缺'}  {name}")
+    original = src._cookie_header
+    src._cookie_header = slim
+    print(f"    download/v2 device=win32  "
+          f"{_hit_download(src, row.track_id, device='win32', signed=True)}")
+    try:
+        body = http.get_json(
+            platform.CLIENT_ALBUM_URL,
+            {"albumId": ALBUM, "device": "android", "isAsc": "true",
+             "pageId": "1", "pageSize": "1",
+             "trackQualityLevel": str(cfg.level),
+             "ts": str(int(time.time() * 1000))},
+            src._headers(platform.SOUND_URL.format(track_id=ALBUM),
+                         platform.MOBILE_BASE, with_sign=False))
+        print(f"    batchDownload             ret={body.get('ret')} msg={body.get('msg')}")
+    except Exception as e:                                # noqa: BLE001
+        print(f"    batchDownload             异常 {type(e).__name__}: {str(e)[:120]}")
+    src._cookie_header = original
 
 print(f"\n本次共发 {http.request_count} 个请求")
 
