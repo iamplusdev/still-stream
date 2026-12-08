@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>安装与部署 · 静流 Stillstream</title>
+<meta name="description" content="静流的三种装法：Docker 一条命令、docker compose 从源码构建、Windows 双击即用；以及第一次填 Cookie、设访问口令、升级与备份的完整步骤。">
+<link rel="stylesheet" href="assets/site.css">
+<link rel="icon" href="assets/img/mark.svg" type="image/svg+xml">
+<script src="assets/site.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">跳到正文</a>
+
+<header class="site-header">
+  <div class="bar">
+    <a class="logo" href="index.html">
+      <span class="mark"><img src="assets/img/mark.svg" alt=""></span>
+      <b>静流</b><span class="ver">0.2.5</span>
+    </a>
+    <button id="navBtn" type="button" aria-label="打开菜单">☰</button>
+    <nav class="links">
+      <a href="index.html">概览</a>
+      <a href="install.html" aria-current="page">安装</a>
+      <a href="usage.html">使用</a>
+      <a href="https://github.com/iamplusdev/still-stream">仓库</a>
+    </nav>
+    <button class="theme-toggle" id="themeBtn" type="button">☾ 深色</button>
+  </div>
+</header>
+<div class="scrim"></div>
+
+<div class="shell">
+  <nav class="side" aria-label="文档目录">
+    <ul>
+      <li><a href="#pick">选哪一条</a></li>
+      <li><a href="#docker">Docker</a></li>
+      <li><a href="#compose">docker compose</a></li>
+      <li><a href="#windows">Windows</a></li>
+      <li><a href="#linux">Linux / macOS</a></li>
+      <li><a href="#cookie">第一次：Cookie</a></li>
+      <li><a href="#token">访问口令</a></li>
+      <li><a href="#upgrade">升级与备份</a></li>
+      <li><a href="#multiarch">多架构镜像</a></li>
+    </ul>
+  </nav>
+
+  <main id="main">
+    <div class="topbar"><button type="button" onclick="document.body.classList.toggle('nav-open')">☰ 目录</button><b>安装与部署</b></div>
+    <div class="wrapx">
+      <h1>安装与部署</h1>
+      <p class="lede">
+        三种装法跑的是同一个内核、同一个任务库。Windows 上试音质、NAS 上挂机下完几百集，
+        两边的 <code>data/</code> 和媒体库可以直接搬来搬去——接着下不会重来。
+      </p>
+
+      <h2 id="pick">选哪一条</h2>
+      <table>
+        <thead><tr><th>你在哪</th><th>用哪个</th><th>适合</th></tr></thead>
+        <tbody>
+          <tr><td>NAS / 服务器（有 Docker）</td><td><a href="#docker">docker run</a> 或 <a href="#compose">compose</a></td><td>挂机慢慢下完几百集，手机也能开控制台看进度</td></tr>
+          <tr><td>Windows 桌面</td><td><a href="#windows">双击 <code>.cmd</code></a></td><td>试音质、下一两本就听，不装 Docker</td></tr>
+          <tr><td>Linux / macOS</td><td><a href="#linux">pip 安装</a></td><td>有一台常开的机器，想用命令行和 cron</td></tr>
+        </tbody>
+      </table>
+      <div class="callout">
+        <p><b>装完只有一件事是必须做的：填 Cookie。</b>
+        没有它任何一集都取不到地址。填法三种，见 <a href="#cookie">第一次：Cookie</a>。</p>
+      </div>
+
+      <h2 id="docker">Docker（NAS / 服务器，最省事）</h2>
+      <p>镜像在 Docker Hub：<code>iamplusdev/still-stream</code>，<code>latest</code> 与版本号标签同 digest。三个挂载各管一件事：</p>
+      <div class="code"><pre data-code="bash"><code>mkdir -p ~/still-stream/{config,data,library}
+
+docker run -d --name still-stream --restart unless-stopped \
+  -p 8765:8765 \
+  -e TZ=Asia/Shanghai \
+  -e STILLSTREAM_WEB_TOKEN='换成你自己的口令' \
+  -v ~/still-stream/config:/config \
+  -v ~/still-stream/data:/data \
+  -v ~/still-stream/library:/library \
+  --memory 512m \
+  iamplusdev/still-stream:latest</code></pre></div>
+      <table>
+        <thead><tr><th>挂载</th><th>里面是什么</th></tr></thead>
+        <tbody>
+          <tr><td><code>/config</code></td><td><code>config.toml</code>：Cookie、音质、限速、访问口令。网页上「保存设置」改的就是它</td></tr>
+          <tr><td><code>/data</code></td><td>任务库 <code>tasks.db</code> + 还没归档的原始音频。<b>这个目录丢了就要重下</b></td></tr>
+          <tr><td><code>/library</code></td><td>媒体库。Ting Reader 之类直接扫这里，也可以指向 NAS 上已有的目录</td></tr>
+        </tbody>
+      </table>
+      <p>起来之后浏览器打开 <code>http://&lt;NAS-IP&gt;:8765</code>。<b>不必提前准备 <code>config.toml</code></b>：没有配置文件时按内置默认值跑，点一次「保存设置」才会在 <code>/config</code> 里生成一份（只写你改过的项）。</p>
+
+      <h2 id="compose">docker compose（从源码，或只拉镜像）</h2>
+      <div class="code"><pre data-code="bash"><code>git clone https://github.com/iamplusdev/still-stream.git
+cd still-stream
+mkdir -p config data library
+cp config.example.toml config/config.toml   # 也可以跳过，直接在网页上填
+docker compose up -d --build</code></pre></div>
+      <p>
+        compose 文件里钉的是<b>版本号</b>（例如 <code>:0.2.5</code>），不是 <code>latest</code>：
+        照它起的人今天和三个月后拉到的是同一份镜像。只想拉现成镜像、不想构建，
+        把 <code>services</code> 里那四行 <code>build:</code> 删掉再 <code>docker compose up -d</code>。
+      </p>
+      <div class="callout warn">
+        <p><b>升级时注意 compose 里的版本号</b></p>
+        <p>钉着版本号的代价是：<code>docker compose pull</code> 只会拉它钉的那一版。要升级就把
+        <code>image:</code> 那行的版本改成新的（或不嫌麻烦换成 <code>:latest</code>，接受它浮动）。</p>
+      </div>
+
+      <h2 id="windows">Windows</h2>
+      <div class="code"><pre data-code="bash"><code>python -m pip install -e .
+# 然后双击仓库里的 stillstream-web.cmd（控制台）或 stillstream.cmd（命令行）</code></pre></div>
+      <p>两个 <code>.cmd</code> 会优先用安装时记录的 Python 解释器，PATH 上没有 <code>python</code> 也能跑。控制台默认只监听 <code>127.0.0.1</code>，同一局域网里的别人打不开——这是有意的。</p>
+
+      <h2 id="linux">Linux / macOS</h2>
+      <div class="code"><pre data-code="bash"><code>python3 -m pip install -e ".[tls]"   # 装 curl_cffi，拿真实 TLS 指纹
+stillstream doctor                    # 自检：Cookie、登录态、传输指纹、签名</code></pre></div>
+      <p><code>doctor</code> 会把四项逐个打勾。四项全过再入队，比下到第 200 集才发现 Cookie 过期省事得多。</p>
+
+      <h2 id="cookie">第一次：把 Cookie 填进去</h2>
+      <p>登录喜马拉雅网页版，F12 → Network → 随便点一个 <code>ximalaya.com</code> 的请求 → 复制整条 <code>Cookie</code>。三种填法选一种：</p>
+      <table>
+        <thead><tr><th>方式</th><th>怎么做</th></tr></thead>
+        <tbody>
+          <tr><td>网页（推荐）</td><td>设置 → 账号与网络 → 粘进去 → 保存</td></tr>
+          <tr><td>配置文件</td><td><code>config.toml</code> 里 <code>[cookie] value = "…"</code></td></tr>
+          <tr><td>环境变量</td><td><code>STILLSTREAM_COOKIE='…'</code>（容器里用 <code>-e</code>）</td></tr>
+        </tbody>
+      </table>
+      <div class="callout warn">
+        <p><b>Cookie 要选“PC 客户端那一份”</b></p>
+        <p>浏览器票据和桌面端票据不是同一份。如果抓的是浏览器会话，而同一个账号又在官方 PC 客户端登录过，
+        服务端会把浏览器那一份判成失效——症状是<b>换专辑也回 <code>1001 系统繁忙</code></b>，但手机 App 能正常播。
+        优先从 PC 客户端的请求里取 Cookie，里面通常带 <code>1&amp;_device=win32&amp;…</code> 这一段。</p>
+      </div>
+      <p>填完先探一集，再跑队：</p>
+      <div class="code"><pre data-code="bash"><code>stillstream probe 836788992                  # 标定音质：这集到底能给到哪一档
+stillstream add 33476331                     # 加入队列（可一次给多个 ID）
+stillstream run 33476331 --limit 3 --dry-run # 只看计划和落盘路径，不发请求
+stillstream run 33476331 --limit 3           # 真下 3 集，看风控反应
+stillstream run                              # 探完水再跑整个队列</code></pre></div>
+      <p>中断了直接重跑同一条命令，<b>已完成的不会重下</b>，<code>Ctrl-C</code> 也安全。</p>
+
+      <h2 id="token">访问口令</h2>
+      <p>容器里必须监听 <code>0.0.0.0</code>，否则宿主机映射不进来——代价是同网段的人都能点开这个页面。设一个口令：</p>
+      <div class="code"><pre data-code="bash"><code>-e STILLSTREAM_WEB_TOKEN='你的口令'   # 或者在设置 → 账号与网络里设</code></pre></div>
+      <p>设了之后第一次打开会要求输入，浏览器会记住。只在家里用、且路由器隔离做得好的话，不设也能跑。</p>
+
+      <h2 id="upgrade">升级与备份</h2>
+      <p>升级只换镜像，三个挂载原样留着：</p>
+      <div class="code"><pre data-code="bash"><code>docker compose pull &amp;&amp; docker compose up -d
+# 或者不用 compose：
+docker rm -f still-stream &amp;&amp; docker run ... iamplusdev/still-stream:0.2.5</code></pre></div>
+      <p>备份就是那两个目录，没别的东西要导：</p>
+      <div class="code"><pre data-code="bash"><code>tar czf still-stream-backup.tgz -C ~/still-stream data config
+# library/ 是媒体库，本身就是成品，按你自己的备份策略走</code></pre></div>
+      <div class="callout">
+        <p><b>从 <code>xmd-archive</code> 升级过来</b></p>
+        <p>改名只改了展示层，数据不会丢：老的任务库和媒体库目录结构原样能读，配置项名也没变。</p>
+      </div>
+
+      <h2 id="multiarch">多架构镜像</h2>
+      <p>
+        官方镜像是 <code>linux/amd64</code> 与 <code>linux/arm64</code> 两个架构的清单（打标签时由 CI 一起构建）。
+        树莓派这类 <code>armv7</code> 板子没有预编译的 <code>curl_cffi</code> 轮子，自己构建时用
+        <code>--build-arg WITH_TLS=0</code> 退回 <code>requests</code>：功能不受影响，只是少了真实 TLS 指纹。
+      </p>
+
+      <p class="sub">下一步：<a href="usage.html">使用说明</a>（控制台怎么用、命令一览、归档命名、常见报错）。</p>
+    </div>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <div class="bar">
+    <nav>
+      <b>文档</b>
+      <a href="index.html">概览</a>
+      <a href="install.html">安装与部署</a>
+      <a href="usage.html">使用说明</a>
+    </nav>
+    <nav>
+      <b>仓库</b>
+      <a href="https://github.com/iamplusdev/still-stream">GitHub</a>
+      <a href="https://hub.docker.com/r/iamplusdev/still-stream">Docker Hub</a>
+    </nav>
+    <p class="note">静流 Stillstream · 个人自用的喜马拉雅下载与归档工具 · AGPL-3.0-only</p>
+  </div>
+</footer>
+</body>
+</html>
