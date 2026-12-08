@@ -314,6 +314,13 @@ class PcSource:
         data = body.get("data") or {}
         raw = str(data.get("downloadAacUrl") or "")
         if ret not in (0, 200) or not raw:
+            if data.get("isAuthorized") is False:
+                # 接口明说这集不可下载（未购 / 不在授权范围）。别重试——
+                # 权限不会因为重试而出现，只会多撞几次风控。退回网页域，
+                # 那边能把「未购」判成 927 而不是含糊的「系统繁忙」。
+                raise ApiError(
+                    f"下载接口未授权该音频（trackId={track_id}）。",
+                    ret=ret, retryable=False)
             _raise_for_ret(ret if ret is not None else -1, body.get("msg"),
                            authenticated=self._authenticated)
         real = self._win_decoder.decode(raw)
@@ -321,20 +328,23 @@ class PcSource:
             raise ApiError(f"下载接口未返回可用地址（trackId={track_id}）。",
                            ret=ret, retryable=True)
 
-        # 这个接口不回声 fileSize，只回地址；码率按请求的 level 反推，
-        # 编码看地址后缀（客户端也是直接拿地址去下，不看 type）。大小从章节
-        # 清单里补——只有 level 对得上才用，免得拿错档位的尺寸去卡校验。
+        # 码率按请求的 level 反推，编码看地址后缀（客户端也是直接拿地址去下，
+        # 不看 type）。尺寸优先用响应里的 downloadAacSize——它是这一档位的真实
+        # 大小；没带才退到章节清单里按 (集, 档位) 存的 downloadSize。
         bitrate = _LEVEL_BITRATE.get(int(level), 128)
         path = real.split("?")[0].lower()
         codec = ("FLAC" if path.endswith(".flac") else
                  "WAV" if path.endswith(".wav") else
                  "MP3" if path.endswith(".mp3") else "M4A")
-        size = 0
-        cached = self._sizes.get(str(track_id))
-        if cached and cached[0] == int(level):
-            size = cached[1]
+        size = int(data.get("downloadAacSize") or 0)
+        if size <= 0:
+            cached = self._sizes.get(str(track_id))
+            if cached and cached[0] == int(level):
+                size = cached[1]
+        # 标题在 `title`，不是清单接口的 `trackName`（两者都留着兜底）。
         return Track(track_id=str(track_id),
-                     title=str(data.get("trackName") or track_id),
+                     title=str(data.get("title") or data.get("trackName")
+                               or track_id),
                      play_urls=[PlayUrl(type=f"{codec}_{bitrate}", url=real,
                                         file_size=size)],
                      is_paid=True, channel="client")

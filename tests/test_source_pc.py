@@ -16,7 +16,7 @@ from Crypto.Util.Padding import pad
 from stillstream import platform
 from stillstream.adapters.source_pc import PcSource
 from stillstream.config import Config
-from stillstream.errors import AuthError, RiskControlError
+from stillstream.errors import ApiError, AuthError, RiskControlError
 
 
 class FakeHttp:
@@ -105,6 +105,55 @@ def test_client_download_decrypts_encrypted_url(tmp_path):
 
     track = src.track("888", level=3)
     assert track.play_urls[0].url == want
+
+
+# 2026-12-08 真实响应（无关字段已删，密文与大小保持原样）。
+# 用真样本钉住字段名：写成 `trackName` 不会报错，只会让每集标题变成一串
+# 数字、尺寸校验静默失效——这种错只有对着真响应才看得出来。
+_REAL_PAID = {
+    "ret": 0, "msg": "0", "data": {
+        "trackId": 965392640, "albumId": 118128838, "duration": 542,
+        "title": "1984：从破产川菜馆开始 001集 重生1984【男频霸榜日常川渝美食文】",
+        "downloadAacSize": 8773632, "downloadQualityLevel": 2,
+        "downloadType": 0, "downloadEncryptVersion": 1,
+        "isAuthorized": True, "isPaid": True, "hasBuy": True,
+        "isFree": True, "userVip": True,
+        "downloadAacUrl": (
+            "pX7rCko1ZPLJXbyU3qjcDqAp042BK5yCrhhNlUZEBd6lHKILemhbvHD1YkhQ7F"
+            "Dbbmt93iKIA1TzftK0ut1PU9hGI_u6JwMhfrQ7tya_aeFYTbFuv3J6fQDFwDfkctq"
+            "UUGftxh3pbTUCBDZnZ2bMukz_rxr68oKXeFCkBS4MWa5msEGLnEZeqVvIVPJRULnt"
+            "fb3FyfCzpSsRjBZgjMBBy0qYhoI7MuNr_gknlF8JysUgjrw3BrOMNu4ZwHguNMiGfT"
+            "vuE5V9MDmPvxf1mrGKil8Weq9E2Qe3Itf-4kwXuHjjaMrBpFt1neUJ94LYA35E"),
+    }}
+
+
+def test_real_client_download_response(tmp_path):
+    """真实响应：密文能解出付费 CDN 地址，标题取 `title`，大小取 downloadAacSize。"""
+    src = _source(tmp_path, {
+        "/playpage/track/quality/": _paid_quality(),
+        "/mobile/download/v2/track/": _REAL_PAID,
+    })
+
+    track = src.track("965392640", level=2)
+
+    url = track.play_urls[0].url
+    assert url.startswith("https://audiopay.cos.tx.xmcdn.com/download/")
+    assert ".m4a?sign=" in url and "buy_key=" in url
+    assert track.play_urls[0].type == "M4A_128"      # level=2 反推
+    assert track.play_urls[0].file_size == 8773632   # 用它自己的，不用清单估
+    assert track.title.startswith("1984：从破产川菜馆开始")
+
+
+def test_unauthorized_download_is_not_retried(tmp_path):
+    """`isAuthorized=false` 是明确拒绝：重试改变不了权限，只会多撞风控。"""
+    src = _source(tmp_path, {
+        "/mobile/download/v2/track/": {
+            "ret": 0, "data": {"isAuthorized": False, "downloadAacUrl": ""}},
+    })
+
+    with pytest.raises(ApiError) as exc:
+        src._client_download("888", 3)
+    assert exc.value.retryable is False
 
 
 def test_free_track_never_touches_signature_chain(tmp_path):
