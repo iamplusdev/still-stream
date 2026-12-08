@@ -4,13 +4,17 @@
 >
 > 把一个喜马拉雅专辑，慢慢搬进你自己的书库。
 
+[![CI](https://github.com/iamplusdev/still-stream/actions/workflows/ci.yml/badge.svg)](https://github.com/iamplusdev/still-stream/actions/workflows/ci.yml)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0--only-blue)](LICENSE)
 ![Python](https://img.shields.io/badge/python-%3E%3D3.10-3776ab)
 [![Docker](https://img.shields.io/docker/pulls/iamplusdev/still-stream?logo=docker&label=iamplusdev%2Fstill-stream)](https://hub.docker.com/r/iamplusdev/still-stream)
+[![官网](https://img.shields.io/badge/%E5%AE%98%E7%BD%91-still--stream-12545c)](https://iamplusdev.github.io/still-stream/)
 
 静流是一个**个人自用**的喜马拉雅下载与归档工具：走 PC 桌面端通道，按码率挑最高音质，
 按你自己的节奏慢慢下（默认 300 集/小时），撞到风控就停，下完自动整理成
 「书名 - 作者 ／ 演播/0001 标题.m4a」——带标签、带封面，媒体库软件直接扫得动。
+
+官网（安装、使用、截图都在上面）：<https://iamplusdev.github.io/still-stream/>
 
 ![控制台](docs/console.png)
 
@@ -35,7 +39,7 @@ Windows 上下了一半，把 `data/` 和媒体库搬到 NAS，接着下不会�
 - [项目参考与致谢](#项目参考与致谢)
 - [命令一览](#命令一览) · [命名与归档](#命名与归档) · [配置](#配置)
 - [常见问题](#常见问题)
-- [项目结构](#项目结构) · [开发](#开发) · [发布镜像](#发布镜像)
+- [项目结构](#项目结构) · [开发](#开发) · [发布（打标签即发版）](#发布打标签即发版) · [官网](#官网)
 - [从 `xmd-archive` 升级](#从-xmd-archive-升级) · [合规与免责](#合规与免责)
 
 ---
@@ -77,8 +81,13 @@ cp config.example.toml config/config.toml     # 填 [cookie] value；也可跳�
 docker compose up -d --build
 ```
 
-镜像架构是 `linux/amd64`。ARM（树莓派 / 部分 NAS）需要多架构清单，见
-[发布镜像](#发布镜像)。
+compose 里钉的是**版本号**（`image: iamplusdev/still-stream:0.2.5`），不是 `latest`：
+照它起的人今天和三个月后拉到的是同一份镜像，回滚才有意义。升级时把那一行改成新版本再
+`docker compose pull`——写漏了 CI 会拦住发版（见 [发布](#发布打标签即发版)）。
+
+镜像清单含 `linux/amd64` 与 `linux/arm64` 两种架构，打标签时由 CI 一起构建。
+树莓派这类 `armv7` 板子没有预编译的 `curl_cffi` 轮子，自己构建时加
+`--build-arg WITH_TLS=0` 退回 `requests`（功能不受影响，只是少了真实 TLS 指纹）。
 
 ### Windows
 
@@ -441,9 +450,12 @@ still-stream/
 │       ├── ui.html     页面骨架
 │       ├── ui.js       装配入口（import 下面几个模块）
 │       └── ui/         core / jobs / settings / logs / board
-├── docker/              Dockerfile、entrypoint、wsl-test.sh、push.sh、hub-push.py
+├── docker/              Dockerfile、entrypoint、smoke.sh（起容器冒烟）、push.sh、hub-push.py
+├── site/                官网（index / install / usage，纯静态，无构建步骤）
+├── tools/               set-version.py（一处改版本）、check-site.py（官网自检）、诊断脚本
+├── .github/workflows/   ci / docker-publish / site-deploy / hub-description
 ├── docs/                设计规格（设计-静流.md）、控制台截图
-├── tests/               185 条测试（含真实录音样本的标识向量）
+├── tests/               234 条测试（含真实录音样本的标识向量）
 └── config.example.toml  配置模板```
 
 ---
@@ -451,46 +463,88 @@ still-stream/
 ## 开发
 
 ```bash
-python -m pytest -q            # 185 passed
+python -m pytest -q                    # 234 passed
 python -m compileall -q src
-bash docker/wsl-test.sh        # WSL/Linux 里构建镜像并冒烟（--down 关闭）
+python tools/set-version.py --check    # 五处版本号是否同一个值
+python tools/check-site.py             # 官网自检：死链、根绝对路径、.nojekyll
+bash docker/wsl-test.sh                # WSL/Linux 里构建镜像并冒烟（--down 关闭）
 ```
 
 前端是三个静态文件，**改完要重启进程**：启动时一次性读进内存，不读盘。
 
-### 发布镜像
+### 发布（打标签即发版）
 
-`docker/push.sh` 一把做完：读 `pyproject.toml` 的版本号 → 构建 → 起容器冒烟
-（`/api/health`、`/ui.css`、`/ui.js` 三个 200）→ 打 `latest` / 版本号 / 次版本
-三个 tag → 推送 → 同步 Docker Hub 仓库页。
+四条流水线各管一件事，红起来的原因不同，看名字就知道该修哪儿：
+
+| workflow | 触发 | 做什么 |
+|---|---|---|
+| `ci.yml` | PR / push `main` | 版本口径、官网自检、单测矩阵（3.10 + 3.12）、镜像构建 + 起容器冒烟 |
+| `docker-publish.yml` | 打 `v*` 标签 | 三道闸 → 构建 amd64+arm64 → 推 `latest` / 版本 / 次版本 |
+| `site-deploy.yml` | `site/**` 变更 | 把 `site/` 那棵树推到 `gh-pages`（内容没变就跳过） |
+| `hub-description.yml` | `README.md` 变更 | 把 README 渲染后同步到 Docker Hub 仓库页 |
+
+发一个版本就三步：
 
 ```bash
-bash docker/push.sh                 # 正常发版
+python tools/set-version.py 0.2.6     # 五处一起改，改完会把下面两条命令打出来
+git commit -am "发版 0.2.6" && git push
+git tag v0.2.6 && git push origin v0.2.6
+```
+
+**版本闸**是这套流程的核心：tag 说的版本、`pyproject.toml`、`__version__`、
+compose 钉的镜像 tag、README 那句「另有 `0.2.5` / `0.2` 版本 tag」必须是同一个值，
+任何一个对不上就在构建之前失败——一个字节都推不出去。因为**推送不可逆**：
+被人拉走的那份 manifest 永远错着，而「回滚到 0.2.5」的前提是 `0.2.5` 指的一直是同一份镜像。
+
+Docker Hub 上只出 `X.Y.Z` / `X.Y` / `latest` 三个标签（同 digest），不出 `main`、也不出
+`sha-<短>`：每次合并都要移动的浮动标签换不来什么，而版本标签必须是不可变的。
+
+流水线要在仓库里配一次（Settings → Secrets and variables → Actions）：
+
+- `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`（access token，不是登录密码；需要 Read+Write+Delete）
+- 官网第一次发布后要在 Settings → Pages 里把源选成 `gh-pages` 分支。没开之前
+  `site-deploy` 只把分支推出来，站点地址还打不开——workflow 日志最后一步会把开通命令打出来。
+
+**应急/离线发版**仍然可以用本地脚本，它跟流水线走同一份 Dockerfile 与 `docker/smoke.sh`：
+
+```bash
+bash docker/push.sh                 # 构建 → 冒烟 → 打 tag → 推送 → 同步仓库页
 bash docker/push.sh --no-push       # 只本地构建，先自己验
 bash docker/push.sh --no-hub        # 只推镜像，不动仓库页文案
-bash docker/push.sh --multiarch     # 额外出 amd64+arm64 清单（NAS/树莓派）
+bash docker/push.sh --multiarch     # 额外出 amd64+arm64 清单
 ```
 
 **仓库页文案也是发版的一部分**：`docker/hub-push.py` 把 `README.md` 和
-`docker/hub-short.txt`（一行短描述）同步到 Docker Hub 的仓库页，鉴权直接复用
-`docker login` 的凭据。相对链接在推送时替换成 GitHub 绝对地址——Hub 不解析
-`docs/console.png` 这种路径。所以**改 README 就等于改 Hub 页**，下次发版自动跟上：
+`docker/hub-short.txt`（一行短描述）同步到 Docker Hub 的仓库页。相对链接在推送时替换成
+GitHub 绝对地址——Hub 不解析 `docs/console.png` 这种路径；短描述按 **UTF-8 字节**压到
+100 以内（Hub 的校验算字节，中文一个字顶三个）。所以**改 README 就等于改 Hub 页**：
 
 ```bash
-python3 docker/hub-push.py --dry-run   # 只渲染，看有多少相对链接没换掉
-python3 docker/hub-push.py             # 单独同步，不重新构建镜像
+python docker/hub-push.py --dry-run   # 只渲染，看有多少相对链接没换掉
+python docker/hub-push.py             # 单独同步，不重新构建镜像
 ```
 
-镜像里的版本、git 提交、构建时间写进了 OCI label，`docker inspect` 能看到：
+镜像里的版本与提交写进了 OCI label，`docker inspect` 能看到：
 
 ```bash
-docker inspect iamplusdev/still-stream:latest \
+docker inspect iamplusdev/still-stream:0.2.5 \
   --format '{{index .Config.Labels "org.opencontainers.image.version"}}'
 ```
 
 `--multiarch` 有个坑：arm64 走 QEMU 模拟，`pip install curl_cffi` 没有预编译轮子会转源码编译，
 慢十几分钟还可能失败。真发 arm64 就用 `WITH_TLS=0 bash docker/push.sh --multiarch`——
 退回 `requests`，功能不受影响，只是少了真实 TLS 指纹。
+
+### 官网
+
+`site/` 是一份纯静态站点（没有构建步骤，双击 `index.html` 就能看）。改完推 `main`，
+`site-deploy.yml` 会把 `site/` 的树原样搬到 `gh-pages`；内容与现有那份逐字节相同时直接跳过，
+不会产生空提交。本机预览：
+
+```bash
+python -m http.server 8900 --directory site   # 然后开 http://127.0.0.1:8900/
+python tools/check-site.py                     # 发布前先跑一遍死链检查
+```
 
 ---
 
