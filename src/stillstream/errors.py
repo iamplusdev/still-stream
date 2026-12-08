@@ -61,8 +61,11 @@ class RiskControlError(ApiError):
 
     category = "risk_control"
 
-    def __init__(self, message: str, ret: int | None = None):
+    def __init__(self, message: str, ret: int | None = None, msg: str = ""):
         super().__init__(message, ret=ret, retryable=True)
+        # 平台原话单独留一份：`ret=1001` 本身看不出是限流、无权限还是签名
+        # 对不上，多种原因处置完全不同，日志得把这句话带出来。
+        self.msg = msg or ""
 
 
 class CircuitOpenError(XmdError):

@@ -36,6 +36,22 @@ SIZE_TOLERANCE = 0.05          # 与接口 fileSize 的允许偏差
 MAX_TRIES = 3                  # 单集最多尝试次数（跨运行累计）
 
 
+def _risk_tag(e: Exception) -> str:
+    """风控那一行的括注：把平台给的 ret 和原话带出来。
+
+    「风控，冷却 63 分钟」这句话把三件完全不同的事糊成了一件：`ret=1001`
+    可能是限流、也可能是账号没有这张专辑的权限、还可能是签名对不上——
+    前者要等，后者等多久都没用。原话不写在日志里，只能去翻数据库备注。
+    """
+    ret = getattr(e, "ret", None)
+    if not ret:
+        return ""
+    msg = str(getattr(e, "msg", "") or "").strip().replace("\n", " ")
+    if len(msg) > 20:
+        msg = msg[:20] + "…"
+    return f"（ret={ret}{' ' + msg if msg else ''}）"
+
+
 @dataclass
 class RunReport:
     album_id: str
@@ -307,7 +323,7 @@ def run_album(cfg, album_id: str, *,
                       str(trip), album=report.title, album_id=album_id,
                       level="error")
                 break
-            log(f"{prefix}  风控，冷却 {fmt_span(cool / 60)}")
+            log(f"{prefix}  风控{_risk_tag(e)}，冷却 {fmt_span(cool / 60)}")
             # 一轮只推第一条：真被风控缠住时每集一条，手机能收到上百条，
             # 反而把「已经停手」那条关键消息埋掉了。
             if not risk_notified:

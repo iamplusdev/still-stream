@@ -183,6 +183,24 @@ def test_risk_control_counts_as_failed(tmp_path):
     store.close()
 
 
+def test_risk_log_carries_ret_and_platform_message(tmp_path):
+    """风控那一行必须带 ret 和平台原话。
+
+    `ret=1001` 可能是限流、可能是账号没这张专辑的权限、也可能是签名对不上，
+    三种原因的处置完全不同（等 / 换账号 / 修签名），日志糊成「风控」就没法查。
+    """
+    src = FakeSource(_album(1), {}, error=RiskControlError(
+        "触发风控（ret=1001 msg=系统繁忙）。", ret=1001, msg="系统繁忙，请稍后再试"))
+    _report, store, logs = _run(tmp_path, src, FakeHttp())
+
+    line = next(line for line in logs if "风控" in line)
+    assert "ret=1001" in line
+    assert "系统繁忙" in line
+    # 没有说话内容时不留空括号
+    assert runner._risk_tag(RiskControlError("风控")) == ""
+    store.close()
+
+
 def test_risk_does_not_burn_track_retries(tmp_path):
     """风控是账号级的全局条件，不该烧掉这一集自己的 3 次机会。
 

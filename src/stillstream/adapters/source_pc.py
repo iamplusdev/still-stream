@@ -61,7 +61,8 @@ def _raise_for_ret(ret, msg, *, authenticated: bool | None) -> None:
         raise ApiError(f"未登录或匿名访问被拒（ret={ret} msg={msg}）。"
                        "请检查 Cookie 是否含登录 token。", ret=ret)
     if is_busy:
-        raise RiskControlError(f"触发风控（ret={ret} msg={msg}）。", ret=ret)
+        raise RiskControlError(f"触发风控（ret={ret} msg={msg}）。", ret=ret,
+                               msg=text)
     if ret in _AUTH_RETS:
         raise AuthError(f"无权访问该音频（ret={ret} msg={msg}）。")
     raise ApiError(f"未能获取播放信息（ret={ret} msg={msg}）。",
@@ -287,8 +288,8 @@ class PcSource:
             raise
         except ApiError as e:
             if e.ret == 1001:
-                raise RiskControlError(f"baseInfo 触发风控（ret=1001）",
-                                       ret=1001) from e
+                raise RiskControlError("baseInfo 触发风控（ret=1001）",
+                                       ret=1001, msg="baseInfo 接口") from e
             raise
 
     # ---- 标定 ----
