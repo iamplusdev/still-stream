@@ -77,6 +77,9 @@ class Config:
     cooldown_min: float = 60.0
     cooldown_max: float = 75.0
     max_risk_streak: int = 3
+    # 熔断后停多久（分钟）。每次再熔断翻倍，封顶一天。
+    # 「冷却一小时就接着试」在账号已被打标时毫无意义——只会把标记刷得更重。
+    trip_cooldown_min: float = 240.0
     data_dir: Path = field(default_factory=lambda: DEFAULT_DATA_DIR)
     library_dir: Path | None = None
     staging_dir: Path | None = None
@@ -209,6 +212,12 @@ def load_config(explicit: str | None = None) -> Config:
     try:
         cfg.cooldown_min = float(risk.get("cooldown_min", cfg.cooldown_min))
         cfg.cooldown_max = float(risk.get("cooldown_max", cfg.cooldown_max))
+    except (TypeError, ValueError):
+        pass
+    try:
+        trip = risk.get("trip_cooldown_min")
+        if trip is not None:
+            cfg.trip_cooldown_min = float(trip)
     except (TypeError, ValueError):
         pass
     try:

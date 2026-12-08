@@ -395,3 +395,30 @@ class Store:
     def get_flag(self, key: str, default: str = "") -> str:
         row = self._conn.execute("SELECT v FROM kv WHERE k=?", (key,)).fetchone()
         return row["v"] if row and row["v"] is not None else default
+
+    # ---- 风控闸门 ----
+    # 存在库里而不是内存里：`loop` 模式和命令行都是每次新进程，
+    # 记住闸门才叫退避，否则重启即重置，等于没有。
+    def risk_trip_until(self) -> float:
+        try:
+            return float(self.get_flag("risk_trip_until") or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def set_risk_trip_until(self, ts: float) -> None:
+        self.set_flag("risk_trip_until", f"{max(0.0, float(ts)):.0f}" if ts > 0 else "")
+
+    def recover_risk_tracks(self) -> int:
+        """把「因风控被记成失败」的集放回队列，tries 清零。
+
+        风控是账号/IP 级的全局条件，跟这一集的链接好不好没有关系。
+        早先的版本命中风控时 `bump_tries=True`，把单集的重试次数烧光；
+        撞满 MAX_TRIES 之后每轮都被「累计失败 3 次，跳过」挡在门外，
+        而这些集其实一次都没真正下过。这里是**修数据**，不是策略，
+        所以两个外壳都无条件跑，且天然幂等。
+        """
+        cur = self._conn.execute(
+            "UPDATE track SET state='pending', note='', tries=0 "
+            "WHERE state='failed' AND note LIKE '%风控%'")
+        self._conn.commit()
+        return cur.rowcount

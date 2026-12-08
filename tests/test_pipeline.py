@@ -2,6 +2,7 @@
 """编排层：队列整理策略、单专辑/队列同一入口、全局集数余额。"""
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import pytest
@@ -169,4 +170,126 @@ def test_run_targets_dry_run_does_not_touch_jobs(tmp_path):
     assert outcome.done == 0
     assert outcome.reports[0].planned == 2         # 只是列了计划
     assert store.job_state("a1") == "pending"
+    store.close()
+
+
+# ---- 风控闸门：跨进程退避 + 修数据 ----
+def test_gate_round_trips_through_the_queue_db(tmp_path):
+    store = Store(tmp_path / "t.db")
+    store.set_risk_trip_until(1_800_000_000)
+    assert store.risk_trip_until() == 1_800_000_000
+    store.set_risk_trip_until(0)                  # 到期/解除
+    assert store.risk_trip_until() == 0.0
+    store.close()
+
+
+def test_run_targets_bails_out_while_the_gate_is_closed(tmp_path):
+    """闸门落着时一次请求都不能发：FakeSource 是空的，被调用就会 KeyError。"""
+    store = Store(tmp_path / "t.db")
+    store.add_job("a1")
+    store.set_risk_trip_until(time.time() + 3600)
+    logs: list[str] = []
+
+    outcome = run_targets(
+        Config(data_dir=tmp_path / "data"), store=store, source=FakeSource({}),
+        limiter=_limiter(), http=FakeHttp(), log=logs.append)
+
+    assert outcome.reports == []
+    assert "之后才可重试" in outcome.stopped
+    assert any(line.startswith("[risk]") for line in logs)
+    assert store.job_state("a1") == "pending"     # 任务没被碰
+    store.close()
+
+
+def test_expired_gate_is_cleared_after_a_normal_run(tmp_path):
+    """闸门过期后跑一轮，顺手把库里的旧时间清掉，别一直挂着。"""
+    store = Store(tmp_path / "t.db")
+    store.add_job("a1")
+    store.set_risk_trip_until(time.time() - 60)
+
+    run_targets(
+        Config(data_dir=tmp_path / "data"), store=store,
+        source=FakeSource({"a1": _album("a1", 1)}), limiter=_limiter(),
+        http=FakeHttp(), staging=tmp_path / "staging", log=lambda _m: None)
+
+    assert store.risk_trip_until() == 0.0
+    store.close()
+
+
+def test_heal_recovers_tracks_whose_retries_were_burned_by_risk(tmp_path):
+    """风控误伤的集：tries 烧到上限后每轮都被跳过，heal 要能把它们救回来。"""
+    store = Store(tmp_path / "t.db")
+    store.add_job("a1")
+    store.sync_tracks("a1", [AlbumTrack(track_id="a1-1", title="第1集", index=1)])
+    for _ in range(3):
+        store.mark("a1-1", "failed", note="风控：触发风控（ret=1001）",
+                   bump_tries=True)
+    assert store.all_tracks("a1")[0].tries == 3
+
+    healed = heal_jobs(store)
+
+    assert healed.recovered == 1
+    row = store.all_tracks("a1")[0]
+    assert row.state == "pending" and row.tries == 0 and row.note == ""
+    store.close()
+
+
+# ---- 风控闸门：跨进程退避 + 修数据 ----
+def test_gate_round_trips_through_the_queue_db(tmp_path):
+    store = Store(tmp_path / "t.db")
+    store.set_risk_trip_until(1_800_000_000)
+    assert store.risk_trip_until() == 1_800_000_000
+    store.set_risk_trip_until(0)                  # 到期/解除
+    assert store.risk_trip_until() == 0.0
+    store.close()
+
+
+def test_run_targets_bails_out_while_the_gate_is_closed(tmp_path):
+    """闸门落着时一次请求都不能发：FakeSource 是空的，被调用就会 KeyError。"""
+    store = Store(tmp_path / "t.db")
+    store.add_job("a1")
+    store.set_risk_trip_until(time.time() + 3600)
+    logs: list[str] = []
+
+    outcome = run_targets(
+        Config(data_dir=tmp_path / "data"), store=store, source=FakeSource({}),
+        limiter=_limiter(), http=FakeHttp(), log=logs.append)
+
+    assert outcome.reports == []
+    assert "之后才可重试" in outcome.stopped
+    assert any(line.startswith("[risk]") for line in logs)
+    assert store.job_state("a1") == "pending"     # 任务没被碰
+    store.close()
+
+
+def test_expired_gate_is_cleared_after_a_normal_run(tmp_path):
+    """闸门过期后跑一轮，顺手把库里的旧时间清掉，别一直挂着。"""
+    store = Store(tmp_path / "t.db")
+    store.add_job("a1")
+    store.set_risk_trip_until(time.time() - 60)
+
+    run_targets(
+        Config(data_dir=tmp_path / "data"), store=store,
+        source=FakeSource({"a1": _album("a1", 1)}), limiter=_limiter(),
+        http=FakeHttp(), staging=tmp_path / "staging", log=lambda _m: None)
+
+    assert store.risk_trip_until() == 0.0
+    store.close()
+
+
+def test_heal_recovers_tracks_whose_retries_were_burned_by_risk(tmp_path):
+    """风控误伤的集：tries 烧到上限后每轮都被跳过，heal 要能把它们救回来。"""
+    store = Store(tmp_path / "t.db")
+    store.add_job("a1")
+    store.sync_tracks("a1", [AlbumTrack(track_id="a1-1", title="第1集", index=1)])
+    for _ in range(3):
+        store.mark("a1-1", "failed", note="风控：触发风控（ret=1001）",
+                   bump_tries=True)
+    assert store.all_tracks("a1")[0].tries == 3
+
+    healed = heal_jobs(store)
+
+    assert healed.recovered == 1
+    row = store.all_tracks("a1")[0]
+    assert row.state == "pending" and row.tries == 0 and row.note == ""
     store.close()

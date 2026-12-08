@@ -80,12 +80,13 @@ def _limiter() -> RateLimiter:
 
 
 def _run(tmp_path, source, http, *, max_tracks=None, dry_run=False, logs=None,
-         notify=None):
+         notify=None, limiter=None):
     store = Store(tmp_path / "t.db")
     logs = logs if logs is not None else []
     cfg = Config(data_dir=tmp_path / "data")
     report = runner.run_album(
-        cfg, "a1", source=source, store=store, limiter=_limiter(), http=http,
+        cfg, "a1", source=source, store=store, limiter=limiter or _limiter(),
+        http=http,
         staging=tmp_path / "staging", max_tracks=max_tracks,
         dry_run=dry_run, notify=notify, log=logs.append)
     return report, store, logs
@@ -179,6 +180,63 @@ def test_risk_control_counts_as_failed(tmp_path):
 
     assert report.failed == 1
     assert store.counts("a1")["failed"] == 1
+    store.close()
+
+
+def test_risk_does_not_burn_track_retries(tmp_path):
+    """风控是账号级的全局条件，不该烧掉这一集自己的 3 次机会。
+
+    早先这里 bump_tries=True，连撞几次后这些集就被「累计失败 3 次，跳过」
+    永久挡在门外——可它们一次都没真正下过。
+    """
+    src = FakeSource(_album(1), {}, error=RiskControlError("ret=1001", ret=1001))
+    report, store, _ = _run(tmp_path, src, FakeHttp())
+
+    row = store.all_tracks("a1")[0]
+    assert row.state == "failed"
+    assert row.tries == 0            # 旧行为会是 1
+    assert "风控" in (row.note or "")
+    store.close()
+
+
+def test_risk_pushes_first_hit_and_trip_only(tmp_path):
+    """一张专辑里连撞多次只推两条：第一条风控 + 拉闸那条。"""
+    notify = _recorder()
+    src = FakeSource(_album(3), {}, error=RiskControlError("ret=1001", ret=1001))
+    report, store, _ = _run(tmp_path, src, FakeHttp(), notify=notify)
+
+    risks = [c for c in notify.calls if c[0] == "risk"]
+    assert len(risks) == 2
+    assert "命中风控" in risks[0][1]
+    assert "已停手" in risks[1][1]
+    assert "之后才可重试" in risks[1][2]
+    assert report.tripped and report.stopped
+    store.close()
+
+
+def test_trip_leaves_job_queued_not_failed(tmp_path):
+    """拉闸不是这张专辑的失败：留在队列里，闸门到期后接着下。"""
+    src = FakeSource(_album(3), {}, error=RiskControlError("ret=1001", ret=1001))
+    report, store, _ = _run(tmp_path, src, FakeHttp())
+
+    outcome = runner.resolve_outcome(store, "a1", report)
+    assert outcome.state == "pending"
+    store.close()
+
+
+def test_trip_does_not_push_album_failed_too(tmp_path):
+    """拉闸那条风控推送已经说清了，别再补一条「有 N 集失败」。"""
+    notify = _recorder()
+    store = Store(tmp_path / "t.db")
+    store.add_job("a1", title="三体")
+    src = FakeSource(_album(3), {}, error=RiskControlError("ret=1001", ret=1001))
+    report = runner.run_album(
+        Config(data_dir=tmp_path / "data"), "a1", source=src, store=store,
+        limiter=_limiter(), http=FakeHttp(), staging=tmp_path / "staging",
+        notify=notify, log=lambda _m: None)
+
+    pipeline.finish_job(store, "a1", report, notify=notify)
+    assert [c[0] for c in notify.calls].count("album_failed") == 0
     store.close()
 
 

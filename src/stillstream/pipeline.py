@@ -36,14 +36,15 @@ def _call(fn, *args) -> None:
 
 @dataclass
 class HealReport:
-    """队列整理的结果，三个计数对应三种残留状态。"""
+    """队列整理的结果，几个计数对应几种残留。"""
 
     stale: int = 0        # 状态卡在 running 的孤儿（线程已经不在了）
     resumed: int = 0      # paused 放回队列
     retried: int = 0      # failed 里还有剩余次数的
+    recovered: int = 0    # 因风控被烧掉重试次数的集（修数据，不是策略）
 
     def __bool__(self) -> bool:      # 有改动就要往日志里说一句
-        return bool(self.stale or self.resumed or self.retried)
+        return bool(self.stale or self.resumed or self.retried or self.recovered)
 
 
 def heal_jobs(store, *, resume_paused: bool = False,
@@ -65,6 +66,9 @@ def heal_jobs(store, *, resume_paused: bool = False,
         states.append("failed")
 
     out = HealReport()
+    # 先修数据再整理任务：这批集在「failed 且 tries 撞满」时连任务接回来
+    # 也进不了队列，不修的话用户只能手动 --requeue。
+    out.recovered = store.recover_risk_tracks()
     for job in store.jobs(tuple(states)):
         state = job["state"]
         if state == "failed":
@@ -131,9 +135,39 @@ def run_targets(cfg, *, store, source, limiter, http, album_id: str | None = Non
                 notify=None, log=print) -> RunOutcome:
     """带 `album_id` 就只跑这张专辑，不带就按入队顺序跑队列。
 
+    进出的两件事在这里统一做（其他调用点一律不用管）：
+
+    - **进**：从任务库接上一次进程落下的风控闸门；闸门还落着就直接返回，
+      一次请求都不发。`loop` 模式和命令行都是新进程，不接就等于没有退避。
+    - **出**：把闸门写回任务库（没拉闸就清空），下一轮/下一个进程接着认。
+
     两条分支的差异只有「要不要先置 running」「要不要写结局」，
     其余参数、回调、预算口径全部一致。
     """
+    if not dry_run:
+        limiter.restore_trip(store.risk_trip_until())
+        if limiter.tripped:
+            message = limiter.trip_message()
+            log(f"[risk] {message}")
+            return RunOutcome([], message)
+
+    try:
+        return _plan(cfg, store=store, source=source, limiter=limiter, http=http,
+                     album_id=album_id, budget=budget, max_tracks=max_tracks,
+                     quality=quality, staging=staging, library=library,
+                     dry_run=dry_run, sync=sync, on_track=on_track,
+                     on_album=on_album, should_stop=should_stop,
+                     notify=notify, log=log)
+    finally:
+        if not dry_run:
+            store.set_risk_trip_until(
+                limiter.trip_until if limiter.tripped else 0.0)
+
+
+def _plan(cfg, *, store, source, limiter, http, album_id, budget, max_tracks,
+          quality, staging, library, dry_run, sync, on_track, on_album,
+          should_stop, notify, log) -> RunOutcome:
+    """`run_targets` 的正体：闸门的事在外面，这里只管跑。"""
     quality_arg = {"quality": quality} if quality is not None else {}
 
     def enter(aid: str) -> None:

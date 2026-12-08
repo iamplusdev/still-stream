@@ -29,7 +29,7 @@ from .errors import (AuthError, CircuitOpenError, RiskControlError,
                      SignError, XmdError)
 from .naming import (GROUP_SIZE, album_folder, book_name, clean_title,
                      group_dir, index_width, track_path)
-from .ratelimit import RateLimiter
+from .ratelimit import RateLimiter, fmt_span
 from .store import Store
 
 SIZE_TOLERANCE = 0.05          # 与接口 fileSize 的允许偏差
@@ -47,6 +47,7 @@ class RunReport:
     forbidden: int = 0
     planned: int = 0
     stopped: str = ""
+    tripped: bool = False          # 是不是「连续风控拉闸」停的（决定推什么）
     elapsed: float = 0.0
     failures: list[tuple[str, str]] = field(default_factory=list)
 
@@ -238,6 +239,7 @@ def run_album(cfg, album_id: str, *,
           (f"，专辑共 {album.total} 集" if album.total else "") + "。",
           album=report.title or album_id, album_id=album_id,
           total=album.total or total, left=total)
+    risk_notified = False          # 这一张专辑只推第一条风控，别刷屏
     for pos, row in enumerate(pending, 1):
         prefix = f"[{pos}/{total}] {row.idx:>4} {row.title[:28]}"
 
@@ -279,22 +281,43 @@ def run_album(cfg, album_id: str, *,
             track = source.track(row.track_id, quality=quality)
         except CircuitOpenError as e:
             report.stopped = str(e)
+            report.tripped = True
             log(f"\n[stop] {e}")
             _emit(notify, "risk", f"连续命中风控，本轮停止：{report.title or album_id}",
                   str(e), album=report.title, album_id=album_id, level="error")
             break
         except RiskControlError as e:
-            cool = limiter.penalize(str(e))
-            store.mark(row.track_id, "failed", note=f"风控：{e}",
-                       bump_tries=True)
+            # 风控是账号/IP 级的全局条件，跟这一集的链接好不好没关系：
+            # **不能** bump_tries。烧掉单集的重试次数后，撞满 MAX_TRIES 的集
+            # 会被「累计失败 3 次，跳过」永久挡在门外，可它们一次都没真下过。
+            store.mark(row.track_id, "failed", note=f"风控：{e}")
             report.failed += 1
             report.failures.append((row.track_id, str(e)))
-            log(f"{prefix}  风控，冷却 {cool / 60:.0f} 分钟")
-            _emit(notify, "risk", f"命中风控：{report.title or album_id}",
-                  f"第 {row.idx} 集被拦下，冷却 {cool / 60:.0f} 分钟后自动继续"
-                  f"（连续 {limiter.risk_streak}/{limiter.max_risk_streak} 次会停下本轮）。",
-                  album=report.title, album_id=album_id,
-                  cooldown=f"{cool / 60:.0f} 分钟")
+            try:
+                cool = limiter.penalize(str(e))
+            except CircuitOpenError as trip:
+                # 拉闸了：这一集记一次失败就收工。让异常冒到外壳的话，
+                # 任务状态会停在 running（只能等下次自愈接回），日志也只有
+                # 一句「本轮异常」，看不出是风控。
+                report.stopped = str(trip)
+                report.tripped = True
+                log(f"\n[stop] {trip}")
+                _emit(notify, "risk",
+                      f"连续命中风控，已停手：{report.title or album_id}",
+                      str(trip), album=report.title, album_id=album_id,
+                      level="error")
+                break
+            log(f"{prefix}  风控，冷却 {fmt_span(cool / 60)}")
+            # 一轮只推第一条：真被风控缠住时每集一条，手机能收到上百条，
+            # 反而把「已经停手」那条关键消息埋掉了。
+            if not risk_notified:
+                risk_notified = True
+                _emit(notify, "risk", f"命中风控：{report.title or album_id}",
+                      f"第 {row.idx} 集被拦下，冷却 {fmt_span(cool / 60)} 后自动继续"
+                      f"（连续 {limiter.risk_streak}/{limiter.max_risk_streak} 次会"
+                      f"停手 {fmt_span(limiter.trip_cooldown_min)}）。",
+                      album=report.title, album_id=album_id,
+                      cooldown=fmt_span(cool / 60))
             continue
         except AuthError as e:
             store.mark(row.track_id, "forbidden", note=str(e))
@@ -471,6 +494,11 @@ def resolve_outcome(store, album_id: str, report: RunReport) -> "Outcome":
     left = counts["pending"] + counts["failed"]
     if report.stopped == "用户暂停":
         state, note = "paused", report.stopped
+    elif report.tripped:
+        # 风控拉闸不是这张专辑的错：放回队列，闸门到期后自然接着下。
+        # 记成 failed 的话 `next_job()` 就不再捡它了，队列会安静地停在
+        # 「没有待下载的任务」上，只能靠用户点一次开始。
+        state, note = "pending", report.stopped
     elif report.stopped == "外部停止":
         # 「停止」不是失败：放回队列，下次点开始就接着下
         state, note = "pending", "用户停止"
@@ -508,6 +536,10 @@ def announce_outcome(outcome: "Outcome", report: RunReport, album_id: str,
               f"全部 {total} 集已入库，本次新增 {report.done} 集，"
               f"耗时 {_fmt_dur(report.elapsed)}{extra}。", **common)
     elif outcome.state == "failed":
+        if report.tripped:
+            # 拉闸那条风控推送已经说清「停多久、几点能再试」，
+            # 再补一条「有 N 集失败」只是噪音。
+            return
         why = f"首个失败：{report.failures[0][1][:80]}" if report.failures else ""
         _emit(notify, "album_failed", f"《{album}》有 {left} 集没下成功",
               f"本次失败 {report.failed} 集，共 {total} 集。"

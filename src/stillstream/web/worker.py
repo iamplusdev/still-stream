@@ -24,9 +24,9 @@ from ..config import config_write_path, load_config
 from ..errors import AuthError, XmdError
 from ..net import HttpClient
 from ..pipeline import RunOutcome, heal_jobs, run_targets
-from ..ratelimit import RateLimiter
+from ..ratelimit import RateLimiter, fmt_span
 from ..naming import safe_name
-from ..notify import Notifier
+from ..notify import Notifier, warn_if_silent
 from ..runner import MAX_TRIES, TrackBudget
 from ..store import Store
 
@@ -58,6 +58,7 @@ class Worker:
                          "track_title": "", "pos": 0, "total": 0}
         self._limiter: RateLimiter | None = None
         self._limiter_key: tuple | None = None
+        self._trip_logged = 0.0          # 上一次为哪个闸门打过日志（防刷屏）
         self._budget: TrackBudget | None = None
         self._http: HttpClient | None = None
         self._last = ""
@@ -113,22 +114,31 @@ class Worker:
 
     # ---- 控制 ----
     def start(self, album_id: str | None = None, limit: int | None = None,
-              *, autopilot: bool | None = None) -> tuple[bool, str]:
+              *, autopilot: bool | None = None,
+              reset_risk: bool = False) -> tuple[bool, str]:
+        """`reset_risk` 只给手动点「开始」用：清掉风控闸门。
+
+        自动调度重开时不能清——那等于把退避机制关掉。
+        """
         if self.running:
             if not self._paused:
                 return False, "已经在跑了"
             # 自动模式（容器）下线程还活着，只是停在暂停分支：唤醒它继续
             self._paused = False
             self._wake.set()
-            stale, resumed, retried = self._prepare_queue()
+            stale, resumed, retried, fixed = self._prepare_queue()
             self.log("[pause] 已继续。")
-            return True, _with_extra("已继续", stale, resumed, retried)
-        stale, resumed, retried = self._prepare_queue()
+            return True, _with_extra("已继续", stale, resumed, retried, fixed)
+        stale, resumed, retried, fixed = self._prepare_queue()
         # 队列是空的就别起线程：起了也是 0.2 秒后自己结束，
         # 界面上看起来就是「点了开始什么也没发生」。
         if not album_id and not self._has_pending():
             return False, "队列里没有待下载的任务，先在上面识别并加入专辑"
         cfg = load_config(self.config_path)
+        if reset_risk:
+            self._clear_risk_gate()
+        # 点「开始」是最该说清「出事不会通知你」的时刻；每进程只提示一次
+        warn_if_silent(cfg, self.log)
         self._paused = False
         self._stop_evt.clear()
         self._wake.clear()
@@ -153,10 +163,10 @@ class Worker:
         self._write_run_state("running")
         self._thread.start()
         base = ("开始下载队列" if not album_id else f"开始下载 {album_id}")
-        return True, _with_extra(base, stale, resumed, retried)
+        return True, _with_extra(base, stale, resumed, retried, fixed)
 
-    def _prepare_queue(self) -> tuple[int, int, int]:
-        """启动前把队列整理到能跑的状态，返回 (接回孤儿, 恢复暂停, 重试失败)。
+    def _prepare_queue(self) -> tuple[int, int, int, int]:
+        """启动前把队列整理到能跑的状态，返回 (接回孤儿, 恢复暂停, 重试失败, 修复风控误伤)。
 
         具体怎么整理在 `pipeline.heal_jobs`，这里只是选策略：网页的「开始
         下载」＝「把队列跑起来」，所以 running / paused / failed 三者都接回。
@@ -169,11 +179,13 @@ class Worker:
                                    max_tries=MAX_TRIES)
         except Exception as e:      # noqa: BLE001 - 整理失败不该拦住启动
             self.log(f"[warn] 整理队列失败：{e}")
-            return 0, 0, 0
+            return 0, 0, 0, 0
         if healed.stale:
             self.log(f"[warn] 接回 {healed.stale} 个上次中断的任务"
                      "（状态卡在「下载中」）")
-        return healed.stale, healed.resumed, healed.retried
+        if healed.recovered:
+            self.log(f"[warn] 修复 {healed.recovered} 集：风控误伤的重试次数已归零")
+        return healed.stale, healed.resumed, healed.retried, healed.recovered
 
     def _has_pending(self) -> bool:
         try:
@@ -316,9 +328,13 @@ class Worker:
                     self.log(f"[stop] 本次上限 {self._budget.limit} 集已用完。")
                     break
                 if not worked:
-                    self.log("队列里没有待下载的任务，"
-                             f"{self._idle_seconds()} 秒后再看。")
-                if self._wake.wait(self._idle_seconds()):
+                    left = self._trip_left()
+                    if left > 0:
+                        self._log_trip(left)
+                    else:
+                        self.log("队列里没有待下载的任务，"
+                                 f"{self._idle_seconds()} 秒后再看。")
+                if self._wake.wait(self._wait_seconds()):
                     self._wake.clear()
                     if self._stop_evt.is_set():
                         break
@@ -341,12 +357,55 @@ class Worker:
         except Exception:       # noqa: BLE001
             return 300.0
 
+    # ---- 风控闸门 ----
+    def _clear_risk_gate(self) -> None:
+        """人工续跑：内存和任务库两处一起清，否则下一轮又从库里接回来了。"""
+        if self._limiter is not None and self._limiter.tripped:
+            self._limiter.reset_trip()
+            self.log("[risk] 手动开始，清掉风控闸门"
+                     "（刚换过 Cookie 这是对的；否则很可能又撞一次）")
+        try:
+            cfg = load_config(self.config_path)
+            with Store(cfg.data_dir / "tasks.db") as store:
+                store.set_risk_trip_until(0)
+        except Exception as e:      # noqa: BLE001 - 清不掉也不该拦住开始
+            self.log(f"[warn] 清除风控闸门失败：{e}")
+
+    def _trip_left(self) -> float:
+        limiter = self._limiter
+        return limiter.trip_left if limiter else 0.0
+
+    def _log_trip(self, left: float) -> None:
+        """闸门期内只报一次（同一个闸门重复报就是刷屏）。"""
+        limiter = self._limiter
+        if limiter is None:
+            return
+        if self._trip_logged == limiter.trip_until:
+            return
+        self._trip_logged = limiter.trip_until
+        when = time.strftime("%m-%d %H:%M",
+                             time.localtime(limiter.trip_until))
+        self.log(f"[risk] 风控熔断中，还有 {fmt_span(left / 60)}（{when} 起可重试）。"
+                 "这段时间不发任何请求，到点自动接着下。")
+
+    def _wait_seconds(self) -> float:
+        """自动模式两轮之间等多久。
+
+        闸门期内按闸门剩余时间等，但最多 15 分钟醒一次：设置页改完参数、
+        手动续跑都要能较快生效，没必要一睡四小时。
+        """
+        idle = self._idle_seconds()
+        left = self._trip_left()
+        return min(left, max(idle, 900.0)) if left > 0 else idle
+
     def _run_once(self, album_id: str | None, limit: int | None) -> bool:
         cfg = load_config(self.config_path)
         db = cfg.data_dir / "tasks.db"
         # 每轮重新读配置：设置页改完推送不用重启服务。没开就是 None，
         # 下面所有调用点都用 `notify=notify` 一个形式传，不需要分叉。
         notify = Notifier.from_config(cfg, log=self.log)
+        if notify is None:
+            warn_if_silent(cfg, self.log)
         store = Store(db)
         try:
             if not album_id and not store.jobs(("pending",)):
@@ -354,6 +413,12 @@ class Worker:
 
             limiter = self._limiter_for(cfg)
             self._limiter = limiter
+            # 闸门还落着就别开这一轮：连 HttpClient 都不用建。真去跑的话
+            # `acquire()` 会睡到闸门结束——线程挂着、界面一直「下载中」，
+            # 比干脆停着更让人困惑。
+            limiter.restore_trip(store.risk_trip_until())
+            if limiter.tripped:
+                return False
             self._http = HttpClient(cfg.impersonate, cfg.timeout)
 
             def on_track(row, pos, total):
@@ -401,14 +466,15 @@ class Worker:
         """
         key = (int(cfg.per_hour), float(cfg.gap_min), float(cfg.gap_max),
                float(cfg.cooldown_min), float(cfg.cooldown_max),
-               int(cfg.max_risk_streak))
+               int(cfg.max_risk_streak), float(cfg.trip_cooldown_min))
         with self._lock:
             if self._limiter is not None and self._limiter_key == key:
                 return self._limiter
             fresh = RateLimiter(
                 per_hour=cfg.per_hour, gap=(cfg.gap_min, cfg.gap_max),
                 cooldown_min=(cfg.cooldown_min, cfg.cooldown_max),
-                max_risk_streak=cfg.max_risk_streak)
+                max_risk_streak=cfg.max_risk_streak,
+                trip_cooldown_min=cfg.trip_cooldown_min)
             if self._limiter is not None:
                 # 配额按「已放行集数」展示；换了参数就从这一轮重新计数，
                 # 但别让界面上的数字突然掉回 0 像是丢了任务。
@@ -447,8 +513,9 @@ def _job_title(store, album_id: str) -> str:
                      default="")
 
 
-def _with_extra(base: str, stale: int, resumed: int, retried: int) -> str:
-    """把「接回 / 恢复 / 重试」的条数拼进提示，没有就不啰嗦。"""
+def _with_extra(base: str, stale: int, resumed: int, retried: int,
+                fixed: int = 0) -> str:
+    """把「接回 / 恢复 / 重试 / 修复」的条数拼进提示，没有就不啰嗦。"""
     parts = []
     if stale:
         parts.append(f"接回 {stale} 个中断任务")
@@ -456,4 +523,6 @@ def _with_extra(base: str, stale: int, resumed: int, retried: int) -> str:
         parts.append(f"恢复 {resumed} 个暂停任务")
     if retried:
         parts.append(f"重试 {retried} 个失败任务")
+    if fixed:
+        parts.append(f"修复 {fixed} 集风控误伤")
     return f"{base}（{'，'.join(parts)}）" if parts else base

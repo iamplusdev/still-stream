@@ -13,6 +13,10 @@ export function renderState(s) {
   store.state = s;
   const w = s.worker || {};
   const q = s.queue || {};
+  const quota = w.quota || {};
+  // 熔断中：线程还活着，但一个请求都不发，等闸门到期。状态标签要说实话，
+  // 否则界面写「运行中」、日志写「停手 4 小时」，用户只会更困惑。
+  const tripped = !!quota.tripped;
 
   if (!w.running) {
     setStatus("", "空闲");
@@ -21,6 +25,11 @@ export function renderState(s) {
     $("#btnStop").disabled = true;
   } else if (w.paused) {
     setStatus("paused", "已暂停");
+    $("#btnStart").disabled = true;
+    $("#btnPause").disabled = true;
+    $("#btnStop").disabled = false;
+  } else if (tripped) {
+    setStatus("risk", "风控停手");
     $("#btnStart").disabled = true;
     $("#btnPause").disabled = true;
     $("#btnStop").disabled = false;
@@ -39,7 +48,6 @@ export function renderState(s) {
   $("#sJobs").textContent = q.jobs ?? "–";
   $("#sDone").innerHTML = (q.done ?? "–") + "<small>集</small>";
   $("#sLeft").innerHTML = (q.pending ?? "–") + "<small>集</small>";
-  const quota = w.quota || {};
   const used = quota.served ?? 0;
   const cap = quota.per_hour ?? ((s.settings_brief && s.settings_brief.per_hour) || 300);
   $("#sQuota").innerHTML = used + "<small>/ " + cap + " 集</small>";
@@ -52,6 +60,10 @@ export function renderState(s) {
   $("#sJobsBar").style.width = jobsPct + "%";
   $("#sQuotaBar").style.width = Math.min(100, (used / Math.max(1, cap)) * 100) + "%";
   const hintParts = [];
+  if (tripped) {
+    // 剩余时间是秒，fmtHours 吃小时
+    hintParts.push(`风控停手，约 ${fmtHours((quota.trip_left_sec || 0) / 3600)}后可重试`);
+  }
   // cap 是「每小时配额」，但真实的集速是配额和曲间抖动里较小的那个；
   // 报 ETA 的用后者，解释原因时才提配额，免得两个数字互相打架。
   const rate = q.rate || cap;

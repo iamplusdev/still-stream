@@ -94,6 +94,9 @@ a { color: var(--accent); }
 .status.running .dot { background: var(--ok); animation: pulse 1.6s infinite; }
 .status.paused { background: var(--warn-weak); color: var(--warn); border-color: transparent; }
 .status.paused .dot { background: var(--warn); }
+/* 风控熔断：不是出错，是主动停手，用暖色而不是报错红 */
+.status.risk { background: var(--danger-weak); color: var(--danger); border-color: transparent; }
+.status.risk .dot { background: var(--danger); }
 @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .35; } }
 
 .spacer { flex: 1; }

@@ -41,7 +41,7 @@ from .maintenance import renumber_album
 from .naming import (album_folder, book_name, clean_title, index_width,
                      safe_name, track_path)
 from .net import HttpClient
-from .notify import Notifier
+from .notify import Notifier, warn_if_silent
 from .ratelimit import RateLimiter
 from .pipeline import heal_jobs, run_targets
 from .runner import RunReport, TrackBudget
@@ -261,7 +261,8 @@ def _build_limiter(cfg, args, gap: tuple[float, float]) -> RateLimiter:
         per_hour=per_hour if per_hour is not None else cfg.per_hour,
         gap=gap,
         cooldown_min=(cfg.cooldown_min, cfg.cooldown_max),
-        max_risk_streak=cfg.max_risk_streak)
+        max_risk_streak=cfg.max_risk_streak,
+        trip_cooldown_min=cfg.trip_cooldown_min)
 
 
 def _label(report: RunReport) -> str:
@@ -342,6 +343,8 @@ def cmd_run(args) -> int:
     # 命令行也走推送：Docker 里用 `command: ["loop"]` 纯后台跑时，
     # 用户唯一的反馈渠道就是手机上的消息。
     notify = Notifier.from_config(cfg, log=print)
+    if notify is None:
+        warn_if_silent(cfg, print)
 
     try:
         if target:
@@ -355,6 +358,9 @@ def cmd_run(args) -> int:
                 healed = heal_jobs(store)
                 if healed.stale:
                     print(f"[warn] {healed.stale} 个任务卡在「下载中」，已放回队列")
+                if healed.recovered:
+                    print(f"[warn] 修复 {healed.recovered} 集："
+                          "风控误伤的重试次数已归零")
 
         # 单专辑 / 队列走的还是同一个编排函数，区别只在 album_id 传不传
         with PcSource(cfg, http=http) as src:

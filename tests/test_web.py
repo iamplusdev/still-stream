@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 import re
+import time
+import time
 import threading
 import urllib.error
 import urllib.request
@@ -16,6 +18,8 @@ from pathlib import Path
 import pytest
 
 from stillstream.domain.models import AlbumMeta, AlbumTrack
+from stillstream.ratelimit import RateLimiter
+from stillstream.ratelimit import RateLimiter
 from stillstream.store import Store
 from stillstream.web import api as api_mod
 from stillstream.web.api import Api
@@ -150,7 +154,7 @@ def test_settings_roundtrip_keeps_comments(server):
     client, tmp_path, cfg, _api = server
     status, body = client.request("PUT", "/api/settings", {
         "rate": {"per_hour": 150, "gap_min": 5, "gap_max": 9},
-        "risk": {"max_streak": 4},
+        "risk": {"max_streak": 4, "trip_cooldown_min": 360},
         "web": {"auto_start": True, "idle_seconds": 120},
     })
     assert status == 200, body
@@ -158,11 +162,13 @@ def test_settings_roundtrip_keeps_comments(server):
     assert "# 用户注释要保住" in text
     assert "per_hour = 150" in text
     assert "max_streak = 4" in text
+    assert "trip_cooldown_min = 360" in text
     assert "auto_start = true" in text
 
     status, body = client.request("GET", "/api/settings")
     assert body["rate"]["per_hour"] == 150
     assert body["risk"]["max_streak"] == 4
+    assert body["risk"]["trip_cooldown_min"] == 360
 
 
 def test_settings_rejects_bad_quality(server):
@@ -725,8 +731,8 @@ def test_prepare_queue_heals_orphan_running_job(tmp_path):
     store.set_job_state("2002", "running")
     store.close()
 
-    stale, resumed, retried = worker._prepare_queue()
-    assert (stale, resumed, retried) == (1, 0, 0)
+    stale, resumed, retried, fixed = worker._prepare_queue()
+    assert (stale, resumed, retried, fixed) == (1, 0, 0, 0)
     store = Store(tmp_path / "data" / "tasks.db")
     assert store.job("2002")["state"] == "pending"
     store.close()
@@ -745,7 +751,7 @@ def test_prepare_queue_resumes_paused_and_failed(tmp_path):
     store.set_job_state("3002", "failed", note="剩余 1 集待重试")
     store.close()
 
-    assert worker._prepare_queue() == (0, 1, 1)
+    assert worker._prepare_queue() == (0, 1, 1, 0)
     store = Store(db)
     assert {j["album_id"] for j in store.jobs(("pending",))} == {"3001", "3002"}
     # 没撞满上限的失败集放回 pending，tries 不清零
@@ -841,3 +847,79 @@ def test_retry_unknown_job(server):
     client, *_ = server
     status, body = client.request("POST", "/api/jobs/9999/retry")
     assert status == 404
+
+
+def test_worker_skips_rounds_while_risk_gate_is_closed(tmp_path):
+    """闸门落着时连 HttpClient 都不建：这一轮一个请求都不发。"""
+    cfg = _config(tmp_path)
+    worker = Worker(config_path=cfg, default_autopilot=False)
+    store = Store(tmp_path / "data" / "tasks.db")
+    store.add_job("4001", title="被风控的")
+    store.set_risk_trip_until(time.time() + 3600)
+    store.close()
+
+    assert worker._run_once(None, None) is False
+    assert worker._trip_left() > 0
+    # 闸门期内别一睡四小时：最多 15 分钟醒一次，设置改动能较快生效
+    assert worker._wait_seconds() <= 900
+    store = Store(tmp_path / "data" / "tasks.db")
+    assert store.job_state("4001") == "pending"       # 任务没被碰
+    store.close()
+
+
+def test_manual_start_clears_the_gate(tmp_path):
+    """换了 Cookie 点「开始」：内存和任务库两处都要清，否则下一轮又接回来。"""
+    cfg = _config(tmp_path)
+    worker = Worker(config_path=cfg, default_autopilot=False)
+    store = Store(tmp_path / "data" / "tasks.db")
+    store.set_risk_trip_until(time.time() + 3600)
+    store.close()
+
+    worker._limiter = RateLimiter(per_hour=100, gap=(1.0, 1.0))
+    worker._limiter.restore_trip(time.time() + 3600)
+    assert worker._limiter.tripped
+
+    worker._clear_risk_gate()
+
+    assert not worker._limiter.tripped
+    store = Store(tmp_path / "data" / "tasks.db")
+    assert store.risk_trip_until() == 0.0
+    store.close()
+
+
+def test_worker_skips_rounds_while_risk_gate_is_closed(tmp_path):
+    """闸门落着时连 HttpClient 都不建：这一轮一个请求都不发。"""
+    cfg = _config(tmp_path)
+    worker = Worker(config_path=cfg, default_autopilot=False)
+    store = Store(tmp_path / "data" / "tasks.db")
+    store.add_job("4001", title="被风控的")
+    store.set_risk_trip_until(time.time() + 3600)
+    store.close()
+
+    assert worker._run_once(None, None) is False
+    assert worker._trip_left() > 0
+    # 闸门期内别一睡四小时：最多 15 分钟醒一次，设置改动能较快生效
+    assert worker._wait_seconds() <= 900
+    store = Store(tmp_path / "data" / "tasks.db")
+    assert store.job_state("4001") == "pending"       # 任务没被碰
+    store.close()
+
+
+def test_manual_start_clears_the_gate(tmp_path):
+    """换了 Cookie 点「开始」：内存和任务库两处都要清，否则下一轮又接回来。"""
+    cfg = _config(tmp_path)
+    worker = Worker(config_path=cfg, default_autopilot=False)
+    store = Store(tmp_path / "data" / "tasks.db")
+    store.set_risk_trip_until(time.time() + 3600)
+    store.close()
+
+    worker._limiter = RateLimiter(per_hour=100, gap=(1.0, 1.0))
+    worker._limiter.restore_trip(time.time() + 3600)
+    assert worker._limiter.tripped
+
+    worker._clear_risk_gate()
+
+    assert not worker._limiter.tripped
+    store = Store(tmp_path / "data" / "tasks.db")
+    assert store.risk_trip_until() == 0.0
+    store.close()

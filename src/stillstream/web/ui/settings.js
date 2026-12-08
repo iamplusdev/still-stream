@@ -42,6 +42,7 @@ export async function loadSettings() {
     $("#f-cool-min").value = s.risk.cooldown_min;
     $("#f-cool-max").value = s.risk.cooldown_max;
     $("#f-streak").value = s.risk.max_streak;
+    $("#f-trip").value = s.risk.trip_cooldown_min ?? 240;
     $("#f-library").value = s.paths.library_dir || "";
     $("#f-staging").value = s.paths.staging_dir || "";
     $("#f-data").value = s.paths.data_dir || "";
@@ -91,6 +92,7 @@ async function saveSettings() {
       cooldown_min: +$("#f-cool-min").value,
       cooldown_max: +$("#f-cool-max").value,
       max_streak: +$("#f-streak").value,
+      trip_cooldown_min: +$("#f-trip").value,
     },
     paths: {
       library_dir: $("#f-library").value.trim(),

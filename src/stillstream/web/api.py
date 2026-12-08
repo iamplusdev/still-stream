@@ -152,7 +152,10 @@ class Api:
                 limit = int(limit) if limit not in (None, "", 0, "0") else None
             except (TypeError, ValueError):
                 limit = None
-            ok, message = self.worker.start(album_id, limit)
+            # 手动点「开始」是一次明确的人工决定：如果之前拉过风控闸门，
+            # 这里清掉（用户多半刚换了 Cookie / 修了 device_info）。
+            # 自动调度那条路径不传这个参数，闸门照旧有效。
+            ok, message = self.worker.start(album_id, limit, reset_risk=True)
             return (200 if ok else 409), {"ok": ok, "message": message}
         if path in ("/api/pause", "/api/pause/"):
             ok, message = self.worker.pause()
@@ -494,6 +497,8 @@ class Api:
             "cooldown_min": round(_num(k.get("cooldown_min"), 60, lo=1, hi=600), 1),
             "cooldown_max": round(_num(k.get("cooldown_max"), 75, lo=1, hi=600), 1),
             "max_streak": int(_num(k.get("max_streak"), 3, lo=1, hi=20)),
+            "trip_cooldown_min": int(_num(k.get("trip_cooldown_min"), 240,
+                                          lo=30, hi=1440)),
         })
 
         if "library_dir" in p:

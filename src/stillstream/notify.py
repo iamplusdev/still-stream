@@ -106,6 +106,28 @@ def validate(template: str) -> None:
     render_body(template, _context("test", "标题", "正文"))
 
 
+_HINTED = False          # 每个进程只提示一次，自动调度每轮都喊会盖住真日志
+
+
+def warn_if_silent(cfg, log=None) -> None:
+    """推送没开时说一句。
+
+    开了 `on_risk` 却没填地址/没启用，是最坑的组合：用户以为「出事会有人
+    告诉我」，实际整晚一条消息都没有。这种沉默必须在日志里说出来。
+    """
+    global _HINTED
+    if _HINTED or log is None:
+        return
+    if not getattr(cfg, "notify_on_risk", False):
+        return
+    if (getattr(cfg, "notify_enabled", False)
+            and str(getattr(cfg, "notify_url", "") or "").strip()):
+        return
+    _HINTED = True
+    log("[warn] 推送未启用（[notify] enabled / url 没配全），"
+        "风控和完成事件都不会发到手机。设置页「消息推送」可开启。")
+
+
 class Notifier:
     """一个推送地址 + 一份模板 + 一组订阅的事件。"""
 

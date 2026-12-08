@@ -87,3 +87,63 @@ def test_success_resets_risk_streak():
     limiter.mark_ok()                         # 中间成功过一次，计数归零
     limiter.penalize("3")
     assert limiter.risk_streak == 1
+
+
+# ---- 熔断闸门：只抛异常不落冷却，等于什么都没拦 ----
+def test_circuit_sets_a_long_gate_and_resets_streak():
+    limiter, _ft = make(per_hour=1000, gap=(0.0, 0.0))
+    limiter.penalize("1")
+    limiter.penalize("2")
+    with pytest.raises(CircuitOpenError):
+        limiter.penalize("3")
+
+    assert limiter.tripped
+    assert limiter.trip_left == pytest.approx(240 * 60)   # 默认停 4 小时
+    # 计数要归零：不归零的话闸门一放开，第一集就立刻又熔断
+    assert limiter.risk_streak == 0
+
+
+def test_gate_doubles_then_caps_at_a_day():
+    limiter, _ft = make(per_hour=1000, gap=(0.0, 0.0))
+    assert limiter.trip() == 240
+    assert limiter.trip() == 480
+    for _ in range(4):
+        minutes = limiter.trip()
+    assert minutes == 1440
+
+
+def test_acquire_waits_out_the_gate():
+    """兜底：调用方没看闸门直接 acquire，也不能悄悄把请求发出去。"""
+    limiter, ft = make(per_hour=1000, gap=(0.0, 0.0))
+    limiter.trip()
+    waited = limiter.acquire()
+    assert waited >= 4 * HOUR
+    assert not limiter.tripped
+
+
+def test_gate_survives_restart_via_restore():
+    """loop 模式每轮都是新进程，闸门得从库里接回来。"""
+    limiter, ft = make(per_hour=1000, gap=(0.0, 0.0))
+    limiter.restore_trip(ft.t + HOUR)
+    assert limiter.tripped
+    assert limiter.trip_left == pytest.approx(HOUR)
+    assert limiter.acquire() >= HOUR
+
+
+def test_manual_reset_clears_gate_for_a_fresh_try():
+    """用户换了 Cookie 点「开始」，要能立刻重试。"""
+    limiter, _ft = make(per_hour=1000, gap=(0.0, 0.0))
+    limiter.trip()
+    limiter.reset_trip()
+    assert not limiter.tripped
+    assert limiter.trip_left == 0.0
+    assert limiter.acquire() == 0.0
+
+
+def test_stats_expose_the_gate_for_the_console():
+    limiter, _ft = make(per_hour=1000, gap=(0.0, 0.0))
+    limiter.trip()
+    stats = limiter.stats()
+    assert stats["tripped"] is True
+    assert stats["trip_left_sec"] > 0
+    assert stats["trip_count"] == 1
