@@ -34,10 +34,12 @@ try:
 except ImportError:                      # Windows 上没有，退回 ~
     pwd = None
 
-HUB_API = "https://hub.docker.com/v2/repositories"
+HUB_V2 = "https://hub.docker.com/v2"
+HUB_API = f"{HUB_V2}/repositories"
 GH = "iamplusdev/still-stream"
 BRANCH = "main"
-SHORT_MAX = 100          # Docker Hub 的短描述上限，超了会被截断
+SHORT_MAX = 100          # Hub 的短描述上限，单位是**字节**不是字符：
+                         # 一个中文 3 字节，50 来个字就超了（实测 400）。
 
 
 def _real_home() -> Path:
@@ -117,33 +119,80 @@ def render(text: str) -> str:
 
 
 def short_description(path: Path) -> str:
+    """读第一行并压到 100 字节以内。
+
+    按字节裁，不按字符：Hub 的校验算 UTF-8 字节数，中文一个字顶三个，
+    按字符数截到 100 会直接 400（description: Exceeded max number of
+    bytes 100 - actual 118）。省略号本身也占 3 字节，得先留出来。
+    """
     line = path.read_text(encoding="utf-8").strip().splitlines()[0].strip()
-    if len(line) > SHORT_MAX:
-        line = line[: SHORT_MAX - 1] + "…"
-    return line
+    raw = line.encode("utf-8")
+    if len(raw) <= SHORT_MAX:
+        return line
+    keep = raw[: SHORT_MAX - len("…".encode())].decode("utf-8", "ignore")
+    return keep.rstrip() + "…"
+
+
+def _hub_login(user: str, secret: str) -> str:
+    """用凭据换 Hub API 的 JWT。
+
+    `docker login` 存下的是给 registry 用的 PAT，直接塞进 Basic 头打
+    hub.docker.com/v2 会被判 401（2026-12 实测）。Hub 的 API 要先
+    POST /v2/users/login/ 换 JWT，再用 `Authorization: JWT <token>`。
+    PAT 本身可以当密码用，不需要账号明文密码。
+    """
+    body = json.dumps({"username": user, "password": secret}).encode("utf-8")
+    req = urllib.request.Request(f"{HUB_V2}/users/login/", data=body,
+                                 method="POST")
+    req.add_header("Content-Type", "application/json")
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    token = str(data.get("token") or "")
+    if not token:
+        raise RuntimeError("登录响应里没有 token")
+    return token
+
+
+def _patch(url: str, body: bytes, auth: str) -> tuple[int, str]:
+    req = urllib.request.Request(url, data=body, method="PATCH")
+    req.add_header("Content-Type", "application/json")
+    req.add_header("Authorization", auth)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return resp.status, ""
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8", "replace")[:400]
+    except urllib.error.URLError as exc:
+        raise SystemExit(f"[失败] 连不上 Docker Hub：{exc.reason}")
 
 
 def push(repo: str, desc: str, full: str) -> None:
-    user, token = _credentials()
+    user, secret = _credentials()
     url = f"{HUB_API}/{repo}/"
     body = json.dumps({"description": desc,
                        "full_description": full}).encode("utf-8")
-    req = urllib.request.Request(url, data=body, method="PATCH")
-    req.add_header("Content-Type", "application/json")
-    req.add_header("Authorization", "Basic " + base64.b64encode(
-        f"{user}:{token}".encode()).decode())
+
+    attempts: list[str] = []
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            if resp.status not in (200, 201, 202):
-                raise SystemExit(f"[失败] Hub 返回 {resp.status}")
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")[:400]
-        hint = ""
-        if exc.code in (401, 403):
-            hint = "（令牌失效或没有该仓库的写权限，重新 docker login 试试）"
-        raise SystemExit(f"[失败] Hub 返回 {exc.code}{hint}：{detail}")
-    except urllib.error.URLError as exc:
-        raise SystemExit(f"[失败] 连不上 Docker Hub：{exc.reason}")
+        jwt = _hub_login(user, secret)
+        attempts += [f"JWT {jwt}", f"Bearer {jwt}"]
+    except Exception as e:      # noqa: BLE001 - 换不到就退回老办法
+        print(f"[warn] 换 Hub 令牌失败（{e}），改用 Basic 鉴权尝试")
+    attempts.append("Basic " + base64.b64encode(
+        f"{user}:{secret}".encode()).decode())
+
+    code, detail = 0, ""
+    for auth in attempts:
+        code, detail = _patch(url, body, auth)
+        if code in (200, 201, 202):
+            return
+        if code not in (401, 403):      # 4xx/5xx 跟鉴权无关，换头也没用
+            break
+    hint = ""
+    if code in (401, 403):
+        hint = ("（令牌失效或没有该仓库的写权限：重新 docker login，"
+                "或用 DOCKER_HUB_USER / DOCKER_HUB_TOKEN 传一个 Read+Write+Delete 的 PAT）")
+    raise SystemExit(f"[失败] Hub 返回 {code}{hint}：{detail}")
 
 
 def main() -> int:
