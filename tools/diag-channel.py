@@ -25,6 +25,13 @@ from stillstream.store import Store
 
 ALBUM = sys.argv[1] if len(sys.argv) > 1 else "63601691"
 
+# Electron 默认 UA 的形状：<name>/<version> Chrome/<v> Electron/<v>）。
+# 客户端的 name/version 来自它自己的 package.json（ximalaya 4.0.15，
+# 与 Cookie 里 `1&_device=win32&<uuid>&4.0.15` 自报的版本对得上）。
+CLIENT_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+             "(KHTML, like Gecko) ximalaya/4.0.15 Chrome/126.0.6478.234 "
+             "Electron/31.7.7 Safari/537.36")
+
 cfg = load_config(None)
 tls = cfg.impersonate or "requests（无 TLS 指纹）"
 print(f"配置 {cfg.source_path}   level={cfg.level}   传输={tls}")
@@ -149,6 +156,27 @@ with PcSource(cfg, http=http) as src:
     except Exception as e:                                # noqa: BLE001
         print(f"    batchDownload             异常 {type(e).__name__}: {str(e)[:120]}")
     src._cookie_header = original
+
+    # 5) UA 对照：桌面包的 UA 是 Electron 口径，我们打出去的是 Chrome。
+    #    mobile 域若校验「UA 与 device=win32 是否同源」，这里能看出来。
+    print("\n[5] UA 对照（download/v2 / device=win32 / 真签名）")
+    from stillstream import platform as _p
+    for label, ua in (("浏览器 UA", _p.UA), ("客户端 UA", CLIENT_UA)):
+        url = platform.CLIENT_DOWNLOAD_URL.format(
+            track_id=row.track_id, ts=int(time.time() * 1000))
+        params = {"trackId": row.track_id, "device": "win32",
+                  "trackQualityLevel": str(cfg.level)}
+        headers = src._headers(platform.SOUND_URL.format(track_id=row.track_id),
+                               platform.MOBILE_BASE, with_sign=False)
+        headers["User-Agent"] = ua
+        headers["xm-sign"] = src._signer.sign()
+        try:
+            body = http.get_json(url, params, headers)
+            data = body.get("data") or {}
+            got = "有" if data.get("downloadAacUrl") else "空"
+            print(f"    {label:<8} ret={body.get('ret')} msg={body.get('msg')!r} url={got}")
+        except Exception as e:                            # noqa: BLE001
+            print(f"    {label:<8} 异常 {type(e).__name__}: {str(e)[:100]}")
 
 print(f"\n本次共发 {http.request_count} 个请求")
 
