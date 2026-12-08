@@ -48,9 +48,11 @@ if ! docker info >/dev/null 2>&1; then
     exit 1
 fi
 
-VERSION="$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$ROOT/pyproject.toml" | head -1)"
+# tr -d '\r'：Windows 上检出/编辑过的 pyproject.toml 可能带 CRLF，
+# 回车会一起被塞进 tag，docker 直接报 invalid reference format。
+VERSION="$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$ROOT/pyproject.toml" | head -1 | tr -d '\r')"
 [ -n "$VERSION" ] || { echo "[错误] 读不到 pyproject.toml 的 version" >&2; exit 1; }
-MINOR="${VERSION%.*}"
+MINOR="${VERSION%.*}"; MINOR="${MINOR%$'\r'}"
 REVISION="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
 CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
