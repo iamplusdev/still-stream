@@ -1,0 +1,110 @@
+name: CI
+
+# 推 main / 提 PR 的门禁：只判红绿，不产出制品。制品（镜像、官网）各有自己的工作流。
+#
+# 三件事分开跑，因为它们红起来的原因完全不同，看 job 名就知道该修哪儿：
+#   repo   版本号五处是否同一个值 + 官网有没有死链（纯 Python，几秒）
+#   test   单测矩阵（3.10 / 3.12：pip 上写的是 >=3.10，镜像里跑的是 3.12，
+#          只测一个就等于其中一个没测过）
+#   image  镜像还能不能构建、起起来之后前端 8 个路径是不是都 200
+#
+# 为什么 image 这条非有不可：`pyproject.toml` 的 package-data 里少写一个
+# `ui/*.js`，单测照样全绿（测试不装 wheel），镜像也能构建成功，但用户打开页面是白屏。
+# 那个错误只有「装进 wheel、起成容器、逐个 URL 请求」才暴露得出来，所以它是一门独立
+# 的门禁，而不是发版时才跑一遍的冒烟。
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  repo:
+    name: 仓库自检（版本口径 / 官网链接）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # 五处版本号（pyproject / __version__ / compose / 官网徽章 / README）必须是同一个值。
+      # 分支上不拦「改了代码没改版本」——那本来就该由发版那一步决定；这里拦的是
+      # 「有人手改了其中一处」，这种不一致一旦打上 tag 就收不回来了。
+      - name: 版本号口径一致
+        run: python tools/set-version.py --check
+
+      # 官网是静态 HTML，没有构建步骤可以兜住拼写错误，所以用它自己的一套检查。
+      # 与 site-deploy.yml 里那一步调用的是同一个脚本：PR 上就红，别等合并后发布才发现。
+      - name: 官网链接与资源自检
+        run: python tools/check-site.py
+
+  test:
+    name: 测试（Python ${{ matrix.python }}）
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: "3.10"   # pyproject 声明的下限，得真在一个 3.10 上跑过
+          - python: "3.12"   # 镜像里的版本
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      # 不装 [tls]：curl_cffi 是可选依赖，装上之后请求会走真实 TLS 指纹那条分支，
+      # 而单测不该依赖「本机能不能装上一个带预编译轮子的包」。真实指纹这条路
+      # 由 image 那条（Dockerfile 默认 WITH_TLS=1）覆盖。
+      - name: 安装
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      # 语法错误在 import 阶段才炸的模块，单测未必覆盖到（比如只在 __main__ 里用的）。
+      - name: 编译检查
+        run: python -m compileall -q src
+
+      - name: 单测
+        run: python -m pytest -q
+
+  image:
+    name: 镜像构建 + 冒烟
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      # 只构建 amd64、构建完 load 进本地 daemon：这条门禁要的是「能起得来」，
+      # 不是「能发出去」。多架构在 docker-publish.yml 里做。
+      - name: 构建
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          load: true
+          tags: still-stream:ci
+          build-args: |
+            VERSION=0.0.0-ci
+            REVISION=${{ github.sha }}
+          cache-from: type=gha,scope=ci
+          cache-to: type=gha,scope=ci,mode=max
+
+      # 与本地发版、打标签后的复检调的是同一份脚本（docker/smoke.sh）。
+      # 它自己在失败时会把容器日志 tail 出来，所以这里不需要再补一步捞日志。
+      - name: 冒烟
+        run: bash docker/smoke.sh still-stream:ci

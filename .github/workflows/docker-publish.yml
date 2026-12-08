@@ -1,0 +1,229 @@
+name: 发布镜像（Docker Hub）
+
+# 打 `v*` 标签 → 构建 → 推 iamplusdev/still-stream。
+#
+# 推上去的东西**收不回来**：被人拉走的 manifest 就是错的。所以这条流水线的重点是
+# 「别推错」，而不是「推得快」。三道闸依次是：
+#
+#   1) 版本闸：tag 说的版本、pyproject、__version__、compose 钉的 tag、README 那句
+#      版本说明，必须全是同一个值（`tools/set-version.py --check --expect`）。
+#      不一致就红在构建之前，一个字节都不出去。这道闸是「发布」和「构建成功」的
+#      分界线：旧写法允许 tag 说 1.2.3、代码里跑 1.1.0，构建照样绿灯。
+#   2) 推送闸：只有 tag 事件才真推。在分支上手动 dispatch 是「验这份 Dockerfile
+#      还编不编得出来」，不产生任何 Hub 标签——分支名不该成为 Docker Hub 上的标签。
+#   3) 产物闸：推完把 amd64 那份拉回来起一次（docker/smoke.sh），确认「推上去的
+#      那个 digest」真的能跑。构建机上能跑不等于 Hub 上那份能跑，中间隔着一次上传。
+#
+# 标签口径：只出 `X.Y.Z` / `X.Y` / `latest`，三个 tag 同 digest。不再出 `main`、
+# 也不再出 `sha-<短>`——每次合并都要移动的浮动标签，换来的只是「能拉到最新合并」，
+# 而回滚靠的是历史版本 tag（它们不可变）。钉着 `0.2.5` 的人今天和下周拉到的必须是
+# 同一份镜像，否则「回滚到 0.2.5」这件事就不存在。
+#
+# Secrets：DOCKERHUB_USERNAME / DOCKERHUB_TOKEN（access token，不是登录密码）。
+#
+# 测试不在这里跑：`ci.yml` 已经在每个 PR / 每次推 main 上跑过同一份代码的单测矩阵与
+# 冒烟。这里再跑一遍只会让同一个红出现两次，而发布这条的判据本来就不是测试。
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 只构建、不推 Docker Hub（在 tag 上 dispatch 时用来核对产物）
+        type: boolean
+        default: true
+      platforms:
+        description: 目标架构（arm64 走 QEMU 模拟，慢但能出 NAS 用的清单）
+        type: string
+        default: "linux/amd64,linux/arm64"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: iamplusdev/still-stream
+
+jobs:
+  publish:
+    name: 构建并推送
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # 版本闸用仓库里的 tools/set-version.py 判，不在这里再写一遍正则：
+      # 「哪五处必须一致」这件事只在那个脚本里定义一次，本地与 CI 才是同一套判据。
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # 判「这次是不是要发某个版本」用 ref 前缀，不用 github.ref_type：
+      # 「在 tag 上点 dispatch」时后者的语义在不同 runner 版本上未必一致，
+      # 而下面推送闸把 ref 前缀当唯一依据——语义猜错就是「该推的没推」。
+      - name: 版本闸
+        id: ver
+        env:
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "${REF#refs/tags/}" != "${REF}" ]; then IS_TAG=true; else IS_TAG=false; fi
+          REPO_VERSION="$(python tools/set-version.py --print)"
+          echo "ref=${REF} is_tag=${IS_TAG} repo_version=${REPO_VERSION}"
+          if [ "${IS_TAG}" = "true" ]; then
+            TAG_VERSION="${REF_NAME#v}"
+            # 一眼可见的两句话，比让脚本自己报错更容易定位：
+            if [ "${TAG_VERSION}" = "${REF_NAME}" ]; then
+              echo "::error::标签名是 ${REF_NAME}，没有 v 前缀。本仓口径是 v0.2.6 这种写法"
+              exit 1
+            fi
+            if [ "${TAG_VERSION}" != "${REPO_VERSION}" ]; then
+              echo "::error::tag 是 ${REF_NAME}（版本 ${TAG_VERSION}），仓库里写的却是 ${REPO_VERSION}。" \
+                   "先跑 python tools/set-version.py ${TAG_VERSION} 并提交，再重新打这个 tag。" \
+                   "不能推一个自称 ${TAG_VERSION}、里面跑着 ${REPO_VERSION} 的镜像——推送不可逆"
+              exit 1
+            fi
+            python tools/set-version.py --check --expect "${TAG_VERSION}"
+            VERSION="${TAG_VERSION}"
+          else
+            VERSION="${REPO_VERSION}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "minor=${VERSION%.*}" >> "$GITHUB_OUTPUT"
+          echo "is_tag=${IS_TAG}" >> "$GITHUB_OUTPUT"
+          # 构建时间由这里生成，不用 github.event.repository.pushed_at：
+          # 那个字段在 dispatch 事件上不可靠，空值会让 OCI label 变成空字符串。
+          echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - name: 推送闸
+        id: gate
+        env:
+          IS_TAG: ${{ steps.ver.outputs.is_tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          PLATFORMS: ${{ inputs.platforms }}
+        run: |
+          set -euo pipefail
+          if [ "${IS_TAG}" != "true" ]; then
+            echo "push=false" >> "$GITHUB_OUTPUT"
+            echo "platforms=linux/amd64" >> "$GITHUB_OUTPUT"
+            echo "::notice::非 tag 触发（${GITHUB_REF_NAME}）：只构建 amd64 并在 runner 上冒烟，Hub 上不会多任何东西"
+          elif [ "${DRY_RUN}" = "true" ]; then
+            echo "push=false" >> "$GITHUB_OUTPUT"
+            echo "platforms=linux/amd64" >> "$GITHUB_OUTPUT"
+            echo "::notice::dry-run：只构建 amd64 并冒烟，不推 Docker Hub"
+          else
+            echo "push=true" >> "$GITHUB_OUTPUT"
+            echo "platforms=${PLATFORMS:-linux/amd64,linux/arm64}" >> "$GITHUB_OUTPUT"
+            echo "✅ 本次会真的推送：${{ steps.ver.outputs.version }}"
+          fi
+
+      # 只推的时候才需要凭据。分支上 dispatch 是「验 Dockerfile 还能不能编」，
+      # 没有 secret 的 fork 也该能跑完——所以这条闸放在推送闸后面，而不是最前面。
+      - name: 校验 Docker Hub 凭据
+        if: steps.gate.outputs.push == 'true'
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DOCKERHUB_USERNAME}" ] || [ -z "${DOCKERHUB_TOKEN}" ]; then
+            echo "::error::缺少 DOCKERHUB_USERNAME 或 DOCKERHUB_TOKEN，无法登录/推送。" \
+                 "仓库 Settings → Secrets and variables → Actions 里配好后重跑。"
+            exit 1
+          fi
+          echo "✅ 凭据已配置"
+
+      - name: Set up QEMU
+        if: contains(steps.gate.outputs.platforms, 'arm64')
+        uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Login to Docker Hub
+        if: steps.gate.outputs.push == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          # 标签清单里只放 type= 行，解释写在 YAML 注释里：`tags: |` 是块文本，
+          # 缩进里的 `#` 会被当成内容交给 action 解析，不会变成 YAML 注释。
+          #   · 不用 type=semver：它只认裸 vX.Y.Z，版本值已由上面那道闸从 pyproject
+          #     现读，这里直接引用它的输出，口径只有一个。
+          #   · latest 只给 tag；能走到这里的 tag 已经过了「版本 = 仓库里的值」那道闸。
+          #   · 非 tag 时前三条全关，但 buildx 至少要一个导出目标（没有 tag 会直接失败），
+          #     给一个只活在 runner 本地的 local-<run>——推送闸已判 push=false，它到不了 Hub。
+          tags: |
+            type=raw,value=${{ steps.ver.outputs.version }},enable=${{ steps.ver.outputs.is_tag == 'true' }}
+            type=raw,value=${{ steps.ver.outputs.minor }},enable=${{ steps.ver.outputs.is_tag == 'true' }}
+            type=raw,value=latest,enable=${{ steps.ver.outputs.is_tag == 'true' }}
+            type=raw,value=local-${{ github.run_number }},enable=${{ steps.ver.outputs.is_tag != 'true' }}
+          # 版本与提交也要打进镜像本身：`docker image inspect` 读得到，不用靠标签名猜。
+          labels: |
+            org.opencontainers.image.version=${{ steps.ver.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: 构建并推送
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: ${{ steps.gate.outputs.platforms }}
+          push: ${{ steps.gate.outputs.push }}
+          load: ${{ steps.gate.outputs.push != 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ steps.ver.outputs.version }}
+            REVISION=${{ github.sha }}
+            CREATED=${{ steps.ver.outputs.created }}
+          # 源码层没动的阶段（pip install 那一层最贵）下次直接复用。
+          cache-from: type=gha,scope=publish
+          cache-to: type=gha,scope=publish,mode=max
+
+      # 没推的时候在本地冒烟；推了的话下面会先拉回来再冒烟——「构建机能跑」
+      # 和「Hub 上那份能跑」之间隔着一次上传，不能混为一谈。
+      # 镜像名从 metadata 的第一条标签取：非 tag 时它叫 local-<run>，不是版本号。
+      - name: 冒烟（本地那份）
+        if: steps.gate.outputs.push != 'true'
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          IMAGE_REF="$(printf '%s\n' "$TAGS" | head -n1)"
+          echo "本地镜像：$IMAGE_REF"
+          bash docker/smoke.sh "$IMAGE_REF"
+
+      - name: 拉回刚推的 amd64 镜像并冒烟
+        if: steps.gate.outputs.push == 'true'
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker pull --platform linux/amd64 "${IMAGE}:${VERSION}"
+          bash docker/smoke.sh "${IMAGE}:${VERSION}"
+
+      - name: 清单与标签留痕
+        if: steps.gate.outputs.push == 'true'
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          echo "== ${IMAGE}:${VERSION} 的实际清单 =="
+          docker buildx imagetools inspect "${IMAGE}:${VERSION}" | sed -n '1,20p'
+          {
+            echo "## 镜像已发布"
+            echo ""
+            echo "- \`${IMAGE}:${VERSION}\` / \`:${VERSION%.*}\` / \`:latest\`（同 digest）"
+            echo "- 架构：${{ steps.gate.outputs.platforms }}"
+            echo "- 源码：\`${GITHUB_REPOSITORY}@${GITHUB_SHA}\`"
+            echo "- 拉取：\`docker pull ${IMAGE}:${VERSION}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

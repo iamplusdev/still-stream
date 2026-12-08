@@ -57,9 +57,16 @@ def _real_home() -> Path:
 
 
 def _credentials() -> tuple[str, str]:
-    """从 docker 凭据文件里解出 (用户名, 令牌)。"""
-    user = os.environ.get("DOCKER_HUB_USER", "").strip()
-    token = os.environ.get("DOCKER_HUB_TOKEN", "").strip()
+    """从环境变量或 docker 凭据文件里解出 (用户名, 令牌)。
+
+    两组环境变量名都认：`DOCKER_HUB_USER` / `DOCKER_HUB_TOKEN` 是本脚本原来的写法，
+    `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` 是 GitHub Actions 里 secrets 的写法
+    （与 docker-publish.yml 共用同一对 secret，不必为仓库页单独再存一份）。
+    """
+    user = (os.environ.get("DOCKER_HUB_USER")
+            or os.environ.get("DOCKERHUB_USERNAME") or "").strip()
+    token = (os.environ.get("DOCKER_HUB_TOKEN")
+             or os.environ.get("DOCKERHUB_TOKEN") or "").strip()
     if user and token:
         return user, token
 

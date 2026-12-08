@@ -10,3 +10,9 @@
 *.json text eol=lf
 # Docker Hub 的短描述是一行纯文本，进去什么字符就上什么字符
 docker/hub-short.txt text eol=lf
+
+# 官网与截图：PNG 是二进制，不能让它走 text=auto 的行尾转换（转一次就坏图）
+*.png  binary
+*.ico  binary
+*.svg  text eol=lf
+*.yml  text eol=lf

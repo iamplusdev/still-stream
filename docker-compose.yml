@@ -8,7 +8,7 @@
 #
 # 用法（只想要镜像，连仓库都不用拉）：
 #   把下面 services 里 `build:` 那四行删掉，然后 `docker compose up -d`，
-#   会自动从 Docker Hub 拉 iamplusdev/still-stream:latest。
+#   会从 Docker Hub 拉 iamplusdev/still-stream 下面钉住的那个版本。
 #
 # 三个挂载是核心：
 #   ./config  → /config    配置（Cookie、音质、限速、Web 口令）
@@ -17,10 +17,11 @@
 
 services:
   still-stream:
-    # 源码构建和拉现成镜像用的是同一个 tag，本地构建出来的也能直接
-    # `docker push` 回这个仓库，不会出现「本地叫 still-stream:latest、
-    # 别人拉的是 iamplusdev/still-stream:latest」两套名字对不上的情况。
-    image: iamplusdev/still-stream:latest
+    # 这里钉的是**版本号**，不是 `latest`：compose 文件是一个「快照」，照它起的人
+    # 今天和三个月后拉到的是同一份镜像；`latest` 是浮动的，回滚到上一版这种事
+    # 在它身上不存在。想跟主干就把下面这段换成 :latest，或者 `docker compose pull`
+    # 前先改 version（发布流程由 tools/set-version.py 一起改，改漏了 CI 会拦）。
+    image: iamplusdev/still-stream:0.2.5
     build:
       context: .
       dockerfile: docker/Dockerfile

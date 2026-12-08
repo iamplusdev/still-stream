@@ -1,0 +1,99 @@
+name: 同步 Docker Hub 仓库页
+
+# README.md 一变，就把渲染好的版本推到 Docker Hub 的仓库页。
+#
+# 为什么要有这条：Hub 上那页说明是**很多人唯一会读的文档**——他们不点进 GitHub，
+# 直接 docker run 完照着 Hub 页面上的参数填。README 改了而 Hub 页没跟上，装的人
+# 就在照三个月前的文档操作。手动复制粘贴的失败方式是「会忘」，所以交给流水线。
+#
+# 用的是仓库自己的 docker/hub-push.py，不是现成的第三方 action：那个脚本会先把
+# README 里的相对路径换成 GitHub 绝对地址（Hub 不解析 docs/console.png 这种路径），
+# 再按 UTF-8 **字节数**把短描述压到 100 以内（Hub 的校验算字节，中文一个字顶三个）。
+# 这两件事第三方 action 都不做。
+#
+# 与发布镜像的区别：**这条链是软的**。没配密钥时打一条 warning 跳过，不把 main 刷红——
+# 文档同步失败不该看起来像代码坏了；而发版那条链必须硬失败（tag 推不出去要立刻知道）。
+#
+# Secrets：DOCKERHUB_USERNAME / DOCKERHUB_TOKEN，与 docker-publish.yml 共用同一对。
+# Token 需要 Read+Write+Delete（写仓库说明要 Write）。
+on:
+  push:
+    branches: [main]
+    paths:
+      - "README.md"
+      - "docker/hub-short.txt"
+      - "docker/hub-push.py"
+      - ".github/workflows/hub-description.yml"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 只渲染并打印，不真的改 Hub 页面
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hub-description
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    name: README → Docker Hub
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # 先把「这次能推到哪儿」判出来，后面每一步都看这个输出。
+      - name: 检查凭据
+        id: creds
+        env:
+          USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -n "${USER}" ] && [ -n "${TOKEN}" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "✅ 凭据已配置"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::没配 DOCKERHUB_USERNAME / DOCKERHUB_TOKEN，本次只渲染不推送。" \
+                 "在 Settings → Secrets and variables → Actions 里补上（与发布镜像共用同一对），" \
+                 "或重跑本 workflow。"
+          fi
+
+      # 这一步永远跑：即使后面因为没凭据跳过，日志里也能看到「这次要发多少字符、
+      # 还有几处相对链接没换掉」——那是 README 渲染对不对的唯一证据。
+      - name: 渲染检查
+        run: python docker/hub-push.py --dry-run
+
+      - name: 推送到 Hub
+        if: steps.creds.outputs.ready == 'true' && inputs.dry_run != true
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python docker/hub-push.py || {
+            echo "::error::Hub 仓库页没同步成功。README 已经合入 main，镜像与官网不受影响；" \
+                 "网络或令牌问题排除后重跑本 workflow，或在本地跑 python docker/hub-push.py"
+            exit 1
+          }
+
+      - name: 留痕
+        env:
+          READY: ${{ steps.creds.outputs.ready }}
+        run: |
+          {
+            echo "## Docker Hub 仓库页"
+            echo ""
+            echo "- 来源：\`README.md\` @ \`${GITHUB_SHA:0:7}\`"
+            echo "- 短描述：\`docker/hub-short.txt\`（按 UTF-8 字节压到 100 以内）"
+            echo "- 本次：$([ "$READY" = "true" ] && echo '已同步' || echo '跳过（未配置密钥）')"
+            echo "- 页面：https://hub.docker.com/r/iamplusdev/still-stream"
+          } >> "$GITHUB_STEP_SUMMARY"

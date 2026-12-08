@@ -18,3 +18,9 @@ staging
 
 tests
 docs
+
+# 官网、CI 与本地工具跟镜像内容无关，别塞进构建上下文
+site
+.github
+tools
+build

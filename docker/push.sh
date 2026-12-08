@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # 构建并推送官方镜像到 Docker Hub：iamplusdev/still-stream
 #
+# **正路是打标签**：CI（.github/workflows/docker-publish.yml）认 `v*` 标签，
+# 在 GitHub 的 runner 上把 amd64+arm64 一起构建、多架构推送、并同步仓库页文案。
+# 这个脚本是**应急/离线**用的：Hub 不可达、要在 NAS 上直接出镜像、或者只想先本地看一眼。
+# 两条路走的是同一份 Dockerfile、同一份 smoke.sh，产物口径一致。
+#
 #   bash docker/push.sh                构建 -> 冒烟 -> 打 tag -> 推送 + 同步仓库页
 #   bash docker/push.sh --no-smoke     跳过冒烟（网络差、只想发镜像时用）
 #   bash docker/push.sh --no-push      只构建本地镜像，不推送（先验证）
@@ -8,7 +13,9 @@
 #   bash docker/push.sh --multiarch    额外构建 amd64 + arm64 多架构清单（NAS/树莓派用）
 #   bash docker/push.sh --tag dev      额外推一个自定义 tag
 #
-# 版本号取自 pyproject.toml 的 version；镜像标签写成 latest / 0.2.0 / 0.2。
+# 版本号取自 pyproject.toml 的 version（改版本用 `python tools/set-version.py x.y.z`，
+# 它会连 compose 与 README 一起改；CI 会校验这几处必须一致）。
+# 镜像标签写成 latest / 0.2.5 / 0.2。
 #
 # 为什么顺手同步仓库页：镜像更新了、Hub 上还是三个月前的说明，装的人照着旧文档
 # 操作——这一步就是防这个。文案来源是仓库 README（见 docker/hub-push.py）。
@@ -96,38 +103,9 @@ else
     docker build "${ARGS[@]}" "$ROOT"
 
     if [ "$SMOKE" = "1" ]; then
-        echo "==> 冒烟：起容器 -> /api/health -> /ui.css /ui.js + /ui/*.js 模块"
-        NAME="still-stream-smoke"
-        PORT="${STILLSTREAM_SMOKE_PORT:-18766}"
-        docker rm -f "$NAME" >/dev/null 2>&1 || true
-        docker run -d --name "$NAME" -p "127.0.0.1:$PORT:8765" \
-            --read-only --tmpfs /tmp \
-            -e STILLSTREAM_WEB_HOST=0.0.0.0 \
-            "$REPO:$VERSION" web >/dev/null
-        ok=0
-        for _ in $(seq 1 30); do
-            if curl -fsS --max-time 3 "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1; then
-                ok=1; break
-            fi
-            docker ps --format '{{.Names}}' | grep -qx "$NAME" || break
-            sleep 2
-        done
-        if [ "$ok" != "1" ]; then
-            echo "[失败] 健康检查没过，日志：" >&2
-            docker logs "$NAME" 2>&1 | tail -40 >&2
-            docker rm -f "$NAME" >/dev/null 2>&1 || true
-            exit 1
-        fi
-        # 前端文件被打进包里没有，这一步最能暴露。模块也要逐个验：
-        # 入口 200 而 `ui/core.js` 404 的话，页面会停在骨架不动。
-        for path in / /ui.css /ui.js /ui/core.js /ui/jobs.js /ui/settings.js \
-                    /ui/logs.js /ui/board.js; do
-            code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT$path")"
-            echo "    $path -> $code"
-            [ "$code" = "200" ] || { echo "[失败] $path 不是 200" >&2; docker rm -f "$NAME" >/dev/null 2>&1; exit 1; }
-        done
-        docker rm -f "$NAME" >/dev/null 2>&1 || true
-        echo "    冒烟通过"
+        # 冒烟的实现放在 smoke.sh，CI 与打标签后的复检调的是同一份——
+        # 三处各写一遍就会出现「本地验 8 个路径、CI 验 3 个」的偏差。
+        bash "$ROOT/docker/smoke.sh" "$REPO:$VERSION"
     fi
 
     if [ "$PUSH" = "1" ]; then
