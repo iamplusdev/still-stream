@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>使用说明 · 静流 Stillstream</title>
+<meta name="description" content="静流控制台怎么用（任务/设置/日志、全部开始暂停停止、单任务控制）、命令一览、归档命名规则，以及 1001 风控与签名通道的排查顺序。">
+<link rel="stylesheet" href="assets/site.css">
+<link rel="icon" href="assets/img/mark.svg" type="image/svg+xml">
+<script src="assets/site.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">跳到正文</a>
+
+<header class="site-header">
+  <div class="bar">
+    <a class="logo" href="index.html">
+      <span class="mark"><img src="assets/img/mark.svg" alt=""></span>
+      <b>静流</b><span class="ver">0.2.5</span>
+    </a>
+    <button id="navBtn" type="button" aria-label="打开菜单">☰</button>
+    <nav class="links">
+      <a href="index.html">概览</a>
+      <a href="install.html">安装</a>
+      <a href="usage.html" aria-current="page">使用</a>
+      <a href="https://github.com/iamplusdev/still-stream">仓库</a>
+    </nav>
+    <button class="theme-toggle" id="themeBtn" type="button">☾ 深色</button>
+  </div>
+</header>
+<div class="scrim"></div>
+
+<div class="shell">
+  <nav class="side" aria-label="文档目录">
+    <ul>
+      <li><a href="#console">控制台</a></li>
+      <li><a href="#buttons">三个全局按钮</a></li>
+      <li><a href="#cli">命令一览</a></li>
+      <li><a href="#naming">命名与归档</a></li>
+      <li><a href="#risk">风控与 1001</a></li>
+      <li><a href="#sign">签名通道</a></li>
+      <li><a href="#notify">消息推送</a></li>
+      <li><a href="#data">数据在哪</a></li>
+    </ul>
+  </nav>
+
+  <main id="main">
+    <div class="topbar"><button type="button" onclick="document.body.classList.toggle('nav-open')">☰ 目录</button><b>使用说明</b></div>
+    <div class="wrapx">
+      <h1>使用说明</h1>
+      <p class="lede">
+        控制台和命令行改的是同一个任务库，选一个顺手的就行：后台挂机用控制台，
+        想脚本化或看一眼细节就用命令行。
+      </p>
+
+      <h2 id="console">控制台</h2>
+      <p>三个页面，顶栏钉在顶部——任务再多也不用滚回上边换页。</p>
+      <div class="grid c3">
+        <div class="card"><b>任务</b><p>六格统计（任务数、已完成、待下载、本小时配额）+ 任务卡。每张卡两行：标题/编号/状态，进度/剩余时间，右边是它自己的按钮。</p></div>
+        <div class="card"><b>设置</b><p>Cookie、音质、节流、风控冷却、推送。保存条钉在窗口底边，改完随手保存，写完即生效（下一轮任务）。</p></div>
+        <div class="card"><b>日志</b><p>实时滚动。风控会原样打出平台那句 <code>ret=1001 系统繁忙，请稍后再试!</code>，并说明冷却多久。</p></div>
+      </div>
+      <div class="shot">
+        <img src="assets/img/settings.png" alt="设置页：左侧分组导航，右侧表单卡片，底部固定一条保存栏" width="1440" height="690">
+      </div>
+      <p class="sub">设置页。底部那条「保存设置」是固定的：滚到哪儿都能存，不用先滚回页尾。</p>
+
+      <h2 id="buttons">三个全局按钮与每张卡的按钮</h2>
+      <p>顶栏右侧的三个按钮管整队，任务卡上的按钮只管那一张——语义刻意和网盘一致：</p>
+      <table>
+        <thead><tr><th>按钮</th><th>做什么</th></tr></thead>
+        <tbody>
+          <tr><td><b>全部开始</b></td><td>把队列里所有能跑的都跑起来：排队、已暂停、失败待重试的，一起接回</td></tr>
+          <tr><td><b>全部暂停</b></td><td>当前这集<b>下完再停</b>。不会留半截文件，也不会丢进度</td></tr>
+          <tr><td><b>全部停止</b></td><td>本集开始前退出，不再自动开下一轮。想彻底收工用这个</td></tr>
+          <tr><td>卡上的<b>开始</b></td><td>线程空闲时：<b>只跑这一张</b>，别的暂停任务保持暂停。线程在忙时：把它<b>插到队首</b>，当前这集下完立刻轮到它</td></tr>
+          <tr><td>卡上的<b>暂停</b></td><td>正在跑的那张点暂停＝整体暂停（下载线程只有一条，没法只停一张）</td></tr>
+          <tr><td>卡上的<b>重试</b></td><td>失败任务先把失败章节重排回待下载再跑；只改任务状态是跑不动的</td></tr>
+          <tr><td>卡上的<b>删除</b></td><td>二次确认，可选连文件一起删。红色是故意的</td></tr>
+        </tbody>
+      </table>
+      <div class="callout">
+        <p><b>「已中断」是什么</b></p>
+        <p>任务显示「下载中」但线程其实停了——进程被杀、容器重启、NAS 断电都会这样。
+        启动时它会自动接回，卡上给的是「开始」而不是「暂停」：对着一个没在跑的任务点暂停只会更糊涂。</p>
+      </div>
+
+      <h2 id="cli">命令一览</h2>
+      <p>容器里用 <code>docker compose exec still-stream …</code> 前缀，本地直接写 <code>stillstream</code>。</p>
+      <table>
+        <thead><tr><th>命令</th><th>作用</th></tr></thead>
+        <tbody>
+          <tr><td><code>doctor</code></td><td>自检配置与链路（<code>--sign</code> 顺带测一次签名上报）</td></tr>
+          <tr><td><code>probe &lt;trackId&gt;</code></td><td>列出某集全部可用音质档位，只发一两个请求——<b>查风控时用它，别反复点开始</b></td></tr>
+          <tr><td><code>fetch &lt;trackId&gt;</code></td><td>下载单集，验证音质/链路（<code>--dry-run</code> 只列地址）</td></tr>
+          <tr><td><code>album &lt;albumId&gt;</code></td><td>列出专辑章节与元信息</td></tr>
+          <tr><td><code>add &lt;albumId…&gt;</code></td><td>加入下载队列（<code>--no-fetch</code> 不查元信息）</td></tr>
+          <tr><td><code>jobs</code></td><td>查看任务队列与进度（<code>--json</code>）</td></tr>
+          <tr><td><code>run [albumId]</code></td><td>给某张专辑下；不给则跑完整个队列</td></tr>
+          <tr><td><code>pause</code> / <code>resume</code></td><td>暂停 / 恢复（可按专辑，也可整队）</td></tr>
+          <tr><td><code>rm &lt;albumId&gt;</code></td><td>删除任务（<code>--with-files</code> 连文件一起删）</td></tr>
+          <tr><td><code>renumber &lt;albumId&gt;</code></td><td>按当前规则重排编号（只改名，不重下）</td></tr>
+          <tr><td><code>archive &lt;albumId&gt;</code></td><td>归档进媒体库：搬位 + 改名 + 标签 + 封面（<code>--retag</code> 重写标签）</td></tr>
+          <tr><td><code>web</code></td><td>启动控制台（<code>--host</code> <code>--port</code> <code>--open</code> <code>--no-autostart</code>）</td></tr>
+        </tbody>
+      </table>
+      <p>常用 <code>run</code> 参数：</p>
+      <table>
+        <thead><tr><th>参数</th><th>作用</th></tr></thead>
+        <tbody>
+          <tr><td><code>--limit N</code></td><td>本次最多处理 N 集（队列模式下跨专辑共享）</td></tr>
+          <tr><td><code>--per-hour N</code></td><td>每小时集数上限，默认 300</td></tr>
+          <tr><td><code>--gap 9,16</code></td><td>曲间随机间隔秒</td></tr>
+          <tr><td><code>--staging PATH</code></td><td>原始落盘目录，默认 <code>data_dir/staging</code></td></tr>
+          <tr><td><code>--library PATH</code></td><td>直接下进媒体库并写标签</td></tr>
+          <tr><td><code>--no-sync</code></td><td>用任务库缓存，跳过章节列表刷新</td></tr>
+          <tr><td><code>--requeue</code></td><td>把失败章节重新排队（清零重试次数）</td></tr>
+          <tr><td><code>--dry-run</code></td><td>只打印计划和落盘路径，一个请求都不发</td></tr>
+        </tbody>
+      </table>
+
+      <h2 id="naming">命名与归档</h2>
+      <div class="code"><pre data-code="text"><code>媒体库/上门龙婿 - 经致听书/0001-0150/0001 上门龙婿片花（欢乐集结）.m4a
+媒体库/上门龙婿 - 经致听书/0001-0150/0002 受尽屈辱.m4a</code></pre></div>
+      <table>
+        <thead><tr><th>情况</th><th>文件夹名</th></tr></thead>
+        <tbody>
+          <tr><td>作者 + 演播都有</td><td><code>书名 - 作者 ／ 演播</code></td></tr>
+          <tr><td>只有作者</td><td><code>书名 - 作者</code></td></tr>
+          <tr><td>只有演播</td><td><code>书名 - 演播名</code>（Ting 的规则是「只有一个人名时按作者存」，所以不加「演播」二字）</td></tr>
+          <tr><td>都没有</td><td><code>书名</code></td></tr>
+        </tbody>
+      </table>
+      <p>
+        书名里竖线后的附加说明丢弃；超过 150 集自动进 <code>0001-0150/</code> 区间子目录，
+        扫描时合并成同一本书；文件名按剩余路径空间动态截断，保证 Windows 下不撞 260 字符上限。
+      </p>
+      <p>写入的标签：标题＝清洗后的章节名，专辑＝书名，艺术家/专辑艺术家＝作者（缺则演播），
+      音轨＝<code>序号/总集数</code>，流派＝喜马拉雅分类，注释＝<code>ximalaya:&lt;albumId&gt;/&lt;trackId&gt;</code>，
+      封面＝内嵌 + <code>cover.jpg</code>。</p>
+
+      <h2 id="risk">风控与 1001</h2>
+      <p>
+        <code>ret=1001</code>（系统繁忙，请稍后再试）是平台侧的反滥用响应，<b>跟这一集的链接没关系</b>。
+        程序会按「冷却 60～75 分钟 → 连续 3 次熔断 → 停手 4 小时（再熔断翻倍，封顶一天）」退避，
+        闸门期间一个请求都不发。
+      </p>
+      <div class="callout warn">
+        <p><b>先分清是哪一层，不同层处置完全不同</b></p>
+        <p>
+          1. <b>风控按通道算，不按账号算。</b>典型症状：同一个账号，手机 App 能播、官方 PC 客户端能播，
+          但浏览器打开任何一集都是 1001——账号和权限都没问题，被限的是网页域。日志里
+          <code>[通道] 取地址改走 …</code> 会写明这次走的是哪条。<br>
+          2. <b>换出口 IP 试一次：</b>手机热点再播同一集。能播＝IP 被打标，换 IP 或等它过期；
+          还是 1001＝账号会话层面的标记，浏览器彻底退出重登，用<b>新的整组 Cookie</b> 覆盖。<br>
+          3. <b>设备指纹用真实采的：</b>内置模板所有人共用一份，等于把「同一台设备」摆到成千上万个 IP 上。
+          它救的是「签名签不出来」，救不了播放接口的 1001——两件事别混。
+        </p>
+      </div>
+      <p>
+        <b>查的时候别反复点「开始下载」：</b>每次都会清零闸门，等于把等待时间重来一遍，标记只会越积越重。
+        单集快速验证用 <code>stillstream probe &lt;trackId&gt;</code>，<code>[error]</code> 行会带上完整的
+        <code>ret</code> 和平台原话。
+      </p>
+      <p>想快一点也可以，但不建议：<code>--per-hour 600 --gap 2,4</code> 已经在平台的封控线附近，再往上就是在赌账号。</p>
+
+      <h2 id="sign">签名通道</h2>
+      <p>
+        付费集要一次 <code>xm-sign</code>，签名靠把设备指纹上报到 <code>hdaa.shuzilm.cn</code>
+        （第三方反作弊端点，不是喜马拉雅接口）。这条链路断了就下不了付费集，
+        <code>RemoteDisconnected</code>、<code>Connection aborted</code> 是它被掐断的典型症状。
+      </p>
+      <div class="code"><pre data-code="bash"><code>stillstream doctor --sign --sign-times 5   # 连测 5 次：这条链路是偶发被掐，测一次容易骗人</code></pre></div>
+      <p>仍然失败的话，按这个顺序查：</p>
+      <ol>
+        <li>这台机器能不能访问 <code>hdaa.shuzilm.cn</code>——代理、防火墙、DNS 都可能拦；</li>
+        <li>有没有装 <code>curl_cffi</code>：没装时握手是 requests 的指纹、UA 却是 Chrome，对端最容易直接断连（<code>pip install "still-stream[tls]"</code> 或重建镜像）；</li>
+        <li>以上都正常还失败，多半是端点改版，把 <code>doctor --sign</code> 的完整报错留下来。</li>
+      </ol>
+
+      <h2 id="notify">消息推送</h2>
+      <p>
+        <code>[notify] enabled = true</code> 与 <code>url</code> 两项必须都有值，缺一个整条链路就是<b>静默的</b>。
+        配好后在设置页点「发送测试」验一次。风控推送有节流：一张专辑里只推第一条命中和拉闸那条，
+        不会一晚上推几百条。
+      </p>
+      <div class="code"><pre data-code="text"><code>body = '{"title": "{t}", "content": "{log}", "level": "{level}"}'</code></pre></div>
+      <p>模板里的占位符是 <code>{t}</code>（标题）、<code>{log}</code>（正文）、<code>{level}</code>。事件开关：<code>on_done</code>、<code>on_failed</code>、<code>on_risk</code>、<code>on_paused</code>。</p>
+
+      <h2 id="data">数据在哪</h2>
+      <p>
+        <code>data_dir</code>（默认 <code>~/.still-stream</code>，容器里 <code>/data</code>）下的
+        <code>tasks.db</code> 就是全部状态。连同媒体库一起拷到新机器、指好 <code>[paths]</code> 即可，
+        已完成的不会重下。
+      </p>
+      <table>
+        <thead><tr><th>想干的事</th><th>怎么做</th></tr></thead>
+        <tbody>
+          <tr><td>换机器接着下</td><td>搬 <code>data/</code>（任务库 + 未归档音频），媒体库可以指到新位置</td></tr>
+          <tr><td>只重写标签</td><td><code>stillstream archive &lt;albumId&gt; --retag</code>（不重下）</td></tr>
+          <tr><td>重排编号</td><td><code>stillstream renumber &lt;albumId&gt;</code></td></tr>
+          <tr><td>清掉失败计数</td><td><code>stillstream resume</code>，或用 <code>run --requeue</code></td></tr>
+        </tbody>
+      </table>
+
+      <p class="sub">部署细节见 <a href="install.html">安装与部署</a>；本页没覆盖到的报错，README 的「常见问题」里还有一份更长的清单。</p>
+    </div>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <div class="bar">
+    <nav>
+      <b>文档</b>
+      <a href="index.html">概览</a>
+      <a href="install.html">安装与部署</a>
+      <a href="usage.html">使用说明</a>
+    </nav>
+    <nav>
+      <b>仓库</b>
+      <a href="https://github.com/iamplusdev/still-stream">GitHub</a>
+      <a href="https://hub.docker.com/r/iamplusdev/still-stream">Docker Hub</a>
+    </nav>
+    <p class="note">静流 Stillstream · 个人自用的喜马拉雅下载与归档工具 · AGPL-3.0-only</p>
+  </div>
+</footer>
+</body>
+</html>

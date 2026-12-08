@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>静流 Stillstream · 把喜马拉雅专辑搬进自己的书库</title>
+<meta name="description" content="静流是一个自托管的喜马拉雅下载与归档工具：走 PC 桌面端通道，按码率挑最高音质，默认 300 集/小时慢慢下，撞到风控就停，下完整理成带标签和封面的媒体库。">
+<link rel="stylesheet" href="assets/site.css">
+<link rel="icon" href="assets/img/mark.svg" type="image/svg+xml">
+<script src="assets/site.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">跳到正文</a>
+
+<header class="site-header">
+  <div class="bar">
+    <a class="logo" href="index.html">
+      <span class="mark"><img src="assets/img/mark.svg" alt=""></span>
+      <b>静流</b><span class="ver">0.2.5</span>
+    </a>
+    <button id="navBtn" type="button" aria-label="打开菜单">☰</button>
+    <nav class="links">
+      <a href="index.html" aria-current="page">概览</a>
+      <a href="#how">它怎么工作</a>
+      <a href="#console">控制台</a>
+      <a href="install.html">安装</a>
+      <a href="usage.html">使用</a>
+      <a href="#repos">仓库</a>
+    </nav>
+    <button class="theme-toggle" id="themeBtn" type="button">☾ 深色</button>
+  </div>
+</header>
+<div class="scrim"></div>
+
+<main id="main">
+
+  <section class="hero">
+    <span class="eyebrow">自托管 · 个人归档 · 慢一点，一集不落</span>
+    <h1 class="display"><img src="assets/img/mark.svg" alt="" width="64" height="64">静流</h1>
+    <p class="tagline">
+      把一个喜马拉雅专辑，慢慢搬进你自己的书库。走 <b>PC 桌面端通道</b>逐集取地址、按码率挑最高音质，
+      默认每小时 300 集——撞到风控就整体停手，冷却后接着来，下完自动整理成
+      「书名 - 作者 ／ 演播/0001 标题.m4a」，带标签、带封面。
+    </p>
+    <div class="cta">
+      <a class="btn primary" href="install.html">快速上手 <span aria-hidden="true">→</span></a>
+      <a class="btn ghost" href="#how">它怎么工作</a>
+    </div>
+    <ul class="facts">
+      <li>Windows 双击即用 · NAS 上用 Docker 挂机</li>
+      <li>只认你自己的 Cookie，不经过第三方</li>
+      <li>AGPL-3.0 · 纯 Python，不需要 Node 与浏览器</li>
+    </ul>
+  </section>
+
+  <section class="section">
+    <div class="shot light">
+      <img src="assets/img/console.png" alt="静流控制台的任务页：顶栏是全部开始/暂停/停止，下面是六个任务各自的进度与开始、删除按钮" width="1440" height="690">
+    </div>
+    <div class="shot dark">
+      <img src="assets/img/console-dark.png" alt="静流控制台任务页的深色模式" width="1440" height="690">
+    </div>
+    <p class="sub">控制台是唯一的操作面：任务、设置、日志三页，顶栏钉在顶部，滚到哪都能点「全部开始」。</p>
+  </section>
+
+  <section class="section">
+    <div class="head">
+      <h2>它做的三件事</h2>
+      <p>把一个专辑变成一份能扫进媒体库的文件，中间每一步都留出「停一下」的余地。</p>
+    </div>
+    <div class="pillars">
+      <div class="card">
+        <span class="n">01</span>
+        <b>走对通道</b>
+        <p>风控是按<b>通道</b>算的，不是按账号算的：同一个账号，手机 App 和官方 PC 客户端能播，网页域（<code>pc.ximalaya.com</code>）却回 1001。所以静流只走桌面端那套：<code>mobile</code> 域 + 桌面端签名 + 你自己的 PC 票据。</p>
+      </div>
+      <div class="card">
+        <span class="n">02</span>
+        <b>慢得下来</b>
+        <p>默认每小时 300 集，集与集之间 9～16 秒随机。撞到风控不是「重试三次就放弃」，而是整体停手 60～75 分钟；连续命中就熔断 4 小时——比硬顶省钱，也比硬顶有效。</p>
+      </div>
+      <div class="card">
+        <span class="n">03</span>
+        <b>落地成库</b>
+        <p>文件名、序号、作者、演播、章节标签、封面一次写全，<code>Ting Reader</code> 这类扫描型播放器直接认得。中间产物留在 <code>/data</code>，下完的进 <code>/library</code>。</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="how">
+    <div class="head">
+      <h2>一条音频走过的路</h2>
+      <p>每一步都能单独失败，也都能单独重来——这是「下 4000 集」和「下 10 集」的区别。</p>
+    </div>
+    <div class="pipe">
+      <div class="step d"><b>专辑链接</b><span>网页地址里那个数字 ID</span></div>
+      <div class="step a"><b>章节清单</b><span>一次 100 条，带回每集大小与音质档</span></div>
+      <div class="step a"><b>单集地址</b><span><code>download/v2</code> + <code>xm-sign</code>，签名一个字节都不能假</span></div>
+      <div class="step b"><b>校验</b><span>字节数与平台声明对上才落盘，对不上重下</span></div>
+      <div class="step c"><b>写标签</b><span>m4a 标签 + 封面，按码率挑最高那档</span></div>
+      <div class="step c"><b>归档</b><span><code>书名 - 作者 ／ 演播/0001 标题.m4a</code></span></div>
+    </div>
+    <p class="sub">清单、地址、文件三层各自记账：库里记着哪一集是什么状态，所以进程被杀、容器重启、NAS 断电之后都能从断点接着下，不会重来一遍。</p>
+  </section>
+
+  <section class="section" id="console">
+    <div class="head">
+      <h2>控制台长这样</h2>
+      <p>一个页面管完：顶栏三个全局按钮，每张任务卡自己也有开始/暂停/删除。</p>
+    </div>
+    <div class="mocks">
+      <div class="phone">
+        <img src="assets/img/mobile.png" alt="手机浏览器上的静流控制台：顶栏折成两行，任务卡纵排" width="390" height="616">
+      </div>
+      <div>
+        <div class="grid c2">
+          <div class="card"><b>任务</b><p>六格统计横带（任务数、已完成、待下载、本小时配额），下面是任务卡。每张卡一行标题一行进度，右边是它自己的按钮。</p></div>
+          <div class="card"><b>设置</b><p>Cookie、首选音质、每小时上限、集间隔、风控冷却、推送，都在这一页；保存条钉在窗口底边，改完随手保存。</p></div>
+          <div class="card"><b>日志</b><p>实时滚动，每行带时间。风控会原样打出平台的话（<code>ret=1001 系统繁忙</code>），不是「失败了」三个字。</p></div>
+          <div class="card"><b>顶栏</b><p>全部开始 / 全部暂停 / 全部停止。暂停是「当前这集下完再停」，停止是「本集开始前退出」——不留半截文件。</p></div>
+        </div>
+        <p class="sub">窄屏会把顶栏折成两行、统计压成 2×2，任务卡上的按钮换到第二行——不是把桌面版硬缩。</p>
+        <div class="callout">
+          <p><b>点某一张卡上的「开始」会发生什么</b></p>
+          <p>线程空闲时<b>只跑这一张</b>，别的暂停任务保持暂停；线程正忙就把它<b>插到队首</b>——
+          当前这集下完立刻轮到它，不打断正在下的那一集。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="head">
+      <h2>先跑起来</h2>
+      <p>有 Docker 的话，一条命令就有控制台；没有的话，Windows 上双击一个 <code>.cmd</code>。</p>
+    </div>
+    <div class="code"><pre data-code="bash"><code>docker run -d --name still-stream --restart unless-stopped \
+  -p 8765:8765 -e TZ=Asia/Shanghai \
+  -e STILLSTREAM_WEB_TOKEN='换成你自己的口令' \
+  -v ~/still-stream/config:/config \
+  -v ~/still-stream/data:/data \
+  -v ~/still-stream/library:/library \
+  iamplusdev/still-stream:0.2.5</code></pre></div>
+    <div class="keys">
+      <div><b>300 集/小时</b><span>默认节流上限，可在设置页改</span></div>
+      <div><b>9～16 秒</b><span>集间隔随机抖动，不是固定节奏</span></div>
+      <div><b>3 个挂载</b><span>配置 / 任务库 / 媒体库各归各位</span></div>
+      <div><b>0 个第三方</b><span>下载直连平台，没有中转服务</span></div>
+    </div>
+    <p>第一次用只需要做一件事：在设置页填 Cookie。取法与填法见 <a href="install.html#cookie">安装 · Cookie</a>；命令、归档命名与常见报错见 <a href="usage.html">使用说明</a>。</p>
+  </section>
+
+  <section class="section">
+    <div class="head">
+      <h2>两个要知道的取舍</h2>
+      <p>它不是「更强的下载器」，它是一份个人备份工具的诚实版本。</p>
+    </div>
+    <div class="grid c2">
+      <div class="card">
+        <b>为什么会撞风控</b>
+        <p>平台的限流落在通道上：网页域和脚本容易被判成异常流量，桌面端客户端那条路宽松得多。静流据此只走桌面端口径，并把速度压到「像人在听」的量级。<b>压速度不是技术不行，是唯一能长期跑下去的做法。</b></p>
+      </div>
+      <div class="card">
+        <b>请只下你有权听的</b>
+        <p>用自己账号的凭据，把自己已购/已订阅的内容留一份本地备份，这是这个工具的全部用途。下下来的东西不要再分发——那既违反平台条款，也不是这个项目想帮的事。</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="repos">
+    <div class="head">
+      <h2>仓库与镜像</h2>
+      <p>源码在 GitHub；镜像在 Docker Hub。两边的发版是同一次打标签（<code>v*</code>）触发的。</p>
+    </div>
+    <div class="repo-grid">
+      <div class="repo-card">
+        <span class="top"><b>GitHub</b><span class="host">源码 · 主仓</span></span>
+        <p>提交历史、Issue、CI 都在这里。打 <code>v0.2.6</code> 这样的标签会自动构建 amd64 + arm64 镜像并推送，官网也会跟着发。</p>
+        <code class="cmd">git clone https://github.com/iamplusdev/still-stream.git</code>
+        <a class="go" href="https://github.com/iamplusdev/still-stream">github.com/iamplusdev/still-stream ↗</a>
+      </div>
+      <div class="repo-card">
+        <span class="top"><b>Docker Hub</b><span class="host">镜像</span></span>
+        <p><code>latest</code> 跟最新发布，另有 <code>0.2.5</code> 与 <code>0.2</code> 两个版本标签，三者同 digest。钉版本号的人今天和下周拉到的是同一份。</p>
+        <code class="cmd">docker pull iamplusdev/still-stream:0.2.5</code>
+        <a class="go" href="https://hub.docker.com/r/iamplusdev/still-stream">hub.docker.com/r/iamplusdev/still-stream ↗</a>
+      </div>
+    </div>
+    <p class="sub">官网（就是这一页）的源码在仓库的 <code>site/</code> 目录，改完推 main 会自动发布到 GitHub Pages。</p>
+  </section>
+
+</main>
+
+<footer class="site-footer">
+  <div class="bar">
+    <nav>
+      <b>文档</b>
+      <a href="index.html">概览</a>
+      <a href="install.html">安装与部署</a>
+      <a href="usage.html">使用说明</a>
+    </nav>
+    <nav>
+      <b>仓库</b>
+      <a href="https://github.com/iamplusdev/still-stream">GitHub</a>
+      <a href="https://hub.docker.com/r/iamplusdev/still-stream">Docker Hub</a>
+    </nav>
+    <p class="note">静流 Stillstream · 个人自用的喜马拉雅下载与归档工具 · AGPL-3.0-only</p>
+  </div>
+</footer>
+</body>
+</html>
