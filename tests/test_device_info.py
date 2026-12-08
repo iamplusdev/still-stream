@@ -64,3 +64,109 @@ def test_signer_open_fails_fast(monkeypatch):
     signer = sign_py.PySignProvider()
     with pytest.raises(SignError):
         signer.open()
+
+
+# ---- 采集回来的指纹体检（doctor「设备指纹」那一行） ----
+def _snapshot() -> dict:
+    return {
+        "HW5": "t6pfoml9679z52kqw93uqu75eflqdg1bykhl",
+        "GJ2": "31b33ada-785b-efc7-cbad-c985880ba125-fcs011",
+        "HK3": {"iI1": 1},
+        "ew1": {"Wg7": "Mozilla",
+                "yV2": "5.0 (Windows NT 10.0; Win64; x64) Chrome/143.0.0.0"},
+    }
+
+
+def _save(tmp_path, data) -> Path:
+    p = tmp_path / "device-info.json"
+    p.write_text(__import__("json").dumps(data, ensure_ascii=False), encoding="utf-8")
+    return p
+
+
+def test_audit_accepts_a_real_browser_snapshot(tmp_path):
+    from stillstream.cli import _audit_device_info
+
+    msg, ok = _audit_device_info(_save(tmp_path, _snapshot()))
+    assert ok and "4 字段" in msg
+
+
+def test_audit_flags_headless_ua(tmp_path):
+    """无头浏览器采的指纹「看起来成功」，跑起来每集都被风控打回来。"""
+    from stillstream.cli import _audit_device_info
+
+    data = _snapshot()
+    data["ew1"]["yV2"] = "5.0 (Windows NT 10.0) HeadlessChrome/158.0.0.0"
+    msg, ok = _audit_device_info(_save(tmp_path, data))
+    assert not ok and "无头" in msg
+
+
+def test_audit_flags_missing_identity_fields(tmp_path):
+    """粘贴被截断：JSON 还是合法的，只是少一半字段。"""
+    from stillstream.cli import _audit_device_info
+
+    data = _snapshot()
+    data.pop("GJ2")
+    msg, ok = _audit_device_info(_save(tmp_path, data))
+    assert not ok and "GJ2" in msg
+
+
+def test_audit_survives_broken_json(tmp_path):
+    from stillstream.cli import _audit_device_info
+
+    p = tmp_path / "device-info.json"
+    p.write_text("{not json", encoding="utf-8")
+    msg, ok = _audit_device_info(p)
+    assert not ok and "JSON" in msg
+
+
+# ---- 采集回来的指纹体检（doctor「设备指纹」那一行） ----
+def _snapshot() -> dict:
+    return {
+        "HW5": "t6pfoml9679z52kqw93uqu75eflqdg1bykhl",
+        "GJ2": "31b33ada-785b-efc7-cbad-c985880ba125-fcs011",
+        "HK3": {"iI1": 1},
+        "ew1": {"Wg7": "Mozilla",
+                "yV2": "5.0 (Windows NT 10.0; Win64; x64) Chrome/143.0.0.0"},
+    }
+
+
+def _save(tmp_path, data) -> Path:
+    p = tmp_path / "device-info.json"
+    p.write_text(__import__("json").dumps(data, ensure_ascii=False), encoding="utf-8")
+    return p
+
+
+def test_audit_accepts_a_real_browser_snapshot(tmp_path):
+    from stillstream.cli import _audit_device_info
+
+    msg, ok = _audit_device_info(_save(tmp_path, _snapshot()))
+    assert ok and "4 字段" in msg
+
+
+def test_audit_flags_headless_ua(tmp_path):
+    """无头浏览器采的指纹「看起来成功」，跑起来每集都被风控打回来。"""
+    from stillstream.cli import _audit_device_info
+
+    data = _snapshot()
+    data["ew1"]["yV2"] = "5.0 (Windows NT 10.0) HeadlessChrome/158.0.0.0"
+    msg, ok = _audit_device_info(_save(tmp_path, data))
+    assert not ok and "无头" in msg
+
+
+def test_audit_flags_missing_identity_fields(tmp_path):
+    """粘贴被截断：JSON 还是合法的，只是少一半字段。"""
+    from stillstream.cli import _audit_device_info
+
+    data = _snapshot()
+    data.pop("GJ2")
+    msg, ok = _audit_device_info(_save(tmp_path, data))
+    assert not ok and "GJ2" in msg
+
+
+def test_audit_survives_broken_json(tmp_path):
+    from stillstream.cli import _audit_device_info
+
+    p = tmp_path / "device-info.json"
+    p.write_text("{not json", encoding="utf-8")
+    msg, ok = _audit_device_info(p)
+    assert not ok and "JSON" in msg

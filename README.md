@@ -292,13 +292,37 @@ Profile、也不需要 Node sidecar。整个项目只用标准库 + `requests` /
 | `[net]` | `impersonate`（默认 `chrome146`）、`timeout` |
 | `[sign]` | `device_info` 自定义设备指纹，不填用内置模板 |
 | `[rate]` | `per_hour` 300、`gap_min/max` 9/16、`sync_minutes` 60 |
-| `[risk]` | `cooldown_min/max` 60/75、`max_streak` 3 |
+| `[risk]` | `cooldown_min/max` 60/75、`max_streak` 3、`trip_cooldown_min` 240 |
 | `[paths]` | `data_dir`（`~/.still-stream`）、`library_dir`、`staging_dir` |
 | `[web]` | `host` `port` `token` `auto_start` `idle_seconds` |
 | `[notify]` | `enabled` `url` `body` 模板与各事件开关 |
 
 环境变量同名加前缀：`STILLSTREAM_COOKIE`、`STILLSTREAM_WEB_PORT`、
 `STILLSTREAM_DATA_DIR`、`STILLSTREAM_CONFIG`……
+
+### 设备指纹：采一份自己的
+
+不配 `device_info` 时用的是**内置模板**——一份从无头 Chrome 采来的指纹。所有
+用这个工具的人共用同一份，对平台和数盟来说就是「同一台设备同时出现在成百上千
+个 IP 上」，`ret=1001` 和上报被掐断都更容易落在你头上。自己采一份就能脱离。
+
+1. 用**日常使用的 Chrome** 打开 <https://www.ximalaya.com/>，不要用无痕窗口；
+2. `F12` → **Console**，把 `tools/collect-device-info.js` 的全部内容粘进去回车。
+   第一次粘贴 Chrome 会拦一下（防钓鱼），按提示手输 `allow pasting` 再粘；
+3. 控制台会打印摘要（字段数、`HW5`、UA、是否检测到自动化），并下载
+   `device-info.json`；
+4. 把文件放到**数据目录**：
+   - Docker：宿主机 `./data/`（容器内 `/data/`）
+   - Windows：`C:\Users\<你>\.still-stream\`
+   - Linux/macOS：`~/.still-stream/`
+5. `stillstream doctor` 的「设备指纹」一行会从「未提供」变成文件路径，就认到了。
+
+不用改 `config.toml`——数据目录下有 `device-info.json` 会自动使用。想放别处就
+写 `[sign] device_info = "/path/to/device-info.json"`。
+
+采到的摘要是诊断用的，完整文件是**你的浏览器环境信息**，别外传、别提交到仓库
+（`.gitignore` 已挡 `device-info*.json`）。换浏览器、换机器、Chrome 大版本更新
+之后建议重采一次。
 
 ---
 
@@ -322,8 +346,9 @@ Cookie 掉了。重新从浏览器复制一条整串 Cookie（只复制 `1&_toke
 链接没关系。程序会按「冷却 60~75 分钟 → 连续 3 次熔断 → 停手 4 小时（再熔断翻倍，
 封顶一天）」退避，闸门期间一个请求都不发。想更快恢复，按这个顺序查：
 
-1. **`device_info` 是不是真实浏览器采集的**——这是最常见的原因，见
-   `stillstream doctor`；
+1. **`device_info` 是不是真实浏览器采集的**——这是最常见的原因。内置模板是所有
+   人共用的一份，等于把「同一台设备」摆到成千上万个 IP 上；按
+   [「设备指纹：采一份自己的」](#设备指纹采一份自己的) 采一份就能显著改善；
 2. **Cookie 是否完整**（含登录 token），换一条新的再试；
 3. **出口 IP**：机房/云主机 IP 段更容易被打标，家用宽带通常宽松得多；
 4. 换过以上任意一项后点一次「开始下载」，会清掉闸门立刻重试。

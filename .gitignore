@@ -13,7 +13,7 @@ dist/
 # 本机私有数据，绝不入库
 config.toml
 *.cookie
-device-info.json
+device-info*.json
 data/
 downloads/
 staging/

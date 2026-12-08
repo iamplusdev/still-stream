@@ -30,7 +30,8 @@ from pathlib import Path
 from . import __version__, platform
 from .adapters.catalog import fetch_album_meta
 from .adapters.cookies import is_logged_in, load_cookies_from_config
-from .adapters.sign_py import PySignProvider, report_transport_name
+from .adapters.sign_py import (PySignProvider, report_transport_name,
+                               user_agent_from_device_info)
 from .adapters.source_pc import PcSource, ProbeResult
 from .archive import fetch_cover, finalize, probe_audio, save_cover
 from .config import load_config
@@ -938,6 +939,30 @@ def cmd_web(args) -> int:
     return 0
 
 
+def _audit_device_info(path: Path) -> tuple[str, bool]:
+    """给采集回来的指纹做体检：字段够不够、UA 是不是无头浏览器。
+
+    最常见的两个坑都「看起来成功了」：粘贴被截断（JSON 合法但少一半字段），
+    或者图省事用无头浏览器（UA 里带 Headless）。它们要跑起来才会暴露——
+    每一集都被风控打回来。
+    """
+    try:
+        info = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as e:
+        return f"{path}（读不出来：{e.strerror or e}）", False
+    except ValueError as e:
+        return f"{path}（不是合法 JSON：{str(e)[:40]}）", False
+    if not isinstance(info, dict):
+        return f"{path}（内容不是 JSON 对象）", False
+    missing = [k for k in ("HW5", "GJ2", "ew1", "HK3") if not info.get(k)]
+    if missing:
+        return f"{path}（缺 {'/'.join(missing)}，建议重采）", False
+    ua = user_agent_from_device_info(info) or ""
+    if "Headless" in ua:
+        return f"{path}（UA 是无头浏览器，请用日常 Chrome 重采）", False
+    return f"{path}（{len(info)} 字段）", True
+
+
 def cmd_doctor(args) -> int:
     cfg = load_config(args.config)
     ok = True
@@ -966,7 +991,8 @@ def cmd_doctor(args) -> int:
 
     di = cfg.device_info_path()
     if di:
-        line("设备指纹", str(di), True)
+        detail, healthy = _audit_device_info(di)
+        line("设备指纹", detail, healthy)
     else:
         line("设备指纹", "未提供，付费集将用内置模板（更易风控）", None)
 
@@ -995,8 +1021,12 @@ def cmd_doctor(args) -> int:
             line("签名链路", f"ok {done}/{times} 次后失败 {first_err}", False)
 
     print()
-    print("提示：付费集要拿到真实签名，请在 config.toml 配 [sign] device_info，"
-          "或用一体机/日常浏览器采集一份指纹。")
+    if di:
+        print(f"提示：设备指纹来自 {di.name}，换浏览器 / 换机器 / Chrome 大版本更新后建议重采一次。")
+    else:
+        print("提示：付费集要拿到真实签名，需要一份真实浏览器的设备指纹——"
+              "用 tools/collect-device-info.js 采一份放进数据目录，"
+              "详见 README「设备指纹：采一份自己的」。")
     return 0 if ok else 1
 
 
