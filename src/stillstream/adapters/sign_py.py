@@ -36,8 +36,28 @@ from Crypto.Util.Padding import pad, unpad
 from .. import platform
 from ..errors import SignError
 
+try:                                  # 可选依赖，与 net.py 同一口径
+    from curl_cffi import requests as cffi_requests
+    _HAS_CFFI = True
+except ImportError:                   # pragma: no cover - 取决于环境
+    cffi_requests = None
+    _HAS_CFFI = False
+
 # JS encodeURIComponent 对部分保留字符的特殊处理，与 du_web_sdk 内部行为对齐
 _URL_SAFE_CHARS = ")!~*'("
+
+# 上报重试：RemoteDisconnected 这类断连基本都是瞬时的（对端边缘丢连接、
+# 中间设备掐 TLS），隔几百毫秒重来一次就能过；连试 3 次都不行才是真坏了。
+REPORT_ATTEMPTS = 3
+_REPORT_BACKOFF = (0.6, 1.8)
+
+_REPORT_HINT = (
+    "  ── 这是第三方设备指纹端点（hdaa.shuzilm.cn），不是喜马拉雅接口。\n"
+    "     1) 本机到该域名被代理 / 防火墙 / DNS 拦：换网络或设直连再试；\n"
+    "     2) 对端按 TLS 指纹断连（UA 是 Chrome、握手却不是）：\n"
+    "        装 `pip install \"still-stream[tls]\"`，上报也会走 curl_cffi；\n"
+    "     3) 端点已改版：`stillstream doctor --sign` 可单独复现这一条。"
+)
 
 
 def load_default_device_info() -> dict:
@@ -202,6 +222,118 @@ def prepare_device_info_for_report(device_info: dict) -> tuple[dict, bool]:
     return info, changed or bool(dropped)
 
 
+def report_transport_name() -> str:
+    """上报实际用的传输栈（`doctor` 里显示，便于判断 TLS 指纹这层）。"""
+    if _HAS_CFFI:
+        return "curl_cffi（浏览器 TLS 指纹）"
+    return "requests（未装 curl_cffi，建议 pip install \"still-stream[tls]\"）"
+
+
+class _Retry(Exception):
+    """一次值得重试的失败：连接被掐断、超时、5xx。"""
+
+
+class _ReportTransport:
+    """hdaa 上报通道：连接复用 + 瞬时断连重试 + curl_cffi 优先。
+
+    为什么不用 `requests.post(...)` 直接发：那是每次新建 Session，
+    每集付费内容都要重走一次 TCP + TLS 握手。而 device_info 的 UA 是
+    Chrome，握手却是 urllib3 的指纹——反作弊边缘最常见的处理就是
+    直接断连，症状正是
+    `RemoteDisconnected('Remote end closed connection without response')`。
+    复用连接把一整张专辑的上报压到一条通道上，重试兜住偶发丢包。
+    """
+
+    def __init__(self, timeout: float = 15, attempts: int = REPORT_ATTEMPTS,
+                 *, sleeper=time.sleep):
+        self._timeout = timeout
+        self._attempts = max(1, int(attempts))
+        self._sleep = sleeper
+        self._cffi = None
+        self._cffi_tried = False
+        self._plain = None
+        self._lock = threading.RLock()
+
+    def close(self) -> None:
+        with self._lock:
+            for sess in (self._cffi, self._plain):
+                try:
+                    if sess is not None:
+                        sess.close()
+                except Exception:       # noqa: BLE001 - 关连接不该报错
+                    pass
+            self._cffi = None
+            self._cffi_tried = False
+            self._plain = None
+
+    # ---- 内部 ----
+    def _cffi_session(self):
+        if not _HAS_CFFI:
+            return None
+        with self._lock:
+            if not self._cffi_tried:
+                self._cffi_tried = True
+                for name in ("chrome", "chrome124", "chrome120"):
+                    try:
+                        self._cffi = cffi_requests.Session(impersonate=name)
+                        break
+                    except Exception:   # noqa: BLE001 - 版本认不出这个指纹名
+                        self._cffi = None
+            return self._cffi
+
+    def _plain_session(self):
+        with self._lock:
+            if self._plain is None:
+                self._plain = requests.Session()
+            return self._plain
+
+    @staticmethod
+    def _read(resp) -> str:
+        code = int(getattr(resp, "status_code", 0) or 0)
+        text = getattr(resp, "text", "") or ""
+        if code >= 500:
+            raise _Retry(f"HTTP {code}")
+        if code >= 400:
+            raise SignError(
+                f"设备指纹上报被拒：HTTP {code}，响应 {text[:120]!r}\n{_REPORT_HINT}")
+        return text
+
+    def _post_once(self, url: str, body: bytes, headers: dict) -> str:
+        sess = self._cffi_session()
+        if sess is not None:
+            try:
+                return self._read(sess.post(url, data=body, headers=headers,
+                                            timeout=self._timeout))
+            except _Retry:
+                raise
+            except Exception as e:      # noqa: BLE001 - 换个栈再试一次
+                with self._lock:
+                    self._cffi = None
+                    self._cffi_tried = True
+                print(f"[warn] 签名上报走 curl_cffi 失败"
+                      f"（{type(e).__name__}: {e}），改用 requests")
+        try:
+            return self._read(self._plain_session().post(
+                url, data=body, headers=headers, timeout=self._timeout))
+        except _Retry:
+            raise
+        except Exception as e:          # noqa: BLE001
+            raise _Retry(f"{type(e).__name__}: {e}") from e
+
+    def post(self, url: str, body: bytes, headers: dict) -> str:
+        last = ""
+        for attempt in range(1, self._attempts + 1):
+            try:
+                return self._post_once(url, body, headers)
+            except _Retry as e:
+                last = str(e)
+                if attempt < self._attempts:
+                    self._sleep(_REPORT_BACKOFF[
+                        min(attempt - 1, len(_REPORT_BACKOFF) - 1)])
+        raise SignError(
+            f"设备指纹上报失败（已试 {self._attempts} 次）：{last}\n{_REPORT_HINT}")
+
+
 class PySignProvider:
     """device_info → hdaa 上报 → cadd&&sid。每次 sign() 上报一次。"""
 
@@ -209,12 +341,14 @@ class PySignProvider:
                  key: str = platform.HDAA_KEY,
                  report_url: str = platform.HDAA_REPORT_URL,
                  http_timeout: int = 15,
-                 user_agent: str | None = None):
+                 user_agent: str | None = None,
+                 transport: _ReportTransport | None = None):
         self._path = device_info_path
         self._key = key
         self._report_url = report_url
         self._timeout = http_timeout
         self._ua = user_agent
+        self._transport = transport or _ReportTransport(timeout=http_timeout)
         self._device_info: dict | None = None
         self._lock = threading.RLock()
 
@@ -231,6 +365,7 @@ class PySignProvider:
     def close(self) -> None:
         with self._lock:
             self._device_info = None
+            self._transport.close()
 
     def sign(self) -> str:
         with self._lock:
@@ -269,17 +404,11 @@ class PySignProvider:
         headers = {
             "Content-Type": "application/octet-stream",
             "User-Agent": self._report_ua(),
-            "Host": platform.HDAA_HOST,
         }
-        try:
-            resp = requests.post(url, data=body, headers=headers,
-                                 timeout=self._timeout)
-            resp.raise_for_status()
-        except requests.RequestException as e:
-            raise SignError(f"设备指纹上报失败: {e}") from e
+        text = self._transport.post(url, body, headers)
 
         try:
-            obj = json.loads(_aes_decrypt(base64.b64decode(resp.text), self._key))
+            obj = json.loads(_aes_decrypt(base64.b64decode(text), self._key))
         except Exception as e:      # noqa: BLE001
             raise SignError(f"解析上报响应失败: {e}") from e
 

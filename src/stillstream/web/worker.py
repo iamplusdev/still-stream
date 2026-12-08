@@ -59,6 +59,7 @@ class Worker:
         self._limiter: RateLimiter | None = None
         self._limiter_key: tuple | None = None
         self._trip_logged = 0.0          # 上一次为哪个闸门打过日志（防刷屏）
+        self._warned_no_tls = False      # 「没装 curl_cffi」只提示一次
         self._budget: TrackBudget | None = None
         self._http: HttpClient | None = None
         self._last = ""
@@ -388,6 +389,21 @@ class Worker:
         self.log(f"[risk] 风控熔断中，还有 {fmt_span(left / 60)}（{when} 起可重试）。"
                  "这段时间不发任何请求，到点自动接着下。")
 
+    def _warn_if_degraded_tls(self) -> None:
+        """没装 curl_cffi 时只提示一次。
+
+        这条很关键却不显眼：界面一切正常，只是每个请求的 TLS 握手都不是
+        浏览器指纹，风控概率比别人高，而日志里看不出来。
+        """
+        if self._warned_no_tls or self._http is None:
+            return
+        if not self._http.tls_fingerprint.startswith("requests"):
+            return
+        self._warned_no_tls = True
+        self.log("[warn] 未安装 curl_cffi：请求用的是 requests 的 TLS 指纹，"
+                 "比浏览器指纹更容易被风控。"
+                 "装 `pip install \"still-stream[tls]\"` 或重建镜像即可恢复。")
+
     def _wait_seconds(self) -> float:
         """自动模式两轮之间等多久。
 
@@ -420,6 +436,7 @@ class Worker:
             if limiter.tripped:
                 return False
             self._http = HttpClient(cfg.impersonate, cfg.timeout)
+            self._warn_if_degraded_tls()
 
             def on_track(row, pos, total):
                 with self._lock:

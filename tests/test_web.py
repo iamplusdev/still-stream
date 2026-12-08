@@ -8,7 +8,6 @@ from __future__ import annotations
 import json
 import re
 import time
-import time
 import threading
 import urllib.error
 import urllib.request
@@ -18,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from stillstream.domain.models import AlbumMeta, AlbumTrack
-from stillstream.ratelimit import RateLimiter
+from stillstream.net import HttpClient
 from stillstream.ratelimit import RateLimiter
 from stillstream.store import Store
 from stillstream.web import api as api_mod
@@ -923,3 +922,16 @@ def test_manual_start_clears_the_gate(tmp_path):
     store = Store(tmp_path / "data" / "tasks.db")
     assert store.risk_trip_until() == 0.0
     store.close()
+
+
+def test_degraded_tls_is_reported_once(tmp_path):
+    """没装 curl_cffi 不是错误，但必须让用户知道指纹降级了——只提示一次。"""
+    worker = Worker(config_path=_config(tmp_path), default_autopilot=False)
+    worker._http = HttpClient("chrome", 10)
+    worker._http._degraded = True          # 模拟没装 curl_cffi
+
+    worker._warn_if_degraded_tls()
+    worker._warn_if_degraded_tls()
+
+    hits = [t for _s, _ts, t in worker._logs if "curl_cffi" in t]
+    assert len(hits) == 1 and "TLS 指纹" in hits[0]

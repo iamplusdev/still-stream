@@ -30,7 +30,7 @@ from pathlib import Path
 from . import __version__, platform
 from .adapters.catalog import fetch_album_meta
 from .adapters.cookies import is_logged_in, load_cookies_from_config
-from .adapters.sign_py import PySignProvider
+from .adapters.sign_py import PySignProvider, report_transport_name
 from .adapters.source_pc import PcSource, ProbeResult
 from .archive import fetch_cover, finalize, probe_audio, save_cover
 from .config import load_config
@@ -979,6 +979,7 @@ def cmd_doctor(args) -> int:
             signer.open()
             value = signer.sign()
             line("签名链路", f"ok，长度 {len(value)}", True)
+            line("签名通道", report_transport_name())
         except Exception as e:       # noqa: BLE001
             line("签名链路", f"{type(e).__name__}: {e}", False)
 

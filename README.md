@@ -328,6 +328,20 @@ Cookie 掉了。重新从浏览器复制一条整串 Cookie（只复制 `1&_toke
 3. **出口 IP**：机房/云主机 IP 段更容易被打标，家用宽带通常宽松得多；
 4. 换过以上任意一项后点一次「开始下载」，会清掉闸门立刻重试。
 
+**日志报「签名不可用 / 设备指纹上报失败」？**
+
+付费集要一次 `xm-sign`，签名靠上报设备指纹到 `hdaa.shuzilm.cn`（第三方反作弊
+端点，不是喜马拉雅接口）。这条链路断了就下不了付费集，`RemoteDisconnected`、
+`Connection aborted` 都是它被掐断的典型症状。程序现在会重试 3 次并复用连接，
+仍然失败时按这个顺序查：
+
+1. **这台机器能不能访问 `hdaa.shuzilm.cn`**：代理、防火墙、DNS 都可能拦；
+   用 `stillstream doctor --sign` 单独复现这一条，最省事；
+2. **有没有装 `curl_cffi`**：`doctor` 里的「签名通道 / 传输指纹」两行会写明。
+   没装时握手是 requests 的指纹，而 UA 是 Chrome，对端最容易直接断连——
+   `pip install "still-stream[tls]"` 或重建镜像即可；
+3. 上面两条都正常还失败，多半是端点改版，把 `doctor --sign` 的完整报错留下来。
+
 **推送配置了却收不到风控消息？**
 
 先看日志里有没有 `[warn] 推送未启用`——`[notify] enabled = true` 和 `url` 两项

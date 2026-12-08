@@ -325,16 +325,19 @@ def run_album(cfg, album_id: str, *,
             log(f"{prefix}  无权限，跳过（不重试）")
             continue
         except SignError as e:
-            # 签名器不可用（设备指纹缺失 / 上报接口变了）是全局问题：
-            # 后面的每一集都会一模一样地失败，继续跑只会把整张专辑刷成
-            # failed 再白等几千次配额间隔。这一集记一次失败就停下本轮。
-            store.mark(row.track_id, "failed", note=f"签名不可用：{e}")
+            # 签名器不可用（设备指纹缺失 / 上报接口变了 / 网络到不了 hdaa）
+            # 是全局问题：后面的每一集都会一模一样地失败，继续跑只会把
+            # 整张专辑刷成 failed 再白等几千次配额间隔。这一集记一次失败
+            # 就停下本轮；完整的「怎么办」只进日志——写进任务备注会把
+            # 列表里那一行撑成好几行。
+            brief = str(e).splitlines()[0]
+            store.mark(row.track_id, "failed", note=f"签名不可用：{brief}")
             report.failed += 1
-            report.failures.append((row.track_id, str(e)))
-            report.stopped = f"签名不可用：{e}"
+            report.failures.append((row.track_id, brief))
+            report.stopped = f"签名不可用：{brief}"
             log(f"\n[stop] 签名不可用：{e}")
             _emit(notify, "risk", f"签名接口不可用：{report.title or album_id}",
-                  str(e), album=report.title, album_id=album_id, level="error")
+                  brief, album=report.title, album_id=album_id, level="error")
             break
         except XmdError as e:
             store.mark(row.track_id, "failed", note=str(e), bump_tries=True)
