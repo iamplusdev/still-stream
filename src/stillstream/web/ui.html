@@ -8,97 +8,83 @@
 <link rel="stylesheet" href="/ui.css">
 </head>
 <body>
-<div class="topbar">
-  <div class="topbar-in">
-    <div class="brand"><b>stillstream</b><small>静流 · 喜马拉雅归档</small></div>
+<!-- 顶栏分两行，整体 sticky：第一行是身份与全局开关，第二行是 Tab。
+     以前 Tab 跟着内容一起滚，任务一多就得先滚回顶部才能换页；现在它们
+     永远在视野内，内容区自己滚（.wrap 是唯一的滚动容器）。 -->
+<header class="topbar">
+  <div class="trow trow-main">
+    <div class="brand"><b>stillstream</b><small>静流</small></div>
     <div class="status" id="status"><span class="dot"></span><span id="statusText">连接中…</span></div>
     <div class="spacer"></div>
-    <div class="actions">
-      <!-- 运行控制不在这儿：挪到「下载队列」的区块头，和队列本身待在一起 -->
+    <div class="runbar">
+      <button class="btn primary sm" id="btnAllStart" title="把队列里所有任务跑起来（暂停的、失败的也接回）">全部开始</button>
+      <button class="btn sm" id="btnAllPause" title="当前这集下完后暂停">全部暂停</button>
+      <button class="btn sm" id="btnAllStop" title="本集开始前退出，不再自动开下一轮">全部停止</button>
       <button class="btn icon ghost" id="btnTheme" title="切换主题" aria-label="切换主题"></button>
     </div>
   </div>
-</div>
-
-<div class="wrap">
-  <div class="tabs" role="tablist">
-    <button class="tab" role="tab" id="tabBtn-jobs" data-tab="jobs"
-            aria-controls="tab-jobs" aria-selected="true">任务</button>
-    <button class="tab" role="tab" id="tabBtn-settings" data-tab="settings"
-            aria-controls="tab-settings" aria-selected="false">设置</button>
-    <button class="tab" role="tab" id="tabBtn-logs" data-tab="logs"
-            aria-controls="tab-logs" aria-selected="false">日志</button>
+  <div class="trow trow-tabs">
+    <nav class="tabs" role="tablist">
+      <button class="tab" role="tab" id="tabBtn-jobs" data-tab="jobs"
+              aria-controls="tab-jobs" aria-selected="true">任务<i class="tab-badge" id="tabCount"></i></button>
+      <button class="tab" role="tab" id="tabBtn-settings" data-tab="settings"
+              aria-controls="tab-settings" aria-selected="false">设置</button>
+      <button class="tab" role="tab" id="tabBtn-logs" data-tab="logs"
+              aria-controls="tab-logs" aria-selected="false">日志</button>
+    </nav>
+    <div class="spacer"></div>
+    <!-- 当前下载内容的迷你播报：原来是一整张大卡，占掉半屏换来得滚两下 -->
+    <div class="ticker" id="ticker" hidden>
+      <span class="ticker-title" id="tickerTitle"></span>
+      <span class="ticker-meta" id="tickerMeta"></span>
+      <span class="ticker-bar"><i id="tickerBar"></i></span>
+    </div>
   </div>
+</header>
 
+<main class="wrap" id="main">
   <!-- ========== 任务 ========== -->
   <section id="tab-jobs" role="tabpanel" aria-labelledby="tabBtn-jobs">
-    <div class="card stats-band">
+    <!-- 四格压成一条：k/v 横排，一行 46px，原来竖排要 90px -->
+    <div class="card stats">
       <div class="stat">
-        <div class="k">队列任务</div>
-        <div class="v" id="sJobs">–</div>
-        <div class="bar"><i id="sJobsBar"></i></div>
+        <span class="k">任务</span><b id="sJobs">–</b>
+        <i class="meter"><u id="sJobsBar"></u></i>
       </div>
       <div class="stat">
-        <div class="k">已完成</div>
-        <div class="v" id="sDone">–<small>集</small></div>
-        <div class="bar ok"><i id="sDoneBar"></i></div>
+        <span class="k">已完成</span><b id="sDone">–</b><small>集</small>
+        <i class="meter ok"><u id="sDoneBar"></u></i>
       </div>
       <div class="stat">
-        <div class="k">待下载</div>
-        <div class="v" id="sLeft">–<small>集</small></div>
-        <div class="bar warn"><i id="sLeftBar"></i></div>
+        <span class="k">待下载</span><b id="sLeft">–</b><small>集</small>
+        <i class="meter warn"><u id="sLeftBar"></u></i>
       </div>
       <div class="stat">
-        <div class="k">本小时配额</div>
-        <div class="v" id="sQuota">–<small>集</small></div>
-        <div class="bar"><i id="sQuotaBar"></i></div>
+        <span class="k">本小时</span><b id="sQuota">–</b><small id="sQuotaCap"></small>
+        <i class="meter"><u id="sQuotaBar"></u></i>
       </div>
     </div>
 
-    <div class="card now" id="now">
-      <div class="now-top">
-        <div class="now-title" id="nowTitle">正在下载</div>
-        <div class="now-sub" id="nowSub"></div>
-      </div>
-      <div class="bar"><i id="nowBar"></i></div>
-      <div class="now-meta">
-        <span id="nowTrack"></span>
-        <span id="nowCount"></span>
-      </div>
+    <div class="queuehead">
+      <h2>下载队列 <span class="count-badge" id="queueCount"></span></h2>
+      <span class="qhint" id="queueHint"></span>
+      <div class="spacer"></div>
+      <label class="inline-num" for="runLimit" title="整轮运行总共下这么多集就停，跨专辑共享；留空或 0 = 不限">
+        本次最多 <input type="number" id="runLimit" min="0" step="10" placeholder="不限"> 集
+      </label>
+      <button class="btn sm" id="btnToggleAdd" aria-expanded="false">＋ 新增专辑</button>
     </div>
 
-    <section class="block">
-      <div class="block-hd">
-        <div class="head">
-          <h2>新增专辑</h2>
-          <p class="sub">粘贴链接或 ID 先识别，看清集数和下载耗时再决定加不加；可一次粘多个</p>
-        </div>
-      </div>
+    <!-- 新增专辑默认收起：识别是低频动作，不该常驻占掉首屏 -->
+    <div class="addwrap" id="addWrap" hidden>
       <div class="card add">
-        <input type="text" id="albumInput" placeholder="例如 33476331 或 https://www.ximalaya.com/album/33476331">
+        <input type="text" id="albumInput" placeholder="粘贴专辑 ID 或链接，可一次粘多个">
         <button class="btn primary" id="btnProbe">识别专辑</button>
       </div>
       <div class="probes" id="probes"></div>
-    </section>
+    </div>
 
-    <section class="block">
-      <div class="block-hd">
-        <div class="head">
-          <h2>下载队列 <span class="count-badge" id="queueCount"></span></h2>
-          <p class="sub" id="queueHint"></p>
-        </div>
-        <div class="spacer"></div>
-        <div class="queue-ctl">
-          <label class="inline-num" for="runLimit" title="整轮运行总共下这么多集就停，跨专辑共享；留空或 0 = 不限">
-            本次最多 <input type="number" id="runLimit" min="0" step="10" placeholder="不限"> 集
-          </label>
-          <button class="btn primary" id="btnStart">开始下载</button>
-          <button class="btn" id="btnPause">暂停</button>
-          <button class="btn" id="btnStop">停止</button>
-        </div>
-      </div>
-      <div class="jobs" id="jobs"><div class="card empty"><b>还没有任务</b>先在上面识别一个专辑，点「加入队列」</div></div>
-    </section>
+    <div class="jobs" id="jobs"><div class="card empty"><b>还没有任务</b>点右上「＋ 新增专辑」把第一张加进来</div></div>
   </section>
 
   <!-- ========== 设置 ========== -->
@@ -365,9 +351,9 @@
       <label class="switch"><input type="checkbox" id="autoScroll" checked><span style="font-size:12.5px;color:var(--text-3)">自动滚动</span></label>
       <button class="btn sm ghost" id="btnClearLog">清屏</button>
     </div>
-    <div class="logbox" id="logbox"><div class="logempty">还没有日志。在「下载队列」里点「开始下载」后，这里会实时滚动。</div></div>
+    <div class="logbox" id="logbox"><div class="logempty">还没有日志。点上方「全部开始」后，这里会实时滚动。</div></div>
   </section>
-</div>
+</main>
 
 <div id="toast"></div>
 <div id="modalRoot"></div>

@@ -124,62 +124,6 @@ def test_audit_survives_broken_json(tmp_path):
 
 
 # ---- 采集回来的指纹体检（doctor「设备指纹」那一行） ----
-def _snapshot() -> dict:
-    return {
-        "HW5": "t6pfoml9679z52kqw93uqu75eflqdg1bykhl",
-        "GJ2": "31b33ada-785b-efc7-cbad-c985880ba125-fcs011",
-        "HK3": {"iI1": 1},
-        "acd": "D2t6yNNzRqtSbN4GtZw4eGLn8tfc0Y1EYzqzMOCd9GiGMX17",
-        "adi": "070BF8:016D89:6BDE99:1600",
-        "acd": "D2t6yNNzRqtSbN4GtZw4eGLn8tfc0Y1EYzqzMOCd9GiGMX17",
-        "adi": "070BF8:016D89:6BDE99:1600",
-        "ew1": {"Wg7": "Mozilla",
-                "yV2": "5.0 (Windows NT 10.0; Win64; x64) Chrome/143.0.0.0"},
-    }
-
-
-def _save(tmp_path, data) -> Path:
-    p = tmp_path / "device-info.json"
-    p.write_text(__import__("json").dumps(data, ensure_ascii=False), encoding="utf-8")
-    return p
-
-
-def test_audit_accepts_a_real_browser_snapshot(tmp_path):
-    from stillstream.cli import _audit_device_info
-
-    msg, ok = _audit_device_info(_save(tmp_path, _snapshot()))
-    assert ok and "6 字段" in msg
-
-
-def test_audit_flags_headless_ua(tmp_path):
-    """无头浏览器采的指纹「看起来成功」，跑起来每集都被风控打回来。"""
-    from stillstream.cli import _audit_device_info
-
-    data = _snapshot()
-    data["ew1"]["yV2"] = "5.0 (Windows NT 10.0) HeadlessChrome/158.0.0.0"
-    msg, ok = _audit_device_info(_save(tmp_path, data))
-    assert not ok and "无头" in msg
-
-
-def test_audit_flags_missing_identity_fields(tmp_path):
-    """粘贴被截断：JSON 还是合法的，只是少一半字段。"""
-    from stillstream.cli import _audit_device_info
-
-    data = _snapshot()
-    data.pop("GJ2")
-    msg, ok = _audit_device_info(_save(tmp_path, data))
-    assert not ok and "GJ2" in msg
-
-
-def test_audit_survives_broken_json(tmp_path):
-    from stillstream.cli import _audit_device_info
-
-    p = tmp_path / "device-info.json"
-    p.write_text("{not json", encoding="utf-8")
-    msg, ok = _audit_device_info(p)
-    assert not ok and "JSON" in msg
-
-
 def test_audit_flags_empty_canvas_fingerprint(tmp_path):
     """只等到身份齐就导出：acd/adi 是空的，比不换还糟（真实浏览器不会交白卷）。"""
     from stillstream.cli import _audit_device_info
@@ -191,12 +135,34 @@ def test_audit_flags_empty_canvas_fingerprint(tmp_path):
     assert not ok and "canvas" in msg
 
 
-def test_audit_flags_empty_canvas_fingerprint(tmp_path):
-    """只等到身份齐就导出：acd/adi 是空的，比不换还糟（真实浏览器不会交白卷）。"""
-    from stillstream.cli import _audit_device_info
+def test_pc_device_uuid_is_stable_across_restarts(tmp_path):
+    """补出来的设备号必须跨重启不变。
 
-    data = _snapshot()
-    data["acd"] = None
-    data["adi"] = None
-    msg, ok = _audit_device_info(_save(tmp_path, data))
-    assert not ok and "canvas" in msg
+    早先每次启动都 uuid4()，容器重启一次就等于换了台机器，而登录票据还挂在
+    上一个身份上——服务端看到「同一个 token 忽然换设备」，更容易被风控盯上。
+    """
+    from stillstream.adapters.cookies import ensure_pc_device_cookies
+
+    first = ensure_pc_device_cookies([{"name": "1&_token", "value": "t"}],
+                                     data_dir=tmp_path)
+    stored = (tmp_path / "device-id").read_text(encoding="utf-8").strip()   # 必须落盘
+    assert len(stored) == 36
+
+    again = ensure_pc_device_cookies([{"name": "1&_token", "value": "t"}],
+                                     data_dir=tmp_path)
+    assert first == again
+    device = [c for c in first if c["name"] == "1&_device"][0]["value"]
+    assert stored in device                      # win32&<uuid>&4.0.14
+
+    other = ensure_pc_device_cookies([], data_dir=tmp_path / "other")
+    assert other[0]["value"] != first[0]["value"]
+
+
+def test_pc_device_uuid_survives_broken_file(tmp_path):
+    """文件坏了不能让下载起不来，退回「生成一个」。"""
+    from stillstream.adapters.cookies import ensure_pc_device_cookies
+
+    (tmp_path / "device-id").write_text("垃圾内容", encoding="utf-8")
+    out = ensure_pc_device_cookies([], data_dir=tmp_path)
+    assert len(out[0]["value"]) == 36
+

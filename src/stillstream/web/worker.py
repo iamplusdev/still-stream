@@ -93,6 +93,11 @@ class Worker:
     def running(self) -> bool:
         return bool(self._thread and self._thread.is_alive())
 
+    @property
+    def paused(self) -> bool:
+        """线程还活着但停在暂停分支。单任务「开始」要据此判断是不是「忙」。"""
+        return self._paused
+
     def status(self) -> dict:
         with self._lock:
             limiter = self._limiter
@@ -116,10 +121,14 @@ class Worker:
     # ---- 控制 ----
     def start(self, album_id: str | None = None, limit: int | None = None,
               *, autopilot: bool | None = None,
-              reset_risk: bool = False) -> tuple[bool, str]:
+              reset_risk: bool = False,
+              resume_others: bool = True) -> tuple[bool, str]:
         """`reset_risk` 只给手动点「开始」用：清掉风控闸门。
 
         自动调度重开时不能清——那等于把退避机制关掉。
+
+        `resume_others=False` 是「只开始这一个任务」：别的暂停/失败任务
+        保持原样。默认的「全部开始」才把它们一起接回来。
         """
         if self.running:
             if not self._paused:
@@ -127,10 +136,10 @@ class Worker:
             # 自动模式（容器）下线程还活着，只是停在暂停分支：唤醒它继续
             self._paused = False
             self._wake.set()
-            stale, resumed, retried, fixed = self._prepare_queue()
+            stale, resumed, retried, fixed = self._prepare_queue(resume_others)
             self.log("[pause] 已继续。")
             return True, _with_extra("已继续", stale, resumed, retried, fixed)
-        stale, resumed, retried, fixed = self._prepare_queue()
+        stale, resumed, retried, fixed = self._prepare_queue(resume_others)
         # 队列是空的就别起线程：起了也是 0.2 秒后自己结束，
         # 界面上看起来就是「点了开始什么也没发生」。
         if not album_id and not self._has_pending():
@@ -166,17 +175,21 @@ class Worker:
         base = ("开始下载队列" if not album_id else f"开始下载 {album_id}")
         return True, _with_extra(base, stale, resumed, retried, fixed)
 
-    def _prepare_queue(self) -> tuple[int, int, int, int]:
+    def _prepare_queue(self, resume_others: bool = True
+                       ) -> tuple[int, int, int, int]:
         """启动前把队列整理到能跑的状态，返回 (接回孤儿, 恢复暂停, 重试失败, 修复风控误伤)。
 
         具体怎么整理在 `pipeline.heal_jobs`，这里只是选策略：网页的「开始
         下载」＝「把队列跑起来」，所以 running / paused / failed 三者都接回。
+        单任务「开始」只接孤儿（`resume_others=False`）——点一张专辑的
+        「开始」不该把用户特意暂停的其它任务一起放出来。
         （命令行那边有独立的 `stillstream resume`，所以只接孤儿。）
         """
         try:
             cfg = load_config(self.config_path)
             with Store(cfg.data_dir / "tasks.db") as store:
-                healed = heal_jobs(store, resume_paused=True, retry_failed=True,
+                healed = heal_jobs(store, resume_paused=resume_others,
+                                   retry_failed=resume_others,
                                    max_tries=MAX_TRIES)
         except Exception as e:      # noqa: BLE001 - 整理失败不该拦住启动
             self.log(f"[warn] 整理队列失败：{e}")
@@ -261,6 +274,11 @@ class Worker:
         finally:
             if own and store is not None:
                 store.close()
+
+    def current_album(self) -> str:
+        """正在处理哪张专辑（没进到某张之前是空串）。给单任务暂停判断用。"""
+        with self._lock:
+            return self._album_id or ""
 
     def pause(self) -> tuple[bool, str]:
         """软暂停：当前这集下完后停，并把在跑的任务标成 paused。

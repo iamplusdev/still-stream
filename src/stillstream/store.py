@@ -311,6 +311,22 @@ class Store:
         sql += " ORDER BY j.order_no"
         return [dict(r) for r in self._conn.execute(sql, args)]
 
+    def move_job_front(self, album_id: str) -> bool:
+        """把任务挪到队首：单任务「开始」在别人正跑时用它插队。
+
+        不改状态，只动 `order_no`。用 MIN-1 而不是重排全表——重排要写
+        每一行、还要处理并发，而顺序只需要「比所有都小」。
+        """
+        row = self._conn.execute(
+            "SELECT MIN(order_no) AS m FROM job WHERE album_id<>?",
+            (album_id,)).fetchone()
+        front = (row["m"] if row and row["m"] is not None else 0) - 1
+        cur = self._conn.execute(
+            "UPDATE job SET order_no=?, updated_at=? WHERE album_id=?",
+            (front, time.time(), album_id))
+        self._conn.commit()
+        return cur.rowcount > 0
+
     def next_job(self, states: tuple[str, ...] = ("pending",),
                  exclude: set[str] | None = None) -> dict | None:
         """按入队顺序取下一个任务；`exclude` 里的专辑本次跳过。

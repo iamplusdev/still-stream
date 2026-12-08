@@ -136,6 +136,8 @@ class Api:
                 return self.set_paused(parts[0], True)
             if len(parts) == 2 and parts[1] == "resume":
                 return self.set_paused(parts[0], False)
+            if len(parts) == 2 and parts[1] == "start":
+                return self.start_job(parts[0])
             if len(parts) == 2 and parts[1] == "retry":
                 return self.retry_job(parts[0])
             if len(parts) == 1:
@@ -381,6 +383,13 @@ class Api:
             self.worker.log(f"[warn] 自动开始失败：{e}")
 
     def set_paused(self, album_id: str, paused: bool) -> tuple[int, object]:
+        """单任务暂停/继续。
+
+        暂停正在跑的那张时，必须顺带把下载线程也停住——线程是单条，
+        「只暂停这一个」在实现上就是整体暂停；只改库里的状态，用户会看到
+        状态写着「已暂停」而日志还在往下滚，那是最让人不信任的一种不一致。
+        暂停别的任务则只改状态，线程跑到它时会跳过（`next_job` 只捡 pending）。
+        """
         store = self.store()
         try:
             job = store.job(album_id)
@@ -392,8 +401,41 @@ class Api:
                 store.set_job_state(album_id, "pending", note="")
         finally:
             store.close()
+        if paused and self.worker.current_album() == album_id:
+            self.worker.pause()
+            return 200, {"ok": True, "album_id": album_id,
+                         "message": "本集结束后暂停"}
         return 200, {"ok": True, "album_id": album_id,
                      "message": "已暂停" if paused else "已恢复"}
+
+    def start_job(self, album_id: str) -> tuple[int, object]:
+        """单任务「开始」：只启动这一张，不动别的任务。
+
+        线程空闲就只跑这一张（`resume_others=False`，暂停中的别的任务保持
+        暂停）；线程正忙就把这张挪到队首，当前这张跑完就轮到它。
+        """
+        store = self.store()
+        try:
+            job = store.job(album_id)
+            if not job:
+                return 404, {"error": f"{album_id} 不在队列里"}
+            if job["state"] == "done":
+                return 409, {"error": "这张已经下完了"}
+            if job["state"] == "failed":
+                store.requeue(album_id, reset_tries=True)
+            if job["state"] in ("paused", "failed"):
+                store.set_job_state(album_id, "pending", note="")
+            busy = self.worker.running and not self.worker.paused
+            if busy and self.worker.current_album() != album_id:
+                store.move_job_front(album_id)
+                return 200, {"ok": True, "album_id": album_id,
+                             "message": "当前这张下完后开始它"}
+        finally:
+            store.close()
+        ok, message = self.worker.start(album_id, None, reset_risk=True,
+                                        resume_others=False)
+        return (200 if ok else 409), {"ok": ok, "album_id": album_id,
+                                      "message": message}
 
     def retry_job(self, album_id: str) -> tuple[int, object]:
         """把失败任务重新排队：失败的章节清零重试次数后放回 pending。

@@ -886,44 +886,6 @@ def test_manual_start_clears_the_gate(tmp_path):
     store.close()
 
 
-def test_worker_skips_rounds_while_risk_gate_is_closed(tmp_path):
-    """闸门落着时连 HttpClient 都不建：这一轮一个请求都不发。"""
-    cfg = _config(tmp_path)
-    worker = Worker(config_path=cfg, default_autopilot=False)
-    store = Store(tmp_path / "data" / "tasks.db")
-    store.add_job("4001", title="被风控的")
-    store.set_risk_trip_until(time.time() + 3600)
-    store.close()
-
-    assert worker._run_once(None, None) is False
-    assert worker._trip_left() > 0
-    # 闸门期内别一睡四小时：最多 15 分钟醒一次，设置改动能较快生效
-    assert worker._wait_seconds() <= 900
-    store = Store(tmp_path / "data" / "tasks.db")
-    assert store.job_state("4001") == "pending"       # 任务没被碰
-    store.close()
-
-
-def test_manual_start_clears_the_gate(tmp_path):
-    """换了 Cookie 点「开始」：内存和任务库两处都要清，否则下一轮又接回来。"""
-    cfg = _config(tmp_path)
-    worker = Worker(config_path=cfg, default_autopilot=False)
-    store = Store(tmp_path / "data" / "tasks.db")
-    store.set_risk_trip_until(time.time() + 3600)
-    store.close()
-
-    worker._limiter = RateLimiter(per_hour=100, gap=(1.0, 1.0))
-    worker._limiter.restore_trip(time.time() + 3600)
-    assert worker._limiter.tripped
-
-    worker._clear_risk_gate()
-
-    assert not worker._limiter.tripped
-    store = Store(tmp_path / "data" / "tasks.db")
-    assert store.risk_trip_until() == 0.0
-    store.close()
-
-
 def test_degraded_tls_is_reported_once(tmp_path):
     """没装 curl_cffi 不是错误，但必须让用户知道指纹降级了——只提示一次。"""
     worker = Worker(config_path=_config(tmp_path), default_autopilot=False)
@@ -935,3 +897,98 @@ def test_degraded_tls_is_reported_once(tmp_path):
 
     hits = [t for _s, _ts, t in worker._logs if "curl_cffi" in t]
     assert len(hits) == 1 and "TLS 指纹" in hits[0]
+
+
+# ---------------- 单任务控制（每个任务自己一个「开始」） ----------------
+
+def _fake_start(record):
+    def start(album_id=None, limit=None, *, autopilot=None,
+              reset_risk=False, resume_others=True):
+        record.update(album_id=album_id, reset_risk=reset_risk,
+                      resume_others=resume_others)
+        return True, "已开始"
+    return start
+
+
+def test_start_single_job_only_resumes_that_one(server, monkeypatch):
+    """单任务「开始」不能把别的暂停任务一起接回来——那是「全部开始」的语义。"""
+    client, tmp_path, _cfg, api = server
+    store = Store(tmp_path / "data" / "tasks.db")
+    store.set_job_state("1001", "paused", note="用户暂停")
+    store.close()
+
+    record: dict = {}
+    monkeypatch.setattr(api.worker, "start", _fake_start(record))
+    status, body = client.request("POST", "/api/jobs/1001/start")
+    assert status == 200, body
+    assert record["album_id"] == "1001"
+    assert record["resume_others"] is False
+    # 手动点开始才清风控闸门；自动调度不能清
+    assert record["reset_risk"] is True
+
+    store = Store(tmp_path / "data" / "tasks.db")
+    assert store.job("1001")["state"] == "pending"
+    store.close()
+
+
+def test_start_single_job_rejects_done_and_missing(server, monkeypatch):
+    client, tmp_path, _cfg, api = server
+    monkeypatch.setattr(api.worker, "start", _fake_start({}))
+    store = Store(tmp_path / "data" / "tasks.db")
+    store.set_job_state("1001", "done")
+    store.close()
+
+    status, body = client.request("POST", "/api/jobs/1001/start")
+    assert status == 409
+    assert "下完" in body["error"]
+
+    status, body = client.request("POST", "/api/jobs/9999/start")
+    assert status == 404
+
+
+def test_start_single_job_jumps_queue_when_busy(server, monkeypatch):
+    """线程正忙：不打断当前这张，只把它挪到队首。"""
+    client, tmp_path, _cfg, api = server
+    store = Store(tmp_path / "data" / "tasks.db")
+    store.add_job("2002", title="沙丘")
+    store.close()
+
+    class Alive:
+        def is_alive(self):
+            return True
+
+    monkeypatch.setattr(api.worker, "_thread", Alive())
+    monkeypatch.setattr(api.worker, "_paused", False)
+    monkeypatch.setattr(api.worker, "_album_id", "1001")
+    started = []
+    monkeypatch.setattr(api.worker, "start",
+                        lambda *a, **k: started.append(a) or (True, "x"))
+
+    status, body = client.request("POST", "/api/jobs/2002/start")
+    assert status == 200, body
+    assert "下完后开始" in body["message"]
+    assert started == []            # 不该重启线程
+
+    store = Store(tmp_path / "data" / "tasks.db")
+    assert [j["album_id"] for j in store.jobs()][0] == "2002"
+    store.close()
+
+
+def test_ui_has_per_job_and_global_controls(server):
+    """顶栏要能全局控制，每张卡要能单独控制——两边都得有。"""
+    client, *_ = server
+    text = (Path(__file__).parent.parent / "src" / "stillstream" / "web" / "ui.html").read_text(
+        encoding="utf-8")
+    for node in ("btnAllStart", "btnAllPause", "btnAllStop", "tabBtn-jobs",
+                 "tabBtn-settings", "tabBtn-logs"):
+        assert node in text
+    js = (Path(__file__).parent.parent / "src" / "stillstream" / "web" / "ui" / "jobs.js").read_text(
+        encoding="utf-8")
+    # 每张卡的操作按钮由 actionButtons 生成，走 /api/jobs/<id>/<动作>
+    assert "function actionButtons" in js
+    assert "/api/jobs/${id}/${action}" in js
+    for action in ('"start"', '"pause"', '"retry"'):
+        assert action in js
+
+
+# ---------------- 单任务控制（每个任务自己一个「开始」） ----------------

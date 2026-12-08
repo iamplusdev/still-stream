@@ -20,37 +20,38 @@ export function renderState(s) {
 
   if (!w.running) {
     setStatus("", "空闲");
-    $("#btnStart").disabled = false;
-    $("#btnPause").disabled = true;
-    $("#btnStop").disabled = true;
+    $("#btnAllStart").disabled = false;
+    $("#btnAllPause").disabled = true;
+    $("#btnAllStop").disabled = true;
   } else if (w.paused) {
     setStatus("paused", "已暂停");
-    $("#btnStart").disabled = true;
-    $("#btnPause").disabled = true;
-    $("#btnStop").disabled = false;
+    $("#btnAllStart").disabled = false;
+    $("#btnAllPause").disabled = true;
+    $("#btnAllStop").disabled = false;
   } else if (tripped) {
     setStatus("risk", "风控停手");
-    $("#btnStart").disabled = true;
-    $("#btnPause").disabled = true;
-    $("#btnStop").disabled = false;
+    $("#btnAllStart").disabled = false;
+    $("#btnAllPause").disabled = true;
+    $("#btnAllStop").disabled = false;
   } else if (w.current && w.current.track_title) {
     setStatus("running", "下载中");
-    $("#btnStart").disabled = true;
-    $("#btnPause").disabled = false;
-    $("#btnStop").disabled = false;
+    $("#btnAllStart").disabled = true;
+    $("#btnAllPause").disabled = false;
+    $("#btnAllStop").disabled = false;
   } else {
     setStatus("running", "运行中");
-    $("#btnStart").disabled = true;
-    $("#btnPause").disabled = false;
-    $("#btnStop").disabled = false;
+    $("#btnAllStart").disabled = true;
+    $("#btnAllPause").disabled = false;
+    $("#btnAllStop").disabled = false;
   }
 
   $("#sJobs").textContent = q.jobs ?? "–";
-  $("#sDone").innerHTML = (q.done ?? "–") + "<small>集</small>";
-  $("#sLeft").innerHTML = (q.pending ?? "–") + "<small>集</small>";
+  $("#sDone").textContent = q.done ?? "–";
+  $("#sLeft").textContent = q.pending ?? "–";
   const used = quota.served ?? 0;
   const cap = quota.per_hour ?? ((s.settings_brief && s.settings_brief.per_hour) || 300);
-  $("#sQuota").innerHTML = used + "<small>/ " + cap + " 集</small>";
+  $("#sQuota").textContent = used;
+  $("#sQuotaCap").textContent = " / " + cap;
 
   const donePct = q.total ? Math.min(100, (q.done / q.total) * 100) : 0;
   const leftPct = q.total ? Math.min(100, (q.pending / q.total) * 100) : 0;
@@ -76,19 +77,20 @@ export function renderState(s) {
   }
   $("#queueHint").textContent = hintParts.join(" · ");
 
-  // 正在下载
-  const now = $("#now");
+  // 顶栏的迷你播报：原来那张「正在下载」大卡占掉半屏，信息量其实就这一行
+  const tick = $("#ticker");
   if (w.running && w.current && w.current.track_title) {
     const c = w.current;
-    now.classList.add("on");
-    $("#nowTitle").textContent = c.album_title || c.album_id || "正在下载";
-    $("#nowSub").textContent = c.album_id ? "#" + c.album_id : "";
-    const pct = c.total ? Math.min(100, (c.pos / c.total) * 100) : 0;
-    $("#nowBar").style.width = pct + "%";
-    $("#nowTrack").textContent = `第 ${c.index} 集 · ${c.track_title}`;
-    $("#nowCount").textContent = c.total ? `本次 ${c.pos} / ${c.total} 集` : "";
+    tick.hidden = false;
+    $("#tickerTitle").textContent = c.album_title || c.album_id || "正在下载";
+    $("#tickerTitle").title = `${c.album_title || ""} · 第 ${c.index} 集 ${c.track_title || ""}`;
+    $("#tickerMeta").textContent = c.total
+      ? `第 ${c.index} 集 · ${c.pos}/${c.total}`
+      : `第 ${c.index} 集`;
+    $("#tickerBar").style.width =
+      (c.total ? Math.min(100, (c.pos / c.total) * 100) : 0) + "%";
   } else {
-    now.classList.remove("on");
+    tick.hidden = true;
   }
 }
 
@@ -98,79 +100,75 @@ export function renderState(s) {
    节点，之后只改文字/宽度/状态标签，状态没变连按钮都不动。 */
 const jobNodes = new Map();      // album_id → { card, refs, state }
 
+/* 每张任务自己的按钮。语义刻意和网盘一致：
+   - 能跑就显示「开始」（待下 / 已暂停 / 中途断了 / 失败重试前）
+   - 正在跑就显示「暂停」，且在跑的那张点暂停＝整体暂停（线程只有一条）
+   - 「删除」永远在最后，破坏性操作用红色并且要二次确认 */
 function actionButtons(job) {
   const wrap = el("div", "job-side");
-  if (job.interrupted) {
-    // 「下载中」但线程其实停了（进程被杀 / 容器重启）：给的是「继续」，
-    // 不是「暂停」——对着一个没在跑的任务点暂停只会让人更糊涂。
-    const b = el("button", "btn sm", "继续");
-    b.onclick = () => jobAction(job.album_id, "resume");
+  const mk = (text, cls, fn) => {
+    const b = el("button", "btn sm" + (cls ? " " + cls : ""), text);
+    b.onclick = fn;
     wrap.appendChild(b);
-  } else if (job.state === "paused") {
-    const b = el("button", "btn sm", "继续");
-    b.onclick = () => jobAction(job.album_id, "resume");
-    wrap.appendChild(b);
-  } else if (job.state === "failed") {
+    return b;
+  };
+  if (job.state === "failed") {
     // 失败任务必须先把 failed 的章节重排回 pending，只改任务状态是跑不动的
-    const b = el("button", "btn sm", "重试");
-    b.onclick = () => jobAction(job.album_id, "retry");
-    wrap.appendChild(b);
-  } else if (job.state === "pending" || job.state === "running") {
-    const b = el("button", "btn sm", "暂停");
-    b.onclick = () => jobAction(job.album_id, "pause");
-    wrap.appendChild(b);
+    mk("重试", "", () => jobAction(job.album_id, "retry"));
+  } else if (job.interrupted || job.state === "paused") {
+    // 「下载中」但线程其实停了（进程被杀 / 容器重启）：给的是「开始」，
+    // 不是「暂停」——对着一个没在跑的任务点暂停只会让人更糊涂。
+    mk("开始", "primary", () => jobAction(job.album_id, "start"));
+  } else if (job.state === "running") {
+    mk("暂停", "", () => jobAction(job.album_id, "pause"));
+  } else if (job.state === "pending") {
+    mk("开始", "", () => jobAction(job.album_id, "start"));
   }
-  const del = el("button", "btn sm danger", "删除");
-  del.onclick = () => confirmRemove(job);
-  wrap.appendChild(del);
+  mk("删除", "danger", () => confirmRemove(job));
   return wrap;
 }
 
 function buildJob(job) {
   const card = el("div", "card job");
-  const left = el("div");
   const head = el("div", "job-head");
   const title = el("span", "job-title", job.title || "（未命名）");
+  const id = el("span", "job-id", "#" + job.album_id);
+  const chip = el("span", "chip " + (job.state || "pending"), job.label || "");
   head.appendChild(title);
-  head.appendChild(el("span", "job-id", "#" + job.album_id));
-  left.appendChild(head);
+  head.appendChild(id);
+  head.appendChild(chip);
 
-  const note = el("div", "job-note");
-  left.appendChild(note);
-
+  // 右侧一格装操作；进度条与数字挤在同一行，整张卡只有两行高
+  const side = el("div", "job-side");
   const prog = el("div", "job-progress");
-  const row = el("div", "row");
-  const countText = el("span");
-  const etaText = el("span");
-  row.appendChild(countText);
-  row.appendChild(etaText);
-  prog.appendChild(row);
   const bar = el("div", "bar");
   const fill = el("i");
   bar.appendChild(fill);
+  const row = el("div", "row");
+  const countText = el("span");
+  const etaText = el("span");
+  const note = el("span", "job-note");
+  row.appendChild(countText);
+  row.appendChild(etaText);
+  row.appendChild(note);
   prog.appendChild(bar);
+  prog.appendChild(row);
 
-  // 右侧一格装「状态标签 + 操作」，别分两列，窄屏才不会挤成一团
-  const side = el("div", "job-side");
-  card.appendChild(left);
+  card.appendChild(head);
   card.appendChild(side);
-  // 进度条直接挂在卡片上（不在左列里）：`.job` 是 1fr/auto 两列，右侧
-  // 按钮组宽度一变左列就跟着变，条子的右端会在每张卡之间错开几个像素。
-  // 让它跨两列，四张卡的条就永远等长。
   card.appendChild(prog);
 
-  return { card, refs: { title, note, countText, etaText, bar, fill, side }, state: "" };
+  return { card, refs: { title, id, chip, countText, etaText, note, bar, fill, side },
+           state: "" };
 }
 
 function updateJob(node, job) {
   const { refs } = node;
   refs.title.textContent = job.title || "（未命名）";
-  const note = job.note || "";
-  refs.note.textContent = note;
-  refs.note.style.display = note ? "" : "none";
+  refs.id.textContent = "#" + job.album_id;
 
-  refs.countText.textContent = job.track_count
-    ? `${job.done_count} / ${job.track_count} 集`
+  refs.countText.innerHTML = job.track_count
+    ? `<b>${job.done_count}</b> / ${job.track_count} 集`
     : "未同步章节";
   // 下完的任务「预计剩余」已经没有意义，那块位置改成说清什么时候下完的
   if (job.state === "done" && job.finished_at) {
@@ -178,10 +176,17 @@ function updateJob(node, job) {
   } else {
     refs.etaText.textContent = job.eta_hours ? "约 " + fmtHours(job.eta_hours) : "";
   }
+  // 备注并进同一行：以前它单独占一行，卡片一多就全是空白
+  refs.note.textContent = job.note ? "· " + job.note : "";
+  refs.note.title = job.note || "";
   refs.fill.style.width = (job.percent || 0) + "%";
   refs.bar.className = "bar" + (job.state === "done" ? " ok" : "");
 
-  // 状态没变就别重建右侧：按钮只在「暂停/继续/重试」之间切。
+  const chipCls = "chip " + (job.interrupted ? "interrupted" : job.state);
+  refs.chip.className = chipCls;
+  refs.chip.textContent = job.label || "";
+
+  // 状态没变就别重建右侧：按钮只在「开始/暂停/重试」之间切。
   // 键里带上 interrupted——同样是 running，「真在下」和「已中断」要换按钮。
   const chipKey = (job.interrupted ? "interrupted:" : "") + job.state;
   if (node.state !== chipKey) {
@@ -189,15 +194,6 @@ function updateJob(node, job) {
     refs.side.innerHTML = "";
     const side = actionButtons(job);
     while (side.firstChild) refs.side.appendChild(side.firstChild);
-    const chip = el("span", "chip " + (job.interrupted ? "interrupted" : job.state),
-                    job.label);
-    refs.side.prepend(chip);
-  } else {
-    const chip = refs.side.firstChild;
-    if (chip) {
-      chip.className = "chip " + (job.interrupted ? "interrupted" : job.state);
-      chip.textContent = job.label;
-    }
   }
 }
 
@@ -205,13 +201,17 @@ export function renderJobs(list) {
   store.jobs = list;
   const box = $("#jobs");
   $("#queueCount").textContent = list.length ? String(list.length) : "";
+  // Tab 上的数量徽标：不切回任务页也知道队列里还有多少张
+  const badge = $("#tabCount");
+  badge.textContent = String(list.length || "");
+  badge.classList.toggle("on", list.length > 0);
 
   if (!list.length) {
     jobNodes.clear();
     box.innerHTML = "";
     const empty = el("div", "card empty");
     empty.appendChild(el("b", "", "还没有任务"));
-    empty.appendChild(document.createTextNode("先在上面识别一个专辑，点「加入队列」"));
+    empty.appendChild(document.createTextNode("点右上「＋ 新增专辑」把第一张加进来"));
     box.appendChild(empty);
     return;
   }
@@ -474,9 +474,9 @@ async function probeAlbums() {
   }
 }
 
-/* ---------------- 运行控制 ---------------- */
+/* ---------------- 运行控制（全在顶栏，不用滚到队列头） ---------------- */
 function bindRunControls() {
-  $("#btnStart").onclick = async () => {
+  $("#btnAllStart").onclick = async () => {
     try {
       const limit = parseInt($("#runLimit").value, 10) || null;
       const r = await api("/api/run", { method: "POST", body: { limit } });
@@ -484,19 +484,29 @@ function bindRunControls() {
       setTimeout(() => reload(), 600);
     } catch (e) { toast(e.message, "err"); }
   };
-  $("#btnPause").onclick = async () => {
+  $("#btnAllPause").onclick = async () => {
     try {
       const r = await api("/api/pause", { method: "POST" });
       toast(r.message || "已暂停");
       setTimeout(() => reload(), 600);
     } catch (e) { toast(e.message, "err"); }
   };
-  $("#btnStop").onclick = async () => {
+  $("#btnAllStop").onclick = async () => {
     try {
       const r = await api("/api/stop", { method: "POST" });
       toast(r.message || "正在停止");
       setTimeout(() => reload(), 800);
     } catch (e) { toast(e.message, "err"); }
+  };
+  // 「新增专辑」默认收起：识别是低频动作，不该常驻占掉首屏
+  const toggle = $("#btnToggleAdd");
+  toggle.onclick = () => {
+    const wrap = $("#addWrap");
+    const open = wrap.hidden;
+    wrap.hidden = !open;
+    toggle.setAttribute("aria-expanded", String(open));
+    toggle.textContent = open ? "收起" : "＋ 新增专辑";
+    if (open) $("#albumInput").focus();
   };
 }
 
