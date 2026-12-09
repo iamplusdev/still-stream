@@ -78,12 +78,25 @@ jobs:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
-          set -euo pipefail
-          python docker/hub-push.py || {
-            echo "::error::Hub 仓库页没同步成功。README 已经合入 main，镜像与官网不受影响；" \
-                 "网络或令牌问题排除后重跑本 workflow，或在本地跑 python docker/hub-push.py"
-            exit 1
-          }
+          set -o pipefail
+          python docker/hub-push.py 2>&1 | tee "$RUNNER_TEMP/hub.log"
+
+      # 日志接口要 admin 才能读（公开仓库也一样：403）。把最后几行变成注解，
+      # 出问题的人（和排查的人）在 Actions 页面上就能看到真实报错，不必去求日志权限。
+      - name: 失败时把原因变成注解
+        if: failure() && steps.creds.outputs.ready == 'true'
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+
+          log = Path(os.environ["RUNNER_TEMP"]) / "hub.log"
+          lines = (log.read_text(encoding="utf-8", errors="replace").splitlines()
+                   if log.exists() else [])
+          tail = [ln for ln in lines if ln.strip()][-12:] or ["（没有输出）"]
+          for line in tail:
+              print("::error title=hub-push::" + line.replace("\n", " ")[:900])
+          PY
 
       - name: 留痕
         env:
