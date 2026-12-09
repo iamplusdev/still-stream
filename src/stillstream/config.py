@@ -184,7 +184,13 @@ def load_config(explicit: str | None = None) -> Config:
         pass
 
     net = raw.get("net") or {}
-    cfg.impersonate = str(net.get("impersonate") or cfg.impersonate)
+    if "impersonate" in net:
+        # 空串 / off 表示**关掉 curl_cffi，退回 requests**。
+        # 这不是省事写法：CDN 回 403 而怀疑是 TLS 指纹或 HTTP/2 的问题时，
+        # 去掉指纹跑一集是唯一能一刀切开「是地址问题还是指纹问题」的实验。
+        # 以前用 `or` 回退，写空串等于没写，这个开关实际上是坏的。
+        raw_imp = str(net.get("impersonate") or "").strip()
+        cfg.impersonate = "" if raw_imp.lower() in ("", "off", "none", "requests") else raw_imp
     try:
         cfg.timeout = int(net.get("timeout") or cfg.timeout)
     except (TypeError, ValueError):

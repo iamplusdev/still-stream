@@ -176,3 +176,99 @@ def test_non_timeout_curl_error_still_falls_back(tmp_path, monkeypatch):
 
     assert http.get_json("http://example.invalid/api") == {"ok": True}
     assert calls == [1], "非超时的 curl 失败应该退回 requests 再试一次"
+
+
+# ---- 4xx 要说清原因（Tengine 的 X-TENGINE-ERROR 直接给结论） ----
+class _Fail400:
+    def __init__(self, status=403, tengine=None):
+        self.status_code = status
+        self.headers = {"X-TENGINE-ERROR": tengine} if tengine else {}
+
+
+def test_download_error_carries_tengine_reason():
+    from stillstream import net
+
+    err = net._download_error(
+        "https://audiopaydl.ali.xmcdn.com/x/a.m4a?auth_key=SECRET&expires=1",
+        _Fail400(403, "auth failed - expired"))
+
+    msg = str(err)
+    assert err.status == 403
+    assert "auth_key,expires" in msg, "参数名要留下，才知道地址带没带鉴权"
+    assert "SECRET" not in msg, "参数值就是凭据，不能进日志"
+    assert "auth failed - expired" in msg, "CDN 的结论比 HTTP 码有用得多"
+
+
+def test_download_error_without_query_says_so():
+    from stillstream import net
+
+    err = net._download_error("https://x/y.m4a", _Fail400(403))
+    assert "地址不带鉴权参数" in str(err)
+
+
+# ---- 4xx 要说清原因（Tengine 的 X-TENGINE-ERROR 直接给结论） ----
+class _Fail400:
+    def __init__(self, status=403, tengine=None):
+        self.status_code = status
+        self.headers = {"X-TENGINE-ERROR": tengine} if tengine else {}
+
+
+def test_download_error_carries_tengine_reason():
+    from stillstream import net
+
+    err = net._download_error(
+        "https://audiopaydl.ali.xmcdn.com/x/a.m4a?auth_key=SECRET&expires=1",
+        _Fail400(403, "auth failed - expired"))
+
+    msg = str(err)
+    assert err.status == 403
+    assert "auth_key,expires" in msg, "参数名要留下，才知道地址带没带鉴权"
+    assert "SECRET" not in msg, "参数值就是凭据，不能进日志"
+    assert "auth failed - expired" in msg, "CDN 的结论比 HTTP 码有用得多"
+
+
+def test_download_error_without_query_says_so():
+    from stillstream import net
+
+    err = net._download_error("https://x/y.m4a", _Fail400(403))
+    assert "地址不带鉴权参数" in str(err)
+
+
+# ---- 关掉 TLS 指纹的开关（诊断 403 用） ----
+def test_impersonate_off_falls_back_to_requests(tmp_path):
+    """`[net] impersonate = ""` 要真的关掉 curl_cffi。
+
+    以前这行是 `str(net.get("impersonate") or cfg.impersonate)`：写空串等于
+    没写，开关是坏的。而 403 到底是地址问题还是指纹/HTTP2 问题，全靠它来切。
+    """
+    from stillstream.config import load_config
+
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text('[net]\nimpersonate = "off"\n', encoding="utf-8")
+    assert load_config(str(cfg_file)).impersonate == ""
+
+    cfg_file.write_text('[net]\nimpersonate = "chrome124"\n', encoding="utf-8")
+    assert load_config(str(cfg_file)).impersonate == "chrome124"
+
+    cfg_file.write_text("[net]\ntimeout = 45\n", encoding="utf-8")
+    assert load_config(str(cfg_file)).impersonate == "chrome146", "没写就保持默认"
+
+
+# ---- 关掉 TLS 指纹的开关（诊断 403 用） ----
+def test_impersonate_off_falls_back_to_requests(tmp_path):
+    """`[net] impersonate = ""` 要真的关掉 curl_cffi。
+
+    以前这行是 `str(net.get("impersonate") or cfg.impersonate)`：写空串等于
+    没写，开关是坏的。而 403 到底是地址问题还是指纹/HTTP2 问题，全靠它来切。
+    """
+    from stillstream.config import load_config
+
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text('[net]\nimpersonate = "off"\n', encoding="utf-8")
+    assert load_config(str(cfg_file)).impersonate == ""
+
+    cfg_file.write_text('[net]\nimpersonate = "chrome124"\n', encoding="utf-8")
+    assert load_config(str(cfg_file)).impersonate == "chrome124"
+
+    cfg_file.write_text("[net]\ntimeout = 45\n", encoding="utf-8")
+    assert load_config(str(cfg_file)).impersonate == "chrome146", "没写就保持默认"

@@ -63,13 +63,48 @@ def _short(url: str) -> str:
     return url.split("?", 1)[0]
 
 
+def _query_keys(url: str) -> list[str]:
+    """只取查询串的**参数名**。
+
+    签名的值本身就是凭据（`auth_key=...`），不能进日志；但「有没有参数」
+    「参数叫什么」正是判断 403 的关键：Tengine 说 `missing necessary arg`
+    时，先要看地址里到底带没带。
+    """
+    qs = url.partition("?")[2]
+    return [kv.split("=", 1)[0] for kv in qs.split("&") if kv]
+
+
+def _download_error(url: str, resp: Any) -> NetworkError:
+    """把 HTTP 4xx 的原因说清楚，而不是只留一句 `HTTP 403`。
+
+    audiopay CDN 前面是 Tengine，鉴权失败时会把原因直接写进
+    `X-TENGINE-ERROR` 响应头：
+
+        auth failed - expired           地址过期，重取一次就好
+        auth failed - missing ... arg   地址被截断 / 拼接错了
+        auth failed - invalid ...       签名对不上（多半是 UA/指纹不一致）
+
+    这四种以前在日志里都长得一样，只能靠猜。带上它，一行日志就能定位。
+    """
+    head = f"HTTP {resp.status_code} 下载失败：{_short(url)}"
+    extra: list[str] = []
+    keys = _query_keys(url)
+    extra.append("参数 " + ",".join(keys[:4]) if keys else "地址不带鉴权参数")
+    try:
+        teng = resp.headers.get("X-TENGINE-ERROR") or ""
+    except Exception:              # noqa: BLE001 - 假响应/流式响应没有 headers
+        teng = ""
+    if teng:
+        extra.append(f"CDN: {teng}")
+    return NetworkError(f"{head}（{'；'.join(extra)}）", status=resp.status_code)
+
 
 class HttpClient:
     def __init__(self, impersonate: str = "chrome146", timeout: int = 30):
         self._impersonate = impersonate if _HAS_CFFI else ""
         self._timeout = timeout
         self._session = None
-        self._degraded = not _HAS_CFFI
+        self._degraded = not _HAS_CFFI or not self._impersonate
         # 实际打出去的 HTTP 次数（含音频流）。限额是按「集」算的，
         # 但一集要 2~3 个请求，所以报出真实数才能判断离风控线有多远。
         self.request_count = 0
@@ -156,8 +191,7 @@ class HttpClient:
             part.replace(dest)
             return dest.stat().st_size
         if status >= 400:
-            raise NetworkError(
-                f"HTTP {status} 下载失败：{_short(url)}")
+            raise _download_error(url, resp)
 
         # 服务端忽略 Range 时返回 200，此时必须从 0 重写，不能追加
         mode = "ab" if (existing and status == 206) else "wb"

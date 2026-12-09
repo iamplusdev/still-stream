@@ -23,7 +23,11 @@ level = 3
 
 [net]
 # 无 curl_cffi 时自动退回 requests（TLS 指纹会差一些，更容易被风控）
+# 填 "" / "off" 表示**强制走 requests**：怀疑 403 是 TLS 指纹或 HTTP/2
+# 造成的时候，去掉指纹跑一集是唯一能一刀切开的实验。平时别关。
 impersonate = "chrome146"
+# 「N 秒内不足 1 字节/秒」的超时（curl 的低速超时），不是整集总时长。
+# 大文件慢慢传不会触发；调大只会让真卡住的链接多等一会儿。
 timeout = 30
 
 [sign]

@@ -25,6 +25,7 @@ import argparse
 import json
 import shutil
 import sys
+import unicodedata
 from pathlib import Path
 
 from . import __version__, platform
@@ -601,6 +602,156 @@ def cmd_jobs(args) -> int:
     return 0
 
 
+TRACK_LABEL = {"pending": "排队", "done": "完成", "failed": "失败",
+               "forbidden": "无权限", "skipped": "跳过"}
+
+
+def _pad(text: str, width: int, *, right: bool = False) -> str:
+    """按**显示宽度**补齐：中文占两列，`f"{s:<26}"` 按字符数补必然歪。
+
+    表格里一列标题混着中英文时，这个差别肉眼可见——而这个命令的输出是给人
+    一行行看「少了哪几集」的，歪了就得多花时间对齐。
+    """
+    w = sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
+    fill = " " * max(0, width - w)
+    return fill + text if right else text + fill
+
+
+def _gap_of(store, album_id: str) -> dict:
+    """三方对账：章节清单（应有）× 每集状态（以为）× 磁盘文件（实际）。
+
+    只信任何一个都会骗人：state=done 但文件被删/被移走，或者文件在而任务库
+    没记。所以要同时看。
+    """
+    job = store.job(album_id) or {}
+    tracks = store.all_tracks(album_id)
+    missing: list = []          # 没落地：pending / failed / forbidden / skipped
+    ghosts: list = []           # 记成 done，但盘上找不到
+    for t in tracks:
+        if t.state == "done":
+            if not t.path or not Path(t.path).exists():
+                ghosts.append(t)
+        else:
+            missing.append(t)
+    return {"album_id": album_id,
+            "title": job.get("title") or "",
+            "state": job.get("state") or "",
+            "total": len(tracks),
+            "done": len(tracks) - len(missing) - len(ghosts),
+            "missing": missing, "ghosts": ghosts}
+
+
+def cmd_gaps(args) -> int:
+    """列出「本该有、但盘上没有」的集，并给出下一步命令。
+
+    为什么不只看 job 的 done/total：那个数字算的是**状态**，而用户关心的是
+    **文件**。一个专辑可以 3063/3063 done，同时中间少了 47 个文件。
+    """
+    cfg = load_config(args.config)
+    store = Store(_db_path(cfg, args.db))
+    repaired: dict[str, int] = {}
+    try:
+        if args.target:
+            ids = [parse_album_id(args.target)]
+        else:
+            ids = [r["album_id"] for r in store.jobs()]
+        reports = [_gap_of(store, aid) for aid in ids]
+        if args.repair:
+            # 只把「状态 done 但文件不在」的集退回 pending。这类集重下不会
+            # 覆盖任何东西（文件确实没了），所以是安全的；而 failed 的集
+            # 交给 `resume --requeue`，那边会按用户的意愿成批放回。
+            for r in reports:
+                if r["ghosts"]:
+                    n = store.reopen([t.track_id for t in r["ghosts"]])
+                    repaired[r["album_id"]] = n
+    finally:
+        store.close()
+
+    gaps = [r for r in reports if r["missing"] or r["ghosts"]]
+    if args.json:
+        print(json.dumps([{
+            "album_id": r["album_id"], "title": r["title"],
+            "total": r["total"], "done": r["done"],
+            "missing": [{"idx": t.idx, "title": t.title, "state": t.state,
+                         "note": t.note} for t in r["missing"]],
+            "ghosts": [{"idx": t.idx, "title": t.title, "path": t.path}
+                       for t in r["ghosts"]],
+        } for r in gaps], ensure_ascii=False, indent=2))
+        return 0
+
+    if not reports:
+        print("队列为空。用 `stillstream add <albumId>` 添加任务。")
+        return 0
+    if not gaps:
+        print(f"[完好] {len(reports)} 个任务的章节都齐了（按任务库记录）。")
+        return 0
+
+    for r in gaps:
+        total = r["total"] or "?"
+        print(f"\n{r['album_id']}  "
+              f"{safe_name(r['title'], drop_after_pipe=True, maxlen=34, default='-')}")
+        by_state: dict[str, int] = {}
+        for t in r["missing"]:
+            by_state[t.state] = by_state.get(t.state, 0) + 1
+        detail = " · ".join(f"{TRACK_LABEL.get(k, k)} {v}"
+                            for k, v in sorted(by_state.items()))
+        line = f"  {total} 集，已落地 {r['done']}，缺 {len(r['missing'])}"
+        if detail:
+            line += f"（{detail}）"
+        print(line)
+
+        shown = r["missing"] if args.all else r["missing"][:args.limit]
+        if shown:
+            print(f"  {_pad('编号', 5, right=True)}  {_pad('标题', 26)} "
+                  f"{_pad('状态', 7)}原因")
+            for t in shown:
+                # 用 split("\n") 而不是 splitlines()：后者对空串返回 []，
+                # 取 [0] 就 IndexError。而「排队中、还没跑过」的集 note 正是空的，
+                # 也就是新加的任务一查必崩。
+                note = (t.note or "").split("\n")[0][:44]
+                label = TRACK_LABEL.get(t.state, t.state)
+                print(f"  {t.idx:>5}  {_pad(safe_name(t.title, maxlen=26), 26)} "
+                      f"{_pad(label, 7)}{note}")
+            if len(r["missing"]) > len(shown):
+                print(f"  …… 还有 {len(r['missing']) - len(shown)} 条，"
+                      f"--all 看全部")
+
+        if r["ghosts"]:
+            print(f"  另有 {len(r['ghosts'])} 集标记为「完成」但盘上没有"
+                  f"（被删/被移走/路径变了）：")
+            shown_ghosts = r["ghosts"] if args.all else r["ghosts"][:5]
+            for t in shown_ghosts:
+                print(f"  {t.idx:>5}  {_pad(safe_name(t.title, maxlen=26), 26)} "
+                      f"{t.path or '(无路径)'}")
+            if len(r["ghosts"]) > len(shown_ghosts):
+                print(f"        …… 还有 {len(r['ghosts']) - len(shown_ghosts)} 条"
+                      f"（--all 看全部）")
+
+        aid = r["album_id"]
+        print("  下一步：")
+        n_failed = by_state.get("failed", 0)
+        if n_failed:
+            print(f"    stillstream resume {aid} --requeue   "
+                  f"# 把 {n_failed} 条失败集放回队列")
+        if r["ghosts"]:
+            if repaired.get(aid):
+                print(f"   （{repaired[aid]} 条 ghost 已退回队列，"
+                      f"直接 `run {aid}` 就会重下）")
+            else:
+                print(f"    stillstream gaps {aid} --repair      "
+                      f"# 把 {len(r['ghosts'])} 条 ghost 退回队列")
+        print(f"    stillstream run {aid}                # 接着下缺的")
+
+    if repaired:
+        n = sum(repaired.values())
+        print(f"\n[已修复] {n} 条「状态 done 但文件不在」的记录已退回 pending，"
+              f"下次 `run` 会重下它们。")
+
+    print("\n提示：`resume --requeue` 会把失败集的 tries 清零；"
+          "如果失败原因是 403/地址过期，重跑会自动取一条新地址。")
+    return 0
+
+
 def cmd_pause(args) -> int:
     """暂停任务。正在下载的那本会在当前集结束后停下。"""
     cfg = load_config(args.config)
@@ -1094,6 +1245,19 @@ def build_parser() -> argparse.ArgumentParser:
     j.add_argument("--db", default=None, help="任务库路径")
     j.add_argument("--json", action="store_true", help="输出 JSON")
     j.set_defaults(func=cmd_jobs)
+
+    g = sub.add_parser("gaps",
+                       help="缺集定位：任务库 × 磁盘对账，列出该有没有的集")
+    g.add_argument("target", nargs="?", default=None,
+                   help="albumId 或 /album/<id>；省略则查全部任务")
+    g.add_argument("--db", default=None, help="任务库路径")
+    g.add_argument("--limit", type=int, default=20,
+                   help="每张专辑最多列多少条（默认 20，配合 --all 看全部）")
+    g.add_argument("--all", action="store_true", help="列出全部缺口")
+    g.add_argument("--json", action="store_true", help="输出 JSON（脚本对账用）")
+    g.add_argument("--repair", action="store_true",
+                   help="把「状态 done 但文件不在」的集退回队列（只改状态，不动文件）")
+    g.set_defaults(func=cmd_gaps)
 
     pa = sub.add_parser("pause", help="暂停任务（当前集下载完生效）")
     pa.add_argument("targets", nargs="+", help="一个或多个 albumId")

@@ -34,6 +34,15 @@ class NetworkError(XmdError):
     retryable = True
     category = "network"
 
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        # 只有「服务器真回了一个错误码」时才有值。
+        # 上层靠它区分两类失败：401/403/410 是**这一条地址**的鉴权问题
+        # （过期、签名不匹配、被 CDN 拒），同一条重试没用但下一轮重取地址
+        # 可能就好了；所以不能像死链那样把重试次数烧光——烧光了这一集就被
+        # 永久挡在门外，用户看到的正是「中间少了几集」。
+        self.status = status
+
 
 class DecodeError(XmdError):
     """播放地址解密失败。"""

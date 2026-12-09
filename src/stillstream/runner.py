@@ -35,6 +35,11 @@ from .store import Store
 SIZE_TOLERANCE = 0.05          # 与接口 fileSize 的允许偏差
 MAX_TRIES = 3                  # 单集最多尝试次数（跨运行累计）
 
+# 「这条地址被拒」的 HTTP 码。这类失败不该计入 MAX_TRIES：地址过期/签名被
+# CDN 判不匹配，跟「这一集下不下来」是两件事。烧光次数会把集永久跳过，
+# 而下一轮重取地址本来就能拿到一条新的。
+ADDRESS_REJECTED = (401, 403, 410)
+
 # 付费集走哪条通道取地址（免费集走 track/quality，是常态，不报）。
 _CHANNEL_LABEL = {
     "client": "客户端下载接口（mobile 域）",
@@ -406,15 +411,25 @@ def run_album(cfg, album_id: str, *,
             limiter.mark_ok()
             continue
 
-        saved = _download_first(http, chain, album_dir=album_dir, index=row.idx,
-                               title=title, total=total_hint,
-                               max_chars=path_budget, log=log)
+        saved, derr = _download_first(http, chain, album_dir=album_dir,
+                                      index=row.idx, title=title,
+                                      total=total_hint, max_chars=path_budget,
+                                      log=log)
         if saved is None:
-            store.mark(row.track_id, "failed", note="所有档位均下载失败",
-                       bump_tries=True)
+            # 403/401/410 不是「这一集没有」，是**这一条地址**的鉴权被拒：
+            # 地址过期、签名被 CDN 判不匹配。同一条重试没用（所以不烧次数），
+            # 但下一轮取地址会拿一条新的，那时可能就好了。
+            # 以前一律 bump_tries，三轮之后撞满 MAX_TRIES 被永久跳过——
+            # 用户看到的正是「一个专辑中间少了几集」，而且再也补不回来。
+            addr_rejected = getattr(derr, "status", None) in ADDRESS_REJECTED
+            brief = str(derr).splitlines()[0] if derr else "所有档位均下载失败"
+            note = ("地址鉴权被拒（下一轮重取地址）" if addr_rejected
+                    else "所有档位均下载失败")
+            store.mark(row.track_id, "failed", note=note[:200],
+                       bump_tries=not addr_rejected)
             report.failed += 1
-            report.failures.append((row.track_id, "所有档位均下载失败"))
-            log(f"{prefix}  全部档位失败")
+            report.failures.append((row.track_id, brief))
+            log(f"{prefix}  全部档位失败：{brief}")
             continue
 
         cand, dest, size = saved
@@ -457,11 +472,15 @@ def _finalize(dest: Path, meta, album_id: str, row, title: str, total: int,
 
 def _download_first(http, chain, *, album_dir: Path, index: int, title: str,
                     total: int, max_chars: int = 240, log=print):
-    """按降级链试地址；返回 (candidate, 落地路径, 字节数) 或 None。
+    """按降级链试地址；返回 ((candidate, 落地路径, 字节数) | None, 最后一个错误)。
 
     尺寸偏差超过 5% 的文件会被删掉再换下一个档位，避免残缺文件混进媒体库。
     后缀跟着实际档位走——降级到 MP3 就存 .mp3，不能沿用首选的 .m4a。
+
+    失败时把**最后一个**异常一起返回：调用方要靠 `err.status` 区分
+    「地址被 CDN 拒了」和「这一集真的没救了」，它们的重试策略相反。
     """
+    last_err: Exception | None = None
     for cand in chain:
         dest = _dest_for(album_dir, index, title, cand.ext, total,
                          max_chars=max_chars)
@@ -469,6 +488,7 @@ def _download_first(http, chain, *, album_dir: Path, index: int, title: str,
             size = http.download(cand.url, dest)
         except XmdError as e:
             log(f"      {cand.type} 下载失败：{e}")
+            last_err = e
             continue
 
         if cand.file_size and abs(size / cand.file_size - 1) > SIZE_TOLERANCE:
@@ -478,8 +498,8 @@ def _download_first(http, chain, *, album_dir: Path, index: int, title: str,
             except OSError:
                 pass
             continue
-        return cand, dest, size
-    return None
+        return (cand, dest, size), None
+    return None, last_err
 
 
 @dataclass

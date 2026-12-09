@@ -253,6 +253,7 @@ Profile、也不需要 Node sidecar。整个项目只用标准库 + `requests` /
 | `album <albumId>` | 列出专辑章节与元信息 |
 | `add <albumId…>` | 加入下载队列（`--no-fetch` 不查元信息） |
 | `jobs` | 查看任务队列与进度（`--json`） |
+| `gaps [albumId]` | **缺集定位**：任务库 × 磁盘三方对账，列出该有没有的集和原因（`--all` / `--json` / `--repair`） |
 | `run [albumId]` | 给专辑下这一张；不给则跑完整个队列 |
 | `pause` / `resume` | 暂停 / 恢复（可按专辑，也可整队） |
 | `rm <albumId>` | 删除任务（`--with-files` 连文件一起删） |
@@ -371,6 +372,39 @@ curl 原文，看不出是网络问题）。0.2.6 起只算这一集失败：换
 付费集的音质需要真实设备指纹签名，服务端只返回账号有权限的档位。这些集会记成
 `forbidden`，不影响其它集，也不会被反复重试。
 
+**有的集一直下不来，日志写 `HTTP 403 下载失败`？**
+
+付费集的 AAC 地址在 `audiopay` CDN 上，它**对每一条地址单独鉴权**。403 是「这条
+地址被拒」，不是「这一集没有」。日志现在会带上 CDN 自己的说法（`X-TENGINE-ERROR`）：
+
+| CDN 说什么 | 意思 | 该怎么办 |
+|---|---|---|
+| `auth failed - expired` | 地址过期 | 下一轮会自动重取一条新地址，不用管 |
+| `auth failed - missing ... arg` | 地址被截断/拼接错 | 这是 bug，把整行日志贴出来 |
+| `auth failed - invalid ...` | 签名对不上（UA/指纹与取地址时不一致） | 试 `[net] impersonate = ""` 关掉指纹跑一集对比 |
+
+这类失败**不计入重试次数**：地址问题跟「这一集下不下来」是两件事，烧掉次数会让
+这一集被永久跳过——那正是「一个大专辑中间少了几集、怎么点开始都补不回来」的来源。
+
+**怎么找出到底少了哪几集？**
+
+```bash
+stillstream gaps 1912          # 这一张：缺哪几集、为什么缺
+stillstream gaps               # 所有任务：哪些有缺口
+stillstream gaps 1912 --json   # 交给脚本对账
+stillstream gaps 1912 --repair # 「标记完成但文件不在」的集退回队列
+```
+
+它做的是三方对账：章节清单（应有）× 每集状态（以为）× 磁盘上的文件（实际）。
+所以既能抓到 `failed`/`forbidden`，也能抓到「标记完成但文件已经被删/移走」。
+
+两类缺口的补法不一样：
+
+- **失败/无权限**：`stillstream resume 1912 --requeue` 把失败集整批放回队列（清零重试次数）；
+- **ghost（文件被删/移走/换了硬盘）**：`gaps 1912 --repair` **只**把这几集放回队列。
+  不能用 `requeue` 代替——那是按状态批量放回，同一张专辑里几千集好端端躺着，
+  全放回等于重下整张。
+
 **一直报「系统繁忙 ret=1001」、风控停不下来？**
 
 `ret=1001` 是平台侧的反滥用响应，跟这一集的链接没关系。程序会按「冷却 60~75
@@ -469,7 +503,7 @@ still-stream/
 ├── tools/               set-version.py（一处改版本）、check-site.py（官网自检）、诊断脚本
 ├── .github/workflows/   ci / docker-publish / site-deploy / hub-description
 ├── docs/                设计规格（设计-静流.md）、控制台截图
-├── tests/               244 条测试（含真实录音样本的标识向量）
+├── tests/               256 条测试（含真实录音样本的标识向量）
 └── config.example.toml  配置模板```
 
 ---
@@ -477,7 +511,7 @@ still-stream/
 ## 开发
 
 ```bash
-python -m pytest -q                    # 244 passed
+python -m pytest -q                    # 256 passed
 python -m compileall -q src
 python tools/set-version.py --check    # 五处版本号是否同一个值
 python tools/check-site.py             # 官网自检：死链、根绝对路径、.nojekyll

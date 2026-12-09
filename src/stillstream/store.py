@@ -207,6 +207,25 @@ class Store:
                            args)
         self._conn.commit()
 
+    def reopen(self, track_ids) -> int:
+        """把若干集退回 `pending`，并清空路径与重试计数。
+
+        专门给「状态说 done、文件却不在」那种集用（被删、被移走、换了硬盘
+        盘符）。它不是普通的 requeue：requeue 按**状态**批量放回，而这里
+        要按**具体哪几集**放回——同一张专辑里绝大多数集的文件好端端躺着，
+        全放回等于重下几千集。
+        """
+        ids = [str(t) for t in track_ids]
+        if not ids:
+            return 0
+        marks = ",".join("?" * len(ids))
+        cur = self._conn.execute(
+            f"UPDATE track SET state='pending', path=NULL, file_size=NULL, "
+            f"note='', tries=0, updated_at=? WHERE track_id IN ({marks})",
+            [time.time(), *ids])
+        self._conn.commit()
+        return cur.rowcount
+
     # ---- 统计 ----
     def counts(self, album_id: str) -> dict[str, int]:
         rows = self._conn.execute(

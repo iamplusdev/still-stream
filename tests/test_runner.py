@@ -414,3 +414,39 @@ def test_sign_error_stops_round_instead_of_failing_every_track(tmp_path):
     assert counts["failed"] == 1 and counts["pending"] == 2
     assert any("签名不可用" in line for line in logs)
     store.close()
+
+
+def test_address_rejected_does_not_burn_retries(tmp_path):
+    """403 是「这条地址被拒」，不是「这一集没救了」——不能烧重试次数。
+
+    烧了会怎样：三轮之后 tries 撞满 MAX_TRIES，这一集被永久跳过，用户看到的
+    就是「一个大专辑中间少了几集」，而且点多少次开始都补不回来。
+    """
+    from stillstream.errors import NetworkError
+
+    class RejectedHttp(FakeHttp):
+        def download(self, url, dest, headers=None):
+            raise NetworkError("HTTP 403 下载失败：x（CDN: auth failed - expired）",
+                               status=403)
+
+    src = FakeSource(_album(1), {"t1": _track("t1")})
+    report, store, logs = _run(tmp_path, src, RejectedHttp())
+
+    row = store.all_tracks("a1")[0]
+    assert report.failed == 1
+    assert row.state == "failed" and row.tries == 0, "403 不该计入 tries"
+    assert "地址鉴权被拒" in row.note
+    assert any("expired" in line for line in logs), "原因要进日志"
+    store.close()
+
+
+def test_plain_network_failure_still_burns_retries(tmp_path):
+    """不是地址问题的失败照旧计数，不然死链会被无限重试。"""
+    src = FakeSource(_album(1), {"t1": _track("t1")})
+    http = FakeHttp(fail_urls=("http://x/t1.m4a", "http://x/t1.mp3"))
+    _run(tmp_path, src, http)
+    store = Store(tmp_path / "t.db")
+    try:
+        assert store.all_tracks("a1")[0].tries == 1
+    finally:
+        store.close()
