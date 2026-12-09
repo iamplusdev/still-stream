@@ -63,9 +63,12 @@ services:
 #   不想开 Web：把 command 改成 ["loop", "--per-hour", "300"]
 #
 # 仍然可以在容器里用命令行（和网页等价，改的是同一个任务库）：
-#   docker compose exec stillstream add 33476331
-#   docker compose exec stillstream jobs
-#   docker compose exec stillstream pause 33476331
-#   docker compose exec stillstream rm 33476331 --with-files --yes
+#   docker compose exec still-stream add 33476331
+#   docker compose exec still-stream jobs
+#   docker compose exec still-stream gaps 33476331        # 缺哪几集、为什么缺
+#   docker compose exec still-stream pause 33476331
+#   docker compose exec still-stream rm 33476331 --with-files --yes
+#
+# 注意 exec 后面跟的是 **服务名** `still-stream`（带连字符），不是容器名。
 #
 # 看日志：docker compose logs -f still-stream
