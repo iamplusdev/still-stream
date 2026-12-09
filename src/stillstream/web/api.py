@@ -129,6 +129,8 @@ class Api:
             return self.probe_album(body.get("album_id") or "")
         if path in ("/api/add", "/api/add/"):
             return self.add_album(body.get("album_id") or "")
+        if path in ("/api/jobs/order", "/api/jobs/order/"):
+            return self.reorder_jobs(body)
         if path.startswith("/api/jobs/"):
             rest = path[len("/api/jobs/"):].strip("/")
             parts = rest.split("/")
@@ -140,6 +142,9 @@ class Api:
                 return self.start_job(parts[0])
             if len(parts) == 2 and parts[1] == "retry":
                 return self.retry_job(parts[0])
+            if len(parts) == 2 and parts[1] == "move":
+                to = str(body.get("to") or "top").lower()
+                return self.move_job(parts[0], to)
             if len(parts) == 1:
                 return self.add_album(parts[0])
         if path in ("/api/run", "/api/run/"):
@@ -436,6 +441,42 @@ class Api:
                                         resume_others=False)
         return (200 if ok else 409), {"ok": ok, "album_id": album_id,
                                       "message": message}
+
+    def move_job(self, album_id: str, to: str) -> tuple[int, object]:
+        """调整队列顺序：`top` / `up` / `down` / `bottom`。
+
+        只动顺序不动状态。正在下载的那张被挪走也不会中断——`run_album`
+        手里已经握着这一轮的任务，顺序只影响下一轮 `next_job()` 捡谁。
+        """
+        store = self.store()
+        try:
+            if not store.job(album_id):
+                return 404, {"error": f"{album_id} 不在队列里"}
+            moved = store.move_job(album_id, to)
+            order = store.ordered_job_ids()
+        finally:
+            store.close()
+        pos = order.index(album_id) + 1 if album_id in order else 0
+        return 200, {"ok": True, "album_id": album_id, "position": pos,
+                     "moved": moved, "order": order}
+
+    def reorder_jobs(self, body: dict) -> tuple[int, object]:
+        """整体重排：前端拖完把完整的 album_id 列表交回来。
+
+        传完整列表而不是「A 放到 B 前面」：拖拽天生知道最终顺序，而
+        服务端只存 `order_no` 一列，用全量重写最不容易出现「插到哪」的
+        歧义，也不怕并发下两次交换互相覆盖。
+        """
+        order = body.get("order")
+        if not isinstance(order, list) or not order:
+            return 400, {"error": "需要 order 数组"}
+        store = self.store()
+        try:
+            n = store.apply_job_order([str(i) for i in order])
+            final = store.ordered_job_ids()
+        finally:
+            store.close()
+        return 200, {"ok": True, "count": n, "order": final}
 
     def retry_job(self, album_id: str) -> tuple[int, object]:
         """把失败任务重新排队：失败的章节清零重试次数后放回 pending。

@@ -101,7 +101,8 @@
           <tr><td><code>pause</code> / <code>resume</code></td><td>暂停 / 恢复（可按专辑，也可整队）</td></tr>
           <tr><td><code>rm &lt;albumId&gt;</code></td><td>删除任务（<code>--with-files</code> 连文件一起删）</td></tr>
           <tr><td><code>renumber &lt;albumId&gt;</code></td><td>按当前规则重排编号（只改名，不重下）</td></tr>
-          <tr><td><code>archive &lt;albumId&gt;</code></td><td>归档进媒体库：搬位 + 改名 + 标签 + 封面（<code>--retag</code> 重写标签）</td></tr>
+          <tr><td><code>archive &lt;albumId&gt;</code></td><td>手动归档进媒体库：搬位 + 改名 + 标签 + 封面（整本下完后会自动做，这条用来提前入库）</td></tr>
+          <tr><td><code>order &lt;albumId&gt; &lt;top|up|down|bottom&gt;</code></td><td>手动调队列顺序（网页上拖卡片是同一件事）</td></tr>
           <tr><td><code>web</code></td><td>启动控制台（<code>--host</code> <code>--port</code> <code>--open</code> <code>--no-autostart</code>）</td></tr>
         </tbody>
       </table>
@@ -113,7 +114,7 @@
           <tr><td><code>--per-hour N</code></td><td>每小时集数上限，默认 300</td></tr>
           <tr><td><code>--gap 9,16</code></td><td>曲间随机间隔秒</td></tr>
           <tr><td><code>--staging PATH</code></td><td>原始落盘目录，默认 <code>data_dir/staging</code></td></tr>
-          <tr><td><code>--library PATH</code></td><td>直接下进媒体库并写标签</td></tr>
+          <tr><td><code>--library PATH</code></td><td>媒体库目录：整本下完后整体入库并写标签</td></tr>
           <tr><td><code>--no-sync</code></td><td>用任务库缓存，跳过章节列表刷新</td></tr>
           <tr><td><code>--requeue</code></td><td>把失败章节重新排队（清零重试次数）</td></tr>
           <tr><td><code>--dry-run</code></td><td>只打印计划和落盘路径，一个请求都不发</td></tr>

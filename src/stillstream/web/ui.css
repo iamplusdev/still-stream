@@ -92,11 +92,22 @@ a { color: var(--accent); }
   width: 100%; max-width: 1080px; margin: 0 auto; padding: 0 20px;
   display: flex; align-items: center; gap: 12px;
 }
-.trow-main { height: 52px; }
-.trow-tabs { height: 40px; gap: 8px; }
-.brand { display: flex; align-items: baseline; gap: 8px; font-weight: 650; letter-spacing: .2px; }
-.brand b { font-size: 15.5px; }
-.brand small { color: var(--text-3); font-weight: 500; font-size: 12px; }
+.trow-main { height: 56px; }
+.trow-tabs { height: 42px; gap: 8px; }
+.brand { display: flex; align-items: center; gap: 9px; flex: none; }
+.logo {
+  display: grid; place-items: center; width: 30px; height: 30px;
+  border-radius: 9px; color: #fff;
+  background: linear-gradient(140deg, var(--accent) 0%,
+              color-mix(in srgb, var(--accent) 62%, #7c3aed) 100%);
+  box-shadow: 0 2px 8px -2px color-mix(in srgb, var(--accent) 55%, transparent);
+}
+.brand-text { display: flex; align-items: baseline; gap: 6px; }
+.brand-text b { font-size: 15px; font-weight: 660; letter-spacing: .4px; }
+.brand-text small {
+  color: var(--text-3); font-weight: 500; font-size: 10.5px;
+  letter-spacing: .6px; text-transform: uppercase;
+}
 .status {
   display: inline-flex; align-items: center; gap: 7px;
   padding: 4px 11px; border-radius: 999px; font-size: 12.5px; font-weight: 560;
@@ -162,24 +173,56 @@ a { color: var(--accent); }
   box-shadow: var(--shadow);
 }
 
-/* 概览：四格横排成一条，k 与 v 同一行，46px 高。
-   原来每格竖排（标签一行、数字一行、进度条一行）要 90px，四格就是首屏的
-   十分之一——而它们只是参考信息，不该挤掉任务列表。 */
+/* 概览：左边一个总进度环，右边四格辅助指标。
+   之前四格等宽平铺，看不出哪一项才是「整件事的进度」；现在主次分明，
+   高度仍然控制在 ~76px，不挤掉任务列表。 */
 .stats {
-  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
-  overflow: hidden;
+  display: grid; grid-template-columns: auto minmax(0, 1fr);
+  align-items: stretch; overflow: hidden;
 }
-.stats .stat {
-  display: flex; align-items: baseline; gap: 7px; min-width: 0;
-  padding: 11px 16px; position: relative;
+.stats-hero {
+  display: flex; align-items: center; gap: 11px;
+  padding: 12px 18px 12px 13px;
+  border-right: 1px solid var(--border);
+  background:
+    radial-gradient(120% 140% at 0% 0%, var(--accent-weak) 0%, transparent 60%);
 }
-.stats .stat + .stat { border-left: 1px solid var(--border); }
-.stats .k { font-size: 12px; color: var(--text-3); white-space: nowrap; }
-.stats b {
-  font-size: 17px; font-weight: 660; letter-spacing: -.3px;
+.hero-ring { position: relative; width: 52px; height: 52px; display: grid; place-items: center; flex: none; }
+.hero-ring svg { width: 52px; height: 52px; transform: rotate(-90deg); }
+.hero-ring .ring-bg { stroke: color-mix(in srgb, var(--accent) 16%, transparent); }
+.hero-ring .ring-fg {
+  fill: none; stroke: var(--accent); stroke-linecap: round;
+  transition: stroke-dashoffset .6s cubic-bezier(.4, 0, .2, 1);
+}
+.hero-num {
+  position: absolute; inset: 0; display: flex; align-items: baseline;
+  justify-content: center; gap: 1px;
+}
+.hero-num b {
+  font-size: 16px; font-weight: 680; letter-spacing: -.6px;
   font-variant-numeric: tabular-nums;
 }
-.stats small { font-size: 11.5px; color: var(--text-3); }
+.hero-num i { font-style: normal; font-size: 9px; color: var(--text-3); }
+.hero-label { font-size: 11.5px; color: var(--text-3); letter-spacing: .3px; }
+.hero-sub {
+  font-size: 12.5px; color: var(--text-2); font-weight: 560;
+  font-variant-numeric: tabular-nums; margin-top: 1px;
+}
+.stats-kpis {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+  min-width: 0;
+}
+.stats .stat {
+  display: flex; align-items: baseline; gap: 6px; min-width: 0;
+  padding: 11px 14px; position: relative;
+}
+.stats .stat + .stat { border-left: 1px solid var(--border); }
+.stats .k { font-size: 11.5px; color: var(--text-3); white-space: nowrap; }
+.stats b {
+  font-size: 18px; font-weight: 670; letter-spacing: -.5px;
+  font-variant-numeric: tabular-nums;
+}
+.stats small { font-size: 11px; color: var(--text-3); margin-left: 1px; }
 /* 进度条压成贴着卡片底边的一条细线，不占行高 */
 .stats .meter {
   position: absolute; left: 0; right: 0; bottom: 0; height: 2px;
@@ -255,36 +298,90 @@ a { color: var(--accent); }
 }
 .inline-num input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-weak); }
 
-/* ---------- 任务列表：一行顶两行，能多看见几张 ---------- */
+/* ---------- 任务列表：一条一本，进度环在左、操作在右 ---------- */
+/* 布局：抽屉把手 | 进度环 | 正文（标题/元信息/进度条） | 操作
+   以前是「标题行 + 进度行」两行网格，进度条横贯整张卡；一屏能看见的书
+   不多，而且「读了多少」要用眼睛去量条长。环形把百分比直接写在中间，
+   扫一眼就知道哪本快读完了。 */
 .jobs { display: flex; flex-direction: column; gap: 8px; }
 .job {
-  padding: 11px 14px;
-  display: grid; grid-template-columns: minmax(0, 1fr) auto;
-  grid-template-rows: auto auto; gap: 5px 14px; align-items: center;
-  transition: border-color .15s;
+  padding: 12px 14px 12px 4px;
+  display: grid;
+  grid-template-columns: 18px 46px minmax(0, 1fr) auto;
+  align-items: center; gap: 12px;
+  transition: border-color .15s, box-shadow .15s, opacity .15s;
+  position: relative;
 }
 .job:hover { border-color: var(--border-strong); }
-.job-head { display: flex; align-items: baseline; gap: 9px; min-width: 0; }
+.job.dragging { opacity: .45; border-style: dashed; }
+/* 插入位置提示线：拖到哪一侧就画哪一侧，比整卡高亮更明确 */
+.job.drop-before::before,
+.job.drop-after::after {
+  content: ""; position: absolute; left: 8px; right: 8px; height: 2px;
+  background: var(--accent); border-radius: 2px;
+}
+.job.drop-before::before { top: -5px; }
+.job.drop-after::after { bottom: -5px; }
+
+.job-grip {
+  display: flex; align-items: center; justify-content: center;
+  height: 100%; color: var(--border-strong); cursor: grab;
+  border-radius: 6px; transition: color .15s, background .15s;
+}
+.job-grip:active { cursor: grabbing; }
+.job:hover .job-grip { color: var(--text-3); }
+.job-grip:hover { background: var(--bg-sub); }
+
+.job-ring { position: relative; width: 42px; height: 42px; display: grid; place-items: center; }
+.job-ring svg { width: 42px; height: 42px; transform: rotate(-90deg); }
+.ring-bg { fill: none; stroke: var(--bg-sub); stroke-width: 3; }
+.ring-fg {
+  fill: none; stroke: var(--accent); stroke-width: 3; stroke-linecap: round;
+  transition: stroke-dashoffset .45s ease, stroke .2s;
+}
+.job-ring.ok .ring-fg { stroke: var(--ok); }
+.job-ring.live .ring-fg { stroke: var(--ok); animation: ringPulse 2s ease-in-out infinite; }
+@keyframes ringPulse { 0%,100% { opacity: 1; } 50% { opacity: .55; } }
+/* 数字和「%」必须是同一行：早先用 grid + ::after，伪元素会自己占一格，
+   「%」被挤到第二行，数字被顶到环的上半部分，看着像写歪了。 */
+.ring-pct {
+  position: absolute; inset: 0;
+  display: flex; align-items: center; justify-content: center;
+  line-height: 1; font-size: 11.5px; font-weight: 660; color: var(--text-2);
+  font-variant-numeric: tabular-nums; letter-spacing: -.3px;
+}
+.ring-pct::after {
+  content: "%"; font-size: 8px; margin-left: 1px;
+  opacity: .6; position: relative; top: -3px;
+}
+.job-ring.ok .ring-pct { color: var(--ok); }
+
+.job-body { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.job-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .job-title {
-  font-weight: 620; font-size: 14px; min-width: 0;
+  font-weight: 620; font-size: 13.5px; min-width: 0;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.job-id { color: var(--text-3); font-size: 11.5px; font-family: var(--mono); flex: none; }
-/* 状态标签挨着标题，一眼就知道这张在干什么 */
-.job-head .chip { min-width: 0; height: 20px; padding: 0 8px; font-size: 11.5px; flex: none; }
-.job-note {
-  color: var(--text-3); font-size: 12px; min-width: 0;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+.job-head .chip { min-width: 0; height: 19px; padding: 0 7px; font-size: 11px; flex: none; }
+.job-meta {
+  display: flex; align-items: center; gap: 8px; min-width: 0;
+  font-size: 11.5px; color: var(--text-3); font-variant-numeric: tabular-nums;
 }
-/* 按钮组占两行、垂直居中：省出一整行的高度 */
-.job-side { display: flex; align-items: center; gap: 7px; grid-row: 1 / span 2; grid-column: 2; }
-.job-progress { grid-column: 1; display: flex; align-items: center; gap: 10px; }
-.job-progress .bar { flex: 1 1 auto; margin: 0; height: 5px; min-width: 40px; }
-.job-progress .row {
-  display: flex; gap: 10px; font-size: 11.5px; color: var(--text-3);
-  white-space: nowrap; font-variant-numeric: tabular-nums;
-}
-.job-progress .row b { color: var(--text-2); font-weight: 600; }
+/* 元信息之间用圆点分隔，靠选择器而不是真的塞字符——空值就不会留下孤立的分隔点 */
+.job-meta > * + *::before { content: "·"; margin-right: 8px; opacity: .55; }
+.job-id { font-family: var(--mono); flex: none; }
+.job-note { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.job-note:empty { display: none; }
+.job-body .bar { margin-top: 7px; height: 4px; background: var(--border); }
+.job-body .bar > i { background: color-mix(in srgb, var(--accent) 85%, transparent); }
+/* 下完的卡片整条都该是绿的：环形环已经绿了，进度条还是蓝的会让人以为没下完。
+   这条必须写在上面那条之后——选择器权重相同，靠顺序取胜。 */
+.job-body .bar.ok > i { background: var(--ok); }
+
+/* 操作区：图标按钮压成方形，文字按钮留在需要「读得懂」的地方 */
+.job-side { display: flex; align-items: center; gap: 6px; }
+.btn.icon-only { width: 28px; padding: 0; }
+.btn.icon-only svg { display: block; }
 
 /* ---------- 识别结果：先看清再入队 ---------- */
 .probes { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
@@ -327,8 +424,13 @@ a { color: var(--accent); }
 /* 「下载中」但线程已经不在跑：跟真在下的要一眼分开，别用绿色骗人 */
 .chip.interrupted { background: var(--bg-sub); color: var(--text-2); box-shadow: inset 0 0 0 1px var(--border-strong); }
 
-.empty { padding: 46px 20px; text-align: center; color: var(--text-3); }
-.empty b { display: block; color: var(--text-2); font-weight: 600; margin-bottom: 5px; }
+.empty {
+  padding: 40px 20px 38px; text-align: center; color: var(--text-3);
+  display: flex; flex-direction: column; align-items: center; gap: 4px;
+}
+.empty-art { color: var(--text-3); opacity: .7; margin-bottom: 6px; }
+.empty b { color: var(--text); font-weight: 620; font-size: 14.5px; }
+.empty p { margin: 2px 0 14px; font-size: 12.5px; max-width: 34em; line-height: 1.6; }
 
 /* ---------- 设置：左栏分区 + 右栏卡片 ---------- */
 .set-layout {
@@ -435,7 +537,13 @@ a { color: var(--accent); }
 .logbox div { white-space: pre-wrap; word-break: break-word; color: var(--text-2); }
 .logbox div .ts { color: var(--text-3); margin-right: 8px; }
 .logbox div.stop { color: var(--warn); }
-.logbox .logempty { color: var(--text-3); text-align: center; padding-top: 42%; font-family: inherit; }
+/* 空状态要真正居中：padding-top 用百分比是相对**宽度**算的，
+   换个窗口宽度文字就跑到下半屏去了。 */
+.logbox .logempty {
+  color: var(--text-3); text-align: center; font-family: inherit;
+  display: flex; align-items: center; justify-content: center;
+  height: 100%; min-height: 180px;
+}
 .logbox div.err { color: var(--danger); }
 .logbox div.ok { color: var(--ok); }
 
@@ -513,8 +621,10 @@ a { color: var(--accent); }
   .inline-num { margin-left: 0; }
   .trow { padding: 0 14px; gap: 8px; }
   .trow-main { height: 46px; }
-  /* 四格在小屏压成两行，仍是一格一个数字，不折成三行 */
-  .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  /* 窄屏：总进度环独占一行，四格压成两行 */
+  .stats { grid-template-columns: minmax(0, 1fr); }
+  .stats-hero { border-right: 0; border-bottom: 1px solid var(--border); padding: 10px 14px; }
+  .stats-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .stats .stat:nth-child(3) { border-left: 0; }
   .stats .stat:nth-child(n+3) { border-top: 1px solid var(--border); }
   /* 窄屏让播报单独一行，别把 Tab 挤掉 */
@@ -522,8 +632,12 @@ a { color: var(--accent); }
   .fields { grid-template-columns: 1fr; gap: 16px; }
   .form-card .hd { padding: 15px 16px 13px; }
   .form-card .bd { padding: 16px 16px 18px; }
-  .job { grid-template-columns: 1fr; }
-  .job-side { grid-row: auto; grid-column: 1; justify-content: flex-start; flex-wrap: wrap; }
+  /* 触屏没有拖拽手势，把手收掉，靠卡片上的「置顶」按钮调整顺序 */
+  .job { grid-template-columns: 42px minmax(0, 1fr); padding: 11px 12px; gap: 10px; }
+  .job-grip { display: none; }
+  .job-side { grid-column: 1 / -1; justify-content: flex-end; flex-wrap: wrap; }
+  .job-ring { width: 38px; height: 38px; }
+  .job-ring svg { width: 38px; height: 38px; }
   .probe { grid-template-columns: 1fr; }
   .probe .p-side { justify-content: flex-start; }
   /* 顶栏允许折行：品牌 + 状态一行，三个全局按钮挤不下就整体落到第二行。

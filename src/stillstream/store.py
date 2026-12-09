@@ -346,6 +346,60 @@ class Store:
         self._conn.commit()
         return cur.rowcount > 0
 
+    # ---- 队列顺序 ----
+    # 用户要能手工决定「先下哪本」。顺序只存在 `order_no` 一列里，排序
+    # 结果是全量重排——不做「交换两行的 order_no」，因为那样遇到重复
+    # 值（老库里有大量 order_no=0）就排不动，而全量重写一次最多几十行。
+    JOB_ORDER = ("top", "up", "down", "bottom")
+
+    def ordered_job_ids(self) -> list[str]:
+        rows = self._conn.execute(
+            "SELECT album_id FROM job ORDER BY order_no, created_at, album_id")
+        return [r["album_id"] for r in rows]
+
+    def apply_job_order(self, ids: list[str]) -> int:
+        """按给定顺序重写 `order_no`，返回真正改动的行数。
+
+        只认库里已有的 album_id：前端传来的列表里若混进了已删除的任务
+        （另一个标签页刚删的），跳过而不是插一条幽灵行。
+        """
+        known = set(self.ordered_job_ids())
+        keep = [str(i) for i in ids if str(i) in known]
+        if not keep:
+            return 0
+        # 没被列出来的任务接在后面，保持它们原来的相对顺序
+        rest = [i for i in self.ordered_job_ids() if i not in set(keep)]
+        final = keep + rest
+        now = time.time()
+        self._conn.executemany(
+            "UPDATE job SET order_no=?, updated_at=? WHERE album_id=?",
+            [(n, now, aid) for n, aid in enumerate(final)])
+        self._conn.commit()
+        return len(final)
+
+    def move_job(self, album_id: str, to: str) -> bool:
+        """把任务挪到 `top` / `up` / `down` / `bottom`。"""
+        if to not in self.JOB_ORDER:
+            raise ValueError(f"未知方向: {to}")
+        ids = self.ordered_job_ids()
+        if album_id not in ids:
+            return False
+        i = ids.index(album_id)
+        if to == "top":
+            j = 0
+        elif to == "bottom":
+            j = len(ids) - 1
+        elif to == "up":
+            j = max(0, i - 1)
+        else:
+            j = min(len(ids) - 1, i + 1)
+        if i == j:
+            return False
+        ids.pop(i)
+        ids.insert(j, album_id)
+        self.apply_job_order(ids)
+        return True
+
     def next_job(self, states: tuple[str, ...] = ("pending",),
                  exclude: set[str] | None = None) -> dict | None:
         """按入队顺序取下一个任务；`exclude` 里的专辑本次跳过。

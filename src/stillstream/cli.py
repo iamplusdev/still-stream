@@ -34,14 +34,15 @@ from .adapters.cookies import is_logged_in, load_cookies_from_config
 from .adapters.sign_py import (PySignProvider, report_transport_name,
                                user_agent_from_device_info)
 from .adapters.source_pc import PcSource, ProbeResult
-from .archive import fetch_cover, finalize, probe_audio, save_cover
+from .archive import probe_audio
 from .config import load_config
 from .domain.models import (AlbumMeta, Quality, parse_album_id, parse_track_id,
                             type_score)
 from .errors import XmdError
+from .library import archive_album, meta_from_store, ready_to_archive
 from .maintenance import renumber_album
 from .naming import (album_folder, book_name, clean_title, index_width,
-                     safe_name, track_path)
+                     safe_name)
 from .net import HttpClient
 from .notify import Notifier, warn_if_silent
 from .ratelimit import RateLimiter
@@ -387,7 +388,12 @@ def cmd_run(args) -> int:
 
 
 def cmd_archive(args) -> int:
-    """把已落地的文件归档进媒体库：搬移 → 改正后缀 → 写标签 → 嵌封面。"""
+    """把已落地的文件归档进媒体库：搬移 → 改正后缀 → 写标签 → 嵌封面。
+
+    下载流程会在整张专辑下完后自动做这件事（`runner._settle_album`），
+    这个命令留给两种场景：想先看后几集、不等下完就把已有章节收进库的，
+    以及从旧版本升上来、文件还堆在暂存区没搬的用户。
+    """
     cfg = load_config(args.config)
     album_id = parse_album_id(args.target)
     library = Path(args.library) if args.library else cfg.library_dir
@@ -399,123 +405,42 @@ def cmd_archive(args) -> int:
     db = Path(args.db) if args.db else cfg.data_dir / "tasks.db"
     store = Store(db)
     try:
-        album = store.album(album_id)
-        if not album:
+        if not store.album(album_id):
             print(f"[error] 任务库里没有专辑 {album_id}，先跑 stillstream run 再归档",
                   file=sys.stderr)
             return 1
 
-        meta = AlbumMeta(album_id=album_id, title=album.get("title") or "")
-        meta.author = album.get("author") or ""
-        meta.narrator = album.get("narrator") or ""
-        meta.cover_url = album.get("cover_url") or ""
-
+        ready, why = ready_to_archive(store, album_id)
         http = HttpClient(cfg.impersonate, cfg.timeout)
-        try:
-            fetched = fetch_album_meta(http, album_id)
-        except Exception as e:        # noqa: BLE001 - 归档不该因元信息中断
-            print(f"[warn] 元信息拉取失败，用任务库缓存：{e}")
-        else:
-            meta.title = fetched.title or meta.title
-            meta.author = fetched.author or meta.author
-            meta.narrator = fetched.narrator or meta.narrator
-            meta.cover_url = fetched.cover_url or meta.cover_url
-            meta.category = fetched.category or ""
-
-        total = int(album.get("total") or 0)
-        folder = album_folder(meta)
-        dest_root = Path(library) / folder
-        budget = max(60, 240 - len(str(dest_root)))
-
-        rows = [r for r in store.all_tracks(album_id) if r.state == "done"]
-        if not rows:
-            print(f"专辑 {album_id} 还没有已完成的章节。")
-            return 0
-
+        meta = meta_from_store(store, album_id)
         print(f"专辑   {meta.title}   [{album_id}]")
-        print(f"目录   {dest_root}")
-        print(f"待归档 {len(rows)} 集")
-
-        cover = None if args.dry_run else fetch_cover(http, meta.cover_url)
-        if cover:
-            try:
-                cover_path = save_cover(cover, dest_root)
-                print(f"封面   {cover_path.name}（{len(cover) / 1024:.0f} KB）")
-            except OSError as e:
-                print(f"[warn] 封面写入失败：{e}")
+        print(f"目录   {Path(library) / album_folder(meta)}")
+        if not ready:
+            print(f"[warn] {why}——这次会把已有的章节先收进库，缺的下完再补。")
         print()
 
-        moved = skipped = missing = failed = 0
-        samples: list[tuple[str, object]] = []
-
-        for row in rows:
-            src = Path(row.path) if row.path else None
-            if not src or not src.exists():
-                missing += 1
-                print(f"  {row.idx:>4}  源文件不存在：{row.path or '(空)'}")
-                continue
-
-            title = clean_title(row.title, meta.title)
-            ext = src.suffix or ".m4a"
-            dest = dest_root / track_path(row.idx, title, ext, total=total,
-                                          max_chars=budget)
-
-            if args.dry_run:
-                print(f"  {row.idx:>4}  {src.name}  →  {dest.name}")
-                moved += 1
-                continue
-
-            in_place = dest.exists() and dest.resolve() == src.resolve()
-            if dest.exists() and not in_place:
-                print(f"  {row.idx:>4}  跳过（目标已存在）：{dest.name}")
-                skipped += 1
-                continue
-            if in_place and not args.retag:
-                skipped += 1
-                continue
-
-            try:
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                if not in_place:
-                    shutil.move(str(src), str(dest))
-            except OSError as e:
-                failed += 1
-                print(f"  {row.idx:>4}  搬移失败：{e}")
-                continue
-
-            try:
-                dest, info = finalize(
-                    dest, title=title, album=book_name(meta),
-                    artist=meta.author or meta.narrator or "", index=row.idx,
-                    total=total, genre=meta.category or "",
-                    comment=f"ximalaya:{album_id}/{row.track_id}", cover=cover)
-            except XmdError as e:
-                failed += 1
-                print(f"  {row.idx:>4}  标签失败：{e}")
-                continue
-
-            store.mark(row.track_id, "done", path=str(dest),
-                       bitrate=info.bitrate or row.bitrate,
-                       file_size=dest.stat().st_size)
-            moved += 1
-            if len(samples) < 5:
-                samples.append((dest.name, info))
+        result = archive_album(store, album_id, library=Path(library), http=http,
+                               refresh_meta=True, retag=args.retag,
+                               dry_run=args.dry_run, log=print)
     finally:
         store.close()
 
     print()
-    print(f"归档   {moved} 集入位    {skipped} 集跳过    "
-          f"{missing} 集源缺失    {failed} 集失败")
-    print(f"目录   {dest_root}")
-    for name, info in samples:
+    print(f"归档   {result.moved + result.in_place} 集入位    "
+          f"{result.skipped} 集跳过    {result.missing} 集源缺失    "
+          f"{result.failed} 集失败")
+    print(f"目录   {result.dest_root}")
+    for name, info in result.samples:
         minutes = info.duration / 60 if info.duration else 0
         print(f"  {name[:52]:<52} {minutes:5.1f} 分钟  "
               f"{info.bitrate:>3}k  {info.kind}")
+    for line in result.errors:
+        print(f"  [warn] {line}")
     if args.dry_run:
         print("\n（--dry-run：未搬移、未写标签）")
     else:
         print("\n下一步：在 Ting Reader 后台点一次『完整扫描』。")
-    return 0 if failed == 0 and missing == 0 else 1
+    return 0 if result.ok else 1
 
 
 # ---------- 任务队列 ----------
@@ -604,6 +529,38 @@ def cmd_jobs(args) -> int:
 
 TRACK_LABEL = {"pending": "排队", "done": "完成", "failed": "失败",
                "forbidden": "无权限", "skipped": "跳过"}
+
+
+def cmd_order(args) -> int:
+    """调整队列顺序；不带 target 就只打印当前顺序。
+
+    队列是**顺序执行**的（并发会同时吃掉几份配额，风控信号也混在一起），
+    所以「谁先跑」就是下载顺序本身。想先听某本书，把它挪到队首即可。
+    """
+    cfg = load_config(args.config)
+    store = Store(_db_path(cfg, args.db))
+    try:
+        if args.target:
+            album_id = parse_album_id(args.target)
+            if not store.job(album_id):
+                print(f"[error] {album_id} 不在队列里", file=sys.stderr)
+                return 1
+            store.move_job(album_id, args.to_opt or args.where or "top")
+        rows = store.jobs()
+    finally:
+        store.close()
+
+    if not rows:
+        print("队列为空。用 `stillstream add <albumId>` 添加任务。")
+        return 0
+    for i, r in enumerate(rows, 1):
+        total = r["track_count"] or 0
+        done = r["done_count"] or 0
+        label = JOB_LABEL.get(r["state"], r["state"])
+        print(f"{i:>3}. {r['album_id']:<12} {label:<6} "
+              f"{done}/{total or '?'}  "
+              f"{safe_name(r['title'], drop_after_pipe=True, maxlen=34, default='-')}")
+    return 0
 
 
 def _pad(text: str, width: int, *, right: bool = False) -> str:
@@ -1224,7 +1181,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="曲间随机间隔秒，如 9,16（默认读 [rate]）")
     r.add_argument("--staging", default=None, help="落地目录（默认 data_dir/staging）")
     r.add_argument("--library", default=None,
-                   help="媒体库目录；指定后直接下到这里并写标签（默认读 [paths]）")
+                   help="媒体库目录；整本下完后整体入库并写标签（默认读 [paths]）")
     r.add_argument("--db", default=None, help="任务库路径（默认 data_dir/tasks.db）")
     r.add_argument("--requeue", action="store_true", help="把失败章节重新排队")
     r.add_argument("--no-sync", action="store_true",
@@ -1258,6 +1215,19 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--repair", action="store_true",
                    help="把「状态 done 但文件不在」的集退回队列（只改状态，不动文件）")
     g.set_defaults(func=cmd_gaps)
+
+    od = sub.add_parser("order", help="调整队列顺序（下先下哪本）")
+    od.add_argument("target", nargs="?", default=None,
+                    help="albumId 或 /album/<id>；省略则只打印当前顺序")
+    # 位置参数和 --to 都收：手打字时 `order 1912 top` 最顺，脚本里
+    # `order 1912 --to bottom` 更清楚，两个写法指同一件事。
+    od.add_argument("where", nargs="?", default=None,
+                    choices=list(Store.JOB_ORDER),
+                    help="挪到哪：队首/上一位/下一位/队尾（默认 top）")
+    od.add_argument("--to", dest="to_opt", default=None,
+                    choices=list(Store.JOB_ORDER), help="同位置参数")
+    od.add_argument("--db", default=None, help="任务库路径")
+    od.set_defaults(func=cmd_order)
 
     pa = sub.add_parser("pause", help="暂停任务（当前集下载完生效）")
     pa.add_argument("targets", nargs="+", help="一个或多个 albumId")

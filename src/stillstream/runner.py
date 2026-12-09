@@ -23,12 +23,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .adapters.catalog import fetch_album_meta
-from .archive import AudioInfo, fetch_cover, finalize, fix_extension, save_cover
 from .domain.models import AlbumMeta, Quality
 from .errors import (AuthError, CircuitOpenError, RiskControlError,
                      SignError, XmdError)
-from .naming import (GROUP_SIZE, album_folder, book_name, clean_title,
-                     group_dir, index_width, track_path)
+from .library import (archive_album, prune_empty_album_dir, ready_to_archive,
+                      scan_gaps)
+from .naming import (GROUP_SIZE, album_folder, clean_title, group_dir,
+                     index_width, track_path)
 from .ratelimit import RateLimiter, fmt_span
 from .store import Store
 
@@ -163,10 +164,32 @@ def run_album(cfg, album_id: str, *,
               on_track=None,
               should_stop=None,
               notify=None,
-              log=print) -> RunReport:
+              log=print,
+              _revisit: int = 0,
+              _quiet_start: bool = False) -> RunReport:
+    """跑一张专辑。
+
+    `_revisit` / `_quiet_start` 是内部参数，只给「对账发现缺件后重跑一轮」
+    那条路径用：前者防止对账与下载无限互相踢皮球，后者避免为同一件事推
+    两条「开始下载」。
+    """
     started = time.time()
     quality = quality or Quality.parse(cfg.quality)
     report = RunReport(album_id=album_id)
+
+    def _revisit_album() -> RunReport:
+        """对账退回队列之后补跑一轮。
+
+        `sync=False`：刚同步过章节列表，再拉一次几十个请求纯属浪费。
+        `notify` 照常传：完成推送要发，但 `_quiet_start` 会压掉「开始下载」
+        ——用户看到的是同一件事，不该收两条推送。
+        """
+        return run_album(
+            cfg, album_id, source=source, store=store, limiter=limiter,
+            http=http, quality=quality, staging=staging, library=library,
+            max_tracks=None, dry_run=dry_run, sync=False,
+            on_track=on_track, should_stop=should_stop, notify=notify,
+            log=log, _revisit=_revisit + 1, _quiet_start=True)
 
     # 1-2) 章节列表 + 元信息。--no-sync 且库里有数据时全走缓存：
     #      2632 集的列表要 89 次请求，反复 --limit 试跑时这笔开销不该重复付。
@@ -226,26 +249,28 @@ def run_album(cfg, album_id: str, *,
 
     staging = Path(staging) if staging else (cfg.staging_dir or
                                              cfg.data_dir / "staging")
-    # 配了 library 就直接下到媒体库目录，省一次搬移；否则留在 staging
-    album_dir = (Path(library) / folder) if library else (staging / folder)
+    # 一律先落到暂存区。配了媒体库时，等这张专辑「该下的都下完了」再整体
+    # 搬过去（`library.archive_album`）——边下边进库的话，Ting Reader 那类
+    # 扫描器看到的就是一本残书：150 集里躺着 3 集，还混着没写完的 `.part`。
+    album_dir = staging / folder
     # Windows MAX_PATH=260 是字符数；给专辑目录之外的固定开销留 20 字符余量
     path_budget = max(60, 240 - len(str(album_dir)))
-
-    cover_bytes = None
-    if library and meta.cover_url:
-        cover_bytes = fetch_cover(http, meta.cover_url)
-        if cover_bytes:
-            try:
-                cover_path = save_cover(cover_bytes, album_dir)
-                log(f"封面   {cover_path.name}"
-                    f"（{len(cover_bytes) / 1024:.0f} KB）")
-            except OSError as e:
-                log(f"[warn] 封面写入失败：{e}")
 
     pending = store.pending(album_id, limit=max_tracks)
     report.planned = len(pending)
     if not pending:
         log("没有待下载章节（全部已完成）。")
+        # 已经全下完的专辑也要走一遍收尾：上一次可能因为进程被杀、
+        # 容器重启、或者干脆是升级前的老任务，文件还堆在暂存区没入库。
+        if _settle_album(album_id, store=store, library=library, http=http,
+                         album_dir=album_dir, report=report, dry_run=dry_run,
+                         revisit=_revisit, notify=notify, log=log):
+            retry = _revisit_album()
+            report.done += retry.done
+            report.failed += retry.failed
+            report.planned += retry.planned
+            report.stopped = retry.stopped
+            report.failures.extend(retry.failures)
         report.elapsed = time.time() - started
         return report
 
@@ -261,11 +286,12 @@ def run_album(cfg, album_id: str, *,
         return report
 
     total = len(pending)
-    _emit(notify, "start", f"开始下载：{report.title or album_id}",
-          f"本次处理 {total} 集" +
-          (f"，专辑共 {album.total} 集" if album.total else "") + "。",
-          album=report.title or album_id, album_id=album_id,
-          total=album.total or total, left=total)
+    if not _quiet_start:
+        _emit(notify, "start", f"开始下载：{report.title or album_id}",
+              f"本次处理 {total} 集" +
+              (f"，专辑共 {album.total} 集" if album.total else "") + "。",
+              album=report.title or album_id, album_id=album_id,
+              total=album.total or total, left=total)
     risk_notified = False          # 这一张专辑只推第一条风控，别刷屏
     channel = ""                   # 上一集走的是哪个通道，变了才打日志
     for pos, row in enumerate(pending, 1):
@@ -400,9 +426,8 @@ def run_album(cfg, album_id: str, *,
                 break
         if existing:
             cand, dest = existing
-            if library:
-                dest, info = _finalize(dest, meta, album_id, row, title,
-                                       total_hint, cover_bytes, log)
+            # 不在这里写标签：文件还在暂存区，等整本入库时统一写一次。
+            # mutagen 改标签要整文件重写，暂存区写完再搬等于白写一遍。
             store.mark(row.track_id, "done", path=str(dest), qtype=cand.type,
                        bitrate=cand.bitrate, file_size=dest.stat().st_size,
                        note="")
@@ -433,41 +458,97 @@ def run_album(cfg, album_id: str, *,
             continue
 
         cand, dest, size = saved
-        info = AudioInfo()
-        if library:
-            dest, info = _finalize(dest, meta, album_id, row, title,
-                                   total_hint, cover_bytes, log)
-            size = dest.stat().st_size if dest.exists() else size
         store.mark(row.track_id, "done", path=str(dest), qtype=cand.type,
-                   bitrate=info.bitrate or cand.bitrate, file_size=size, note="")
+                   bitrate=cand.bitrate, file_size=size, note="")
         report.done += 1
         limiter.mark_ok()
-        measured = f"  实测 {info.bitrate}k" if info.bitrate else ""
-        log(f"{prefix}  {cand.type:<8} {size / 1048576:.1f} MB{measured}"
+        log(f"{prefix}  {cand.type:<8} {size / 1048576:.1f} MB"
             f"  → {dest.name}")
+
+    # ---- 收尾：先补缺，再整本入库 ----
+    # 顺序不能反。先入库再补缺，媒体库里会多出一本「看着完整」的残书，
+    # 而且下一次对账还得从库里往外挑文件。
+    if _settle_album(album_id, store=store, library=library, http=http,
+                     album_dir=album_dir, report=report, dry_run=dry_run,
+                     revisit=_revisit, notify=notify, log=log):
+        retry = _revisit_album()
+        report.done += retry.done
+        report.skipped += retry.skipped
+        report.failed += retry.failed
+        report.forbidden += retry.forbidden
+        report.planned += retry.planned
+        report.stopped = retry.stopped
+        report.failures.extend(retry.failures)
 
     report.elapsed = time.time() - started
     return report
+
+
+def _settle_album(album_id: str, *, store, library, http, album_dir: Path,
+                  report: RunReport, dry_run: bool, revisit: int,
+                  notify=None, log=print) -> bool:
+    """一张专辑跑完之后的三件事：对账补缺、（配了媒体库时）整本入库。
+
+    对账**不依赖媒体库**：没配 `library_dir` 的用户同样会碰到「任务列表
+    100%，盘上少几集」——文件被删、被挪走、换了盘符。这一步是修数据，
+    不是归档的一部分，所以放在最前面单独做。
+
+    返回 True 表示「已把缺件退回队列，调用方应该重跑一轮」。`revisit`
+    保证只重跑一次：真下不动的集如果一直被退回来，对账和下载就会无限
+    互相踢皮球。
+    """
+    if dry_run:
+        return False
+    if report.stopped:
+        # 暂停/风控/用户停止：这本书还没下完，不入库。
+        return False
+
+    ready, why = ready_to_archive(store, album_id)
+    if ready:
+        ghosts = scan_gaps(store, album_id)
+        if ghosts:
+            if revisit >= 1:
+                log(f"[warn] 重下之后仍有 {len(ghosts)} 集找不到文件，"
+                    f"先入库其余章节")
+            else:
+                n = store.reopen([t.track_id for t in ghosts])
+                log(f"对账   {n} 集记录为「完成」但文件不在，退回队列重下")
+                return True
+    else:
+        if library:
+            log(f"入库   暂不入库（{why}），文件留在暂存区")
+        return False
+
+    if not library:
+        return False
+
+    before = store.counts(album_id).get("done", 0)
+    result = archive_album(store, album_id, library=library, http=http,
+                           log=log)
+    if result.moved or result.in_place:
+        log(f"入库   {result.brief()}  → {result.dest_root}")
+        for name, info in result.samples:
+            minutes = info.duration / 60 if info.duration else 0
+            log(f"       {name[:52]:<52} {minutes:5.1f} 分钟  "
+                f"{info.bitrate:>3}k  {info.kind}")
+        prune_empty_album_dir(album_dir)
+        _emit(notify, "album_archived", f"《{report.title or album_id}》已入库",
+              f"{before} 集已移入媒体库，可以在阅读器里打开这本书了。",
+              album=report.title or album_id, album_id=album_id,
+              total=before)
+    if result.missing:
+        log(f"[warn] 入库时有 {result.missing} 集源文件缺失："
+            f"{result.errors[0] if result.errors else ''}")
+    if result.failed:
+        log(f"[warn] 入库有 {result.failed} 集失败："
+            f"{result.errors[0] if result.errors else ''}")
+    return False
 
 
 def _dest_for(album_dir: Path, index: int, title: str, ext: str,
               total: int, *, max_chars: int = 240) -> Path:
     return album_dir / track_path(index, title, ext, total=total,
                                   max_chars=max_chars)
-
-
-def _finalize(dest: Path, meta, album_id: str, row, title: str, total: int,
-              cover: bytes | None, log=print):
-    """改正后缀 + 写标签；失败只告警，不让这一集作废。"""
-    try:
-        return finalize(
-            dest, title=title, album=book_name(meta),
-            artist=meta.author or meta.narrator or "", index=row.idx,
-            total=total, genre=meta.category or "",
-            comment=f"ximalaya:{album_id}/{row.track_id}", cover=cover)
-    except XmdError as e:
-        log(f"      [warn] {e}（文件保留，重新归档可补）")
-        return fix_extension(dest), AudioInfo()
 
 
 def _download_first(http, chain, *, album_dir: Path, index: int, title: str,

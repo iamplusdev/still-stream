@@ -35,7 +35,7 @@ Windows 上下了一半，把 `data/` 和媒体库搬到 NAS，接着下不会�
 
 - [快速开始](#快速开始)（Docker / Windows / Linux，第一次填 Cookie）
 - [为什么叫「静流」](#为什么叫静流)
-- [能做什么](#能做什么)（相对两个上游新增的六件事）
+- [能做什么](#能做什么)（相对两个上游新增的七件事）
 - [项目参考与致谢](#项目参考与致谢)
 - [命令一览](#命令一览) · [命名与归档](#命名与归档) · [配置](#配置)
 - [常见问题](#常见问题)
@@ -49,7 +49,7 @@ Windows 上下了一半，把 `data/` 和媒体库搬到 NAS，接着下不会�
 ### Docker（NAS / 服务器，最省事）
 
 镜像已发布到 Docker Hub：[`iamplusdev/still-stream`](https://hub.docker.com/r/iamplusdev/still-stream)
-（`latest` 跟主干，另有 `0.2.7` / `0.2` 版本 tag）。
+（`latest` 跟主干，另有 `0.2.8` / `0.2` 版本 tag）。
 
 ```bash
 mkdir -p ~/still-stream/{config,data,library}
@@ -69,8 +69,9 @@ docker run -d --name still-stream --restart unless-stopped \
 里生成一份（只写你改过的项）。
 
 三个挂载各有分工：`/config` 放配置（Cookie、音质、限速、访问口令），`/data` 放任务库
-`tasks.db` 和还没归档的原始音频，`/library` 是媒体库——Ting Reader 之类直接扫这里，
-也可以指到你 NAS 上已有的目录。
+`tasks.db` 和正在下的音频，`/library` 是媒体库——Ting Reader 之类直接扫这里，
+也可以指到你 NAS 上已有的目录。**一本专辑的章节全部下完，才整体从 `/data` 搬进
+`/library`**（对账干净了才搬，细节见[「先暂存、整本入库」](#2-先暂存整本入库)）。
 
 用 compose 的话（从源码构建，或删掉 `build:` 四行直接拉镜像）：
 
@@ -159,7 +160,27 @@ stillstream run                    # 探完水再跑整个队列
   这里用 `mutagen` 嗅探真实格式——纯 Python，NAS 上不用装 ffmpeg。
 - **`renumber`**：命名规则改了、或从别的工具搬来一堆文件，只改名不重下。
 
-### 2. 限速与风控
+### 2. 先暂存、整本入库
+
+配了媒体库目录（`[paths] library_dir` 或 `--library`）之后，音频**不会**边下边往
+媒体库里塞，而是先在 `/data/staging` 里下完：
+
+1. 每集写成 `03 标题.m4a.part`，收完才改名——扫描器永远看不到半个文件；
+2. 这张专辑的待下、待重试都清零（`forbidden` / `skipped` 不挡，会员专享本来
+   就下不动），才开始收尾；
+3. 收尾先**三方对账**：章节清单 × 每集状态 × 磁盘。状态说 done、文件却不
+   在的集退回队列重下一轮（这种「幽灵集」正是「一个专辑中间少几集」的元凶）；
+4. 对账干净了，整本搬到媒体库、写标签、嵌封面，`tasks.db` 里的路径同步改成
+   库里那条，然后推一条「已入库」。
+
+这么做是因为 Ting Reader 这类扫描器看的是**目录快照**：边下边写，用户读到的
+是一本 150 集里只躺 3 集、还夹着 `.part` 的残书；而 2632 集的整本等全部下完
+才出现，通常要几天。两者的取舍是——一本书要么完整出现，要么先不出现。
+
+想提前读已下的章节，用 `stillstream archive <albumId>` 手动入库一次，
+缺的下完会自动补齐。对账结果也能单独看：`stillstream gaps <albumId>`。
+
+### 3. 限速与风控
 
 三层闸串联，每层都可能让请求先等一等：
 
@@ -179,7 +200,7 @@ stillstream run                    # 探完水再跑整个队列
 > 上游 JS 版的 `-s` 是「0.5~5s/曲」，均值 2.75s ≈ **1300 曲/h**，而它自己
 > README 写的封控线是 400/h。「开了慢速还是被风控」不是运气问题。
 
-### 3. 队列与任务状态机
+### 4. 队列与任务状态机
 
 - 多专辑队列，按入队顺序串行跑（并发会混淆风控信号，也分不清是哪本专辑惹的）；
 - `running / pending / paused / failed / done` 状态落 SQLite，**每集落地后才写库**，
@@ -188,9 +209,12 @@ stillstream run                    # 探完水再跑整个队列
   这之前页面会把它标成「已中断」而不是假装还在下，点「继续」就能接回；
   暂停的任务在「开始下载」时恢复；失败章节按 `tries` 上限重试，撞满的不再重锤；
 - 暂停/继续/停止可作用于**整条队列**，也可以对单个任务操作；
+- **顺序可以手动改**：任务卡拖拽、卡上的「↑ 置顶」按钮（手机上没有拖拽，靠它），
+  或 `stillstream order <albumId> top|up|down|bottom`。顺序只存 `order_no` 一列，
+  每次提交都按完整顺序重写全表——老库里一堆 `order_no=0` 也不会排不动；
 - `--limit N` 是**整轮共享的预算**（跨专辑递减），不是每张专辑都给 N 集。
 
-### 4. Web 控制台
+### 5. Web 控制台
 
 - **先识别、再入队**：粘贴专辑 ID 或链接，先显示标题、封面、集数、音频总量、
   预计下载时长；确认无误再点「加入队列」。批量粘贴支持多个，一次识别成卡片。
@@ -199,7 +223,8 @@ stillstream run                    # 探完水再跑整个队列
 - **每个任务自己一套按钮**：任务卡上的「开始 / 暂停 / 删除」只作用这一张；线程正忙时
   点「开始」不会打断当前专辑，只把它排到队首。
 - 四个统计格压成一条横带，正在下载的信息收进顶栏的一行播报（专辑、第几集、细进度条）。
-- 任务卡显示进度条、已下/总集数、预计剩余时间，失败可一键重试。
+- 任务卡左边是环形百分比，右边是「置顶 / 开始或暂停 / 删除」，中间一行放集数、
+  预计剩余和当前状态；拖动卡片就能改下载顺序，松手即生效。
 - 设置页改完即写 `config.toml`（保留原行尾），日志页增量拉取。
 - 轮询走单接口 `/api/board` 并带 `rev` 指纹，数据没变只回「没变」；标签页切到后台
   就停掉轮询，回来先强制取一次——不为一屏看不见的界面白烧请求；
@@ -207,14 +232,14 @@ stillstream run                    # 探完水再跑整个队列
 - 无构建步骤：`ui.html` + `ui.css` + 入口 `ui.js`，页面逻辑按原生 ES module
   拆在 `web/ui/`（`core` / `jobs` / `settings` / `logs` / `board`），标准库直接托管。
 
-### 5. 消息推送
+### 6. 消息推送
 
 一条消息 = 往 URL POST 一次 body，任何「POST 一段 JSON」的服务都能接
 （自建机器人 / Bark / Server酱 / ntfy / 飞书）。模板支持占位符
 `{t}` `{log}` `{level}` `{event}` `{album}` `{done}` `{total}` `{left}` `{failed}`
 `{forbidden}` `{cooldown}` `{elapsed}` `{time}`，发送失败只丢这一条，不拖住下载。
 
-### 6. 纯 Python，不需要 Node 和浏览器
+### 7. 纯 Python，不需要 Node 和浏览器
 
 签名（付费集 `baseInfo` 要真实设备指纹）在本地用 Python 生成，不依赖 Chrome
 Profile、也不需要 Node sidecar。整个项目只用标准库 + `requests` / `pycryptodome` /
@@ -253,12 +278,13 @@ Profile、也不需要 Node sidecar。整个项目只用标准库 + `requests` /
 | `album <albumId>` | 列出专辑章节与元信息 |
 | `add <albumId…>` | 加入下载队列（`--no-fetch` 不查元信息） |
 | `jobs` | 查看任务队列与进度（`--json`） |
+| `order <albumId> <top\|up\|down\|bottom>` | 手动调队列顺序（网页上拖卡片是同一件事） |
 | `gaps [albumId]` | **缺集定位**：任务库 × 磁盘三方对账，列出该有没有的集和原因（`--all` / `--json` / `--repair`） |
 | `run [albumId]` | 给专辑下这一张；不给则跑完整个队列 |
 | `pause` / `resume` | 暂停 / 恢复（可按专辑，也可整队） |
 | `rm <albumId>` | 删除任务（`--with-files` 连文件一起删） |
 | `renumber <albumId>` | 按当前规则重排编号（只改名，不重下） |
-| `archive <albumId>` | 归档进媒体库：搬位 + 改名 + 标签 + 封面（`--retag` 重写标签） |
+| `archive <albumId>` | 手动归档进媒体库：整本下完后会自动做，这条用来提前入库 |
 | `web` | 启动浏览器控制台（`--host` `--port` `--open` `--no-autostart`） |
 
 常用 `run` 参数：
@@ -269,7 +295,7 @@ Profile、也不需要 Node sidecar。整个项目只用标准库 + `requests` /
 | `--per-hour N` | 每小时**集数**上限，默认 300 |
 | `--gap 9,16` | 曲间随机间隔秒 |
 | `--staging PATH` | 原始落盘目录，默认 `data_dir/staging` |
-| `--library PATH` | 直接下进媒体库并写标签 |
+| `--library PATH` | 媒体库目录：整本下完后整体入库并写标签 |
 | `--no-sync` | 用任务库缓存，跳过章节列表刷新 |
 | `--requeue` | 把失败章节重新排队（清零重试次数） |
 
@@ -503,7 +529,7 @@ still-stream/
 ├── tools/               set-version.py（一处改版本）、check-site.py（官网自检）、诊断脚本
 ├── .github/workflows/   ci / docker-publish / site-deploy / hub-description
 ├── docs/                设计规格（设计-静流.md）、控制台截图
-├── tests/               266 条测试（含真实录音样本的标识向量）
+├── tests/               292 条测试（含真实录音样本的标识向量）
 └── config.example.toml  配置模板```
 
 ---
@@ -511,7 +537,7 @@ still-stream/
 ## 开发
 
 ```bash
-python -m pytest -q                    # 266 passed
+python -m pytest -q                    # 292 passed
 python -m compileall -q src
 python tools/set-version.py --check    # 五处版本号是否同一个值
 python tools/check-site.py             # 官网自检：死链、根绝对路径、.nojekyll
@@ -540,7 +566,7 @@ git tag v0.2.6 && git push origin v0.2.6
 ```
 
 **版本闸**是这套流程的核心：tag 说的版本、`pyproject.toml`、`__version__`、
-compose 钉的镜像 tag、README 那句「另有 `0.2.7` / `0.2` 版本 tag」必须是同一个值，
+compose 钉的镜像 tag、README 那句「另有 `0.2.8` / `0.2` 版本 tag」必须是同一个值，
 任何一个对不上就在构建之前失败——一个字节都推不出去。因为**推送不可逆**：
 被人拉走的那份 manifest 永远错着，而「回滚到 0.2.5」的前提是 `0.2.5` 指的一直是同一份镜像。
 

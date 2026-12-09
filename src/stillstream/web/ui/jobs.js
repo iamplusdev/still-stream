@@ -60,6 +60,15 @@ export function renderState(s) {
   $("#sLeftBar").style.width = leftPct + "%";
   $("#sJobsBar").style.width = jobsPct + "%";
   $("#sQuotaBar").style.width = Math.min(100, (used / Math.max(1, cap)) * 100) + "%";
+
+  // 总进度环：2πr，r=34 → 213.63
+  $("#sPct").textContent = String(Math.round(donePct));
+  $("#heroRing").style.strokeDashoffset = String(213.63 * (1 - donePct / 100));
+  // 副标题只补环上没画的：环给百分比，这里给绝对集数；「几本完成」右侧
+  // 「任务」那格已经说了，重复一遍只是占地方。
+  $("#sDoneOf").textContent = q.total
+    ? `${q.done || 0} / ${q.total} 集`
+    : "队列还是空的";
   const hintParts = [];
   if (tripped) {
     // 剩余时间是秒，fmtHours 吃小时
@@ -100,18 +109,51 @@ export function renderState(s) {
    节点，之后只改文字/宽度/状态标签，状态没变连按钮都不动。 */
 const jobNodes = new Map();      // album_id → { card, refs, state }
 
+/* 环形进度：比横条更适合「一眼看整本读到哪」。
+   周长 2πr，r=15.5 → 97.39。用 dashoffset 控制填充，不做动画时也不闪。 */
+const RING_C = 2 * Math.PI * 15.5;
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+function buildRing() {
+  const box = el("div", "job-ring");
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 36 36");
+  svg.setAttribute("aria-hidden", "true");
+  const bg = document.createElementNS(SVG_NS, "circle");
+  bg.setAttribute("cx", "18"); bg.setAttribute("cy", "18");
+  bg.setAttribute("r", "15.5"); bg.setAttribute("class", "ring-bg");
+  const fg = document.createElementNS(SVG_NS, "circle");
+  fg.setAttribute("cx", "18"); fg.setAttribute("cy", "18");
+  fg.setAttribute("r", "15.5"); fg.setAttribute("class", "ring-fg");
+  fg.setAttribute("stroke-dasharray", String(RING_C.toFixed(2)));
+  fg.setAttribute("stroke-dashoffset", String(RING_C.toFixed(2)));
+  svg.append(bg, fg);
+  const pct = el("span", "ring-pct", "0");
+  box.append(svg, pct);
+  return { box, fg, pct };
+}
+
+const ICON_UP = `<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M8 3.5 12 8H4z" fill="currentColor"/><path d="M4 11.5h8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>`;
+const ICON_TRASH = `<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.2h5.8l.6-8.2"/></svg>`;
+const ICON_GRIP = `<svg viewBox="0 0 10 16" width="10" height="16" aria-hidden="true"><g fill="currentColor"><circle cx="3" cy="4" r="1.2"/><circle cx="7" cy="4" r="1.2"/><circle cx="3" cy="8" r="1.2"/><circle cx="7" cy="8" r="1.2"/><circle cx="3" cy="12" r="1.2"/><circle cx="7" cy="12" r="1.2"/></g></svg>`;
+
 /* 每张任务自己的按钮。语义刻意和网盘一致：
    - 能跑就显示「开始」（待下 / 已暂停 / 中途断了 / 失败重试前）
    - 正在跑就显示「暂停」，且在跑的那张点暂停＝整体暂停（线程只有一条）
    - 「删除」永远在最后，破坏性操作用红色并且要二次确认 */
 function actionButtons(job) {
   const wrap = el("div", "job-side");
-  const mk = (text, cls, fn) => {
-    const b = el("button", "btn sm" + (cls ? " " + cls : ""), text);
+  const mk = (html, cls, fn, title) => {
+    const b = el("button", "btn sm" + (cls ? " " + cls : ""), html);
+    b.innerHTML = html;                 // 允许内联 SVG 图标
+    if (title) { b.title = title; b.setAttribute("aria-label", title); }
+    b.draggable = false;                // 别让点按钮变成拖卡片
     b.onclick = fn;
     wrap.appendChild(b);
     return b;
   };
+  mk(ICON_UP, "icon-only", () => jobAction(job.album_id, "move", { to: "top" }),
+     "置顶：下一本就先下它");
   if (job.state === "failed") {
     // 失败任务必须先把 failed 的章节重排回 pending，只改任务状态是跑不动的
     mk("重试", "", () => jobAction(job.album_id, "retry"));
@@ -124,41 +166,47 @@ function actionButtons(job) {
   } else if (job.state === "pending") {
     mk("开始", "", () => jobAction(job.album_id, "start"));
   }
-  mk("删除", "danger", () => confirmRemove(job));
+  mk(ICON_TRASH, "danger icon-only", () => confirmRemove(job), "删除任务");
   return wrap;
 }
 
+
 function buildJob(job) {
   const card = el("div", "card job");
+  card.dataset.id = job.album_id;
+
+  const grip = el("div", "job-grip");
+  grip.innerHTML = ICON_GRIP;
+  grip.title = "拖动可调整下载顺序";
+
+  const ring = buildRing();
+
+  const body = el("div", "job-body");
   const head = el("div", "job-head");
   const title = el("span", "job-title", job.title || "（未命名）");
-  const id = el("span", "job-id", "#" + job.album_id);
   const chip = el("span", "chip " + (job.state || "pending"), job.label || "");
-  head.appendChild(title);
-  head.appendChild(id);
-  head.appendChild(chip);
+  head.append(title, chip);
 
-  // 右侧一格装操作；进度条与数字挤在同一行，整张卡只有两行高
-  const side = el("div", "job-side");
-  const prog = el("div", "job-progress");
-  const bar = el("div", "bar");
-  const fill = el("i");
-  bar.appendChild(fill);
-  const row = el("div", "row");
+  const meta = el("div", "job-meta");
+  const id = el("span", "job-id", "#" + job.album_id);
   const countText = el("span");
   const etaText = el("span");
   const note = el("span", "job-note");
-  row.appendChild(countText);
-  row.appendChild(etaText);
-  row.appendChild(note);
-  prog.appendChild(bar);
-  prog.appendChild(row);
+  meta.append(id, countText, etaText, note);
 
-  card.appendChild(head);
-  card.appendChild(side);
-  card.appendChild(prog);
+  const bar = el("div", "bar");
+  const fill = el("i");
+  bar.appendChild(fill);
 
-  return { card, refs: { title, id, chip, countText, etaText, note, bar, fill, side },
+  body.append(head, meta, bar);
+
+  const side = el("div", "job-side");
+  card.append(grip, ring.box, body, side);
+
+  bindDrag(card, job);
+
+  return { card, refs: { title, id, chip, countText, etaText, note, bar, fill,
+                         side, ring, grip },
            state: "" };
 }
 
@@ -167,8 +215,8 @@ function updateJob(node, job) {
   refs.title.textContent = job.title || "（未命名）";
   refs.id.textContent = "#" + job.album_id;
 
-  refs.countText.innerHTML = job.track_count
-    ? `<b>${job.done_count}</b> / ${job.track_count} 集`
+  refs.countText.textContent = job.track_count
+    ? `${job.done_count} / ${job.track_count} 集`
     : "未同步章节";
   // 下完的任务「预计剩余」已经没有意义，那块位置改成说清什么时候下完的
   if (job.state === "done" && job.finished_at) {
@@ -176,11 +224,16 @@ function updateJob(node, job) {
   } else {
     refs.etaText.textContent = job.eta_hours ? "约 " + fmtHours(job.eta_hours) : "";
   }
-  // 备注并进同一行：以前它单独占一行，卡片一多就全是空白
   refs.note.textContent = job.note ? "· " + job.note : "";
   refs.note.title = job.note || "";
   refs.fill.style.width = (job.percent || 0) + "%";
   refs.bar.className = "bar" + (job.state === "done" ? " ok" : "");
+
+  const pct = Math.max(0, Math.min(100, job.percent || 0));
+  refs.ring.fg.style.strokeDashoffset = String(RING_C * (1 - pct / 100));
+  refs.ring.pct.textContent = Math.round(pct);
+  refs.ring.box.className = "job-ring" + (job.state === "done" ? " ok" : "") +
+    (job.state === "running" ? " live" : "");
 
   const chipCls = "chip " + (job.interrupted ? "interrupted" : job.state);
   refs.chip.className = chipCls;
@@ -197,7 +250,96 @@ function updateJob(node, job) {
   }
 }
 
+/* ---------------- 拖拽排序 ----------------
+   队列是顺序执行的，所以「排第几」就是「第几本下」，拖拽是最直观的
+   表达方式。桌面端拖，移动端用卡片上的「置顶」按钮兜底。
+   提交的是**完整顺序**：服务端只存 order_no 一列，全量重写最不容易出现
+   「到底插在谁前面」的歧义。 */
+function bindDrag(card, job) {
+  card.addEventListener("dragstart", (e) => {
+    store.dragging = job.album_id;
+    card.classList.add("dragging");
+    e.dataTransfer.effectAllowed = "move";
+    // Firefox 不设 data 就不会触发 drag
+    e.dataTransfer.setData("text/plain", job.album_id);
+  });
+
+  card.addEventListener("dragend", () => {
+    store.dragging = null;
+    card.classList.remove("dragging");
+    clearDropMarks();
+  });
+
+  card.addEventListener("dragover", (e) => {
+    const id = store.dragging;
+    if (!id || id === job.album_id) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    const r = card.getBoundingClientRect();
+    const after = e.clientY > r.top + r.height / 2;
+    card.classList.toggle("drop-after", after);
+    card.classList.toggle("drop-before", !after);
+  });
+
+  card.addEventListener("dragleave", () => {
+    card.classList.remove("drop-before", "drop-after");
+  });
+
+  card.addEventListener("drop", async (e) => {
+    e.preventDefault();
+    const id = store.dragging;
+    const after = card.classList.contains("drop-after");
+    clearDropMarks();
+    if (!id || id === job.album_id) return;
+
+    const ids = store.jobs.map((j) => j.album_id);
+    const from = ids.indexOf(id);
+    if (from < 0) return;
+    ids.splice(from, 1);
+    const anchor = ids.indexOf(job.album_id);
+    ids.splice(anchor + (after ? 1 : 0), 0, id);
+    try {
+      await api("/api/jobs/order", { method: "POST", body: { order: ids } });
+      toast("顺序已更新");
+      reload({ force: true });
+    } catch (err) { toast(err.message, "err"); }
+  });
+}
+
+function clearDropMarks() {
+  document.querySelectorAll(".job.drop-before, .job.drop-after")
+    .forEach((n) => n.classList.remove("drop-before", "drop-after"));
+}
+
+function emptyState() {
+  const box = el("div", "card empty");
+  box.innerHTML = `
+    <div class="empty-art" aria-hidden="true">
+      <svg viewBox="0 0 96 72" width="96" height="72" fill="none">
+        <rect x="14" y="12" width="68" height="48" rx="8"
+              stroke="currentColor" stroke-width="1.6" opacity=".35"/>
+        <path d="M30 30h36M30 40h24M30 50h16" stroke="currentColor"
+              stroke-width="1.8" stroke-linecap="round" opacity=".45"/>
+        <circle cx="72" cy="52" r="13" fill="var(--bg-elev)"
+                stroke="currentColor" stroke-width="1.6" opacity=".55"/>
+        <path d="M72 47v10M67 52h10" stroke="currentColor" stroke-width="1.8"
+              stroke-linecap="round" opacity=".8"/>
+      </svg>
+    </div>
+    <b>队列还是空的</b>
+    <p>粘贴专辑 ID 或链接，先识别集数与音质，再决定加不加进来。</p>`;
+  const add = el("button", "btn primary sm", "＋ 新增专辑");
+  add.onclick = () => {
+    const toggle = $("#btnToggleAdd");
+    if (toggle && toggle.getAttribute("aria-expanded") !== "true") toggle.click();
+  };
+  box.appendChild(add);
+  return box;
+}
+
 export function renderJobs(list) {
+  // 正在拖的时候别重排：轮询每两秒回来一次，会把拖到一半的卡片抽走
+  if (store.dragging) return;
   store.jobs = list;
   const box = $("#jobs");
   $("#queueCount").textContent = list.length ? String(list.length) : "";
@@ -209,10 +351,7 @@ export function renderJobs(list) {
   if (!list.length) {
     jobNodes.clear();
     box.innerHTML = "";
-    const empty = el("div", "card empty");
-    empty.appendChild(el("b", "", "还没有任务"));
-    empty.appendChild(document.createTextNode("点右上「＋ 新增专辑」把第一张加进来"));
-    box.appendChild(empty);
+    box.appendChild(emptyState());
     return;
   }
 
@@ -244,9 +383,9 @@ export function renderJobs(list) {
 }
 
 /* ---------------- 任务操作 ---------------- */
-async function jobAction(id, action) {
+async function jobAction(id, action, body) {
   try {
-    const r = await api(`/api/jobs/${id}/${action}`, { method: "POST" });
+    const r = await api(`/api/jobs/${id}/${action}`, { method: "POST", body });
     toast(r.message || "已提交");
     reload({ force: true });
   } catch (e) { toast(e.message, "err"); }

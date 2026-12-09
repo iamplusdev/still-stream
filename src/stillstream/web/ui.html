@@ -13,13 +13,33 @@
      永远在视野内，内容区自己滚（.wrap 是唯一的滚动容器）。 -->
 <header class="topbar">
   <div class="trow trow-main">
-    <div class="brand"><b>stillstream</b><small>静流</small></div>
+    <div class="brand">
+      <span class="logo" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none"
+             stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+          <path d="M4 9c2.2-2.4 4.4-2.4 6.6 0S15 11.4 17.2 9 21 6.6 21 6.6"/>
+          <path d="M4 14c2.2-2.4 4.4-2.4 6.6 0S15 16.4 17.2 14 21 11.6 21 11.6"/>
+          <path d="M4 19c2.2-2.4 4.4-2.4 6.6 0S15 21.4 17.2 19 21 16.6 21 16.6"
+                opacity=".45"/>
+        </svg>
+      </span>
+      <span class="brand-text"><b>静流</b><small>stillstream</small></span>
+    </div>
     <div class="status" id="status"><span class="dot"></span><span id="statusText">连接中…</span></div>
     <div class="spacer"></div>
     <div class="runbar">
-      <button class="btn primary sm" id="btnAllStart" title="把队列里所有任务跑起来（暂停的、失败的也接回）">全部开始</button>
-      <button class="btn sm" id="btnAllPause" title="当前这集下完后暂停">全部暂停</button>
-      <button class="btn sm" id="btnAllStop" title="本集开始前退出，不再自动开下一轮">全部停止</button>
+      <button class="btn primary sm" id="btnAllStart" title="把队列里所有任务跑起来（暂停的、失败的也接回）">
+        <svg viewBox="0 0 16 16" width="11" height="11" aria-hidden="true"><path d="M4.5 3l8 5-8 5z" fill="currentColor"/></svg>
+        全部开始
+      </button>
+      <button class="btn sm" id="btnAllPause" title="当前这集下完后暂停">
+        <svg viewBox="0 0 16 16" width="11" height="11" aria-hidden="true"><path d="M5 3h2.2v10H5zM8.8 3H11v10H8.8z" fill="currentColor"/></svg>
+        全部暂停
+      </button>
+      <button class="btn sm" id="btnAllStop" title="本集开始前退出，不再自动开下一轮">
+        <svg viewBox="0 0 16 16" width="11" height="11" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1.2" fill="currentColor"/></svg>
+        全部停止
+      </button>
       <button class="btn icon ghost" id="btnTheme" title="切换主题" aria-label="切换主题"></button>
     </div>
   </div>
@@ -45,23 +65,42 @@
 <main class="wrap" id="main">
   <!-- ========== 任务 ========== -->
   <section id="tab-jobs" role="tabpanel" aria-labelledby="tabBtn-jobs">
-    <!-- 四格压成一条：k/v 横排，一行 46px，原来竖排要 90px -->
+    <!-- 总进度环 + 四格指标：一屏之内既看得到「整件事走到哪」，也看得到
+         「这一小时跑了多少」。四个数字原来各占一格、彼此等权，看不出主次；
+         现在主进度独立成环，其余三个降为辅助指标。 -->
     <div class="card stats">
-      <div class="stat">
-        <span class="k">任务</span><b id="sJobs">–</b>
-        <i class="meter"><u id="sJobsBar"></u></i>
+      <div class="stats-hero">
+        <div class="hero-ring">
+          <svg viewBox="0 0 80 80" aria-hidden="true">
+            <circle class="ring-bg" cx="40" cy="40" r="34" stroke-width="6"></circle>
+            <circle class="ring-fg" id="heroRing" cx="40" cy="40" r="34"
+                    stroke-width="6" stroke-dasharray="213.6"
+                    stroke-dashoffset="213.6"></circle>
+          </svg>
+          <div class="hero-num"><b id="sPct">0</b><i>%</i></div>
+        </div>
+        <div class="hero-text">
+          <div class="hero-label">总进度</div>
+          <div class="hero-sub" id="sDoneOf">–</div>
+        </div>
       </div>
-      <div class="stat">
-        <span class="k">已完成</span><b id="sDone">–</b><small>集</small>
-        <i class="meter ok"><u id="sDoneBar"></u></i>
-      </div>
-      <div class="stat">
-        <span class="k">待下载</span><b id="sLeft">–</b><small>集</small>
-        <i class="meter warn"><u id="sLeftBar"></u></i>
-      </div>
-      <div class="stat">
-        <span class="k">本小时</span><b id="sQuota">–</b><small id="sQuotaCap"></small>
-        <i class="meter"><u id="sQuotaBar"></u></i>
+      <div class="stats-kpis">
+        <div class="stat">
+          <span class="k">任务</span><b id="sJobs">–</b>
+          <i class="meter"><u id="sJobsBar"></u></i>
+        </div>
+        <div class="stat">
+          <span class="k">已完成</span><b id="sDone">–</b><small>集</small>
+          <i class="meter ok"><u id="sDoneBar"></u></i>
+        </div>
+        <div class="stat">
+          <span class="k">待下载</span><b id="sLeft">–</b><small>集</small>
+          <i class="meter warn"><u id="sLeftBar"></u></i>
+        </div>
+        <div class="stat">
+          <span class="k">本小时</span><b id="sQuota">–</b><small id="sQuotaCap"></small>
+          <i class="meter"><u id="sQuotaBar"></u></i>
+        </div>
       </div>
     </div>
 
@@ -195,7 +234,7 @@
           <div class="card form-card">
             <div class="hd">
               <h3>目录</h3>
-              <p>音频先落到工作目录；填了媒体库目录就直接下进媒体库并写标签，Ting Reader 扫这里。</p>
+              <p>音频先落到工作目录；一本专辑的章节全部下完后，才整体搬进媒体库并写标签，Ting Reader 扫这里。</p>
             </div>
             <div class="bd">
               <div class="fields">

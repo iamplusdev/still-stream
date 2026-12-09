@@ -467,6 +467,11 @@ class Worker:
                     cfg, store=store, source=src, limiter=limiter,
                     http=self._http, album_id=album_id,
                     budget=self._budget, max_tracks=limit,
+                    # 音频先落暂存区，整张下完由 runner 收尾时搬进媒体库。
+                    # 以前这两项没传，网页端等于「配了 library_dir 也不入库」，
+                    # 文件永远堆在 /data/staging 里等人工归档。
+                    staging=cfg.staging_dir or (cfg.data_dir / "staging"),
+                    library=cfg.library_dir,
                     on_track=on_track,
                     on_album=lambda aid: self._enter_album(
                         aid, _job_title(store, aid)),

@@ -22,6 +22,9 @@ export const store = {
   tab: "jobs",
   timer: null,
   settingsDirty: false,
+  // 正在拖的那张任务卡。轮询回来时看到它非空就跳过重排——否则拖到一半
+  // 的卡片会被服务端的新顺序抽走，手一松就落到别处。
+  dragging: null,
 };
 
 /* token：URL 带一次就存起来并清掉地址栏，避免分享链接时泄露 */
