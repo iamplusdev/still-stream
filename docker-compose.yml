@@ -21,7 +21,7 @@ services:
     # 今天和三个月后拉到的是同一份镜像；`latest` 是浮动的，回滚到上一版这种事
     # 在它身上不存在。想跟主干就把下面这段换成 :latest，或者 `docker compose pull`
     # 前先改 version（发布流程由 tools/set-version.py 一起改，改漏了 CI 会拦）。
-    image: iamplusdev/still-stream:0.2.6
+    image: iamplusdev/still-stream:0.2.7
     build:
       context: .
       dockerfile: docker/Dockerfile

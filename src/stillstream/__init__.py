@@ -12,4 +12,4 @@
 - https://github.com/844704781/ximalaya_downloader （AGPL-3.0）
 """
 
-__version__ = "0.2.6"
+__version__ = "0.2.7"
