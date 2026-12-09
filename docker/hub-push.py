@@ -40,6 +40,16 @@ GH = "iamplusdev/still-stream"
 BRANCH = "main"
 SHORT_MAX = 100          # Hub 的短描述上限，单位是**字节**不是字符：
                          # 一个中文 3 字节，50 来个字就超了（实测 400）。
+FULL_MAX = 25000         # 完整页上限，同样是**字节**。
+                         # 这条踩过：README 19641 个字符、34179 字节，看着"才两万"，
+                         # Hub 直接 400 回 `Exceeded max number of bytes 25000 - actual 34179`。
+                         # 中文一个字三字节，字符数骗人。
+TAIL = (
+    "\n\n---\n\n"
+    "> 这一页到上面为止。**完整 README**（常见问题、全部命令、设计说明、目录结构）"
+    f"见 [GitHub](https://github.com/{GH}#readme)"
+    " 与 [官网](https://iamplusdev.github.io/still-stream/)。\n"
+)
 
 
 def _real_home() -> Path:
@@ -123,6 +133,54 @@ def render(text: str) -> str:
 
     text = re.sub(r"\]\(([^)\s]+)\)", do_tail, text)
     return text.strip() + "\n"
+
+
+def fit_full(text: str) -> str:
+    """把完整页压进 Hub 的 25000 **字节**上限。
+
+    为什么不直接按字节硬切：切在句子中间会把页面截成半句话，下一行还可能是表格
+    或代码块的一行——Hub 上就成了坏排版。所以只在**块与块之间**落刀，而且是切在
+    「下一块的开头」，上一块永远完整；也不切在「常见问题」的提问下面，否则页面上
+    只剩一句没有答案的标题。断点取最后一个不超限的，尽量把 25000 字节用满
+    （只按 `##` 断会白扔几千字节，一整个大章节说没就没）。
+    """
+    if len(text.encode("utf-8")) <= FULL_MAX:
+        return text
+
+    budget = FULL_MAX - len(TAIL.encode("utf-8"))
+    lines = text.splitlines(keepends=True)
+    offs, acc = [], 0
+    for ln in lines:
+        offs.append(acc)
+        acc += len(ln.encode("utf-8"))
+
+    def starts_block(s: str) -> bool:
+        """这一行是「一块新内容的开头」：标题、独占一行的加粗小标题、表格首行。
+
+        README 的小节标题常用 `**xxx？**` 这种写法（常见问题都是），所以不能只
+        认 `#`——否则一刀切在问题下面，Hub 上就剩一句没有答案的提问。
+        """
+        t = s.strip()
+        return bool(re.match(r"^#{1,6} ", t)
+                    or re.fullmatch(r"\*\*.+\*\*", t)
+                    or t.startswith("|"))
+
+    def last_break(pred) -> int | None:
+        hit = None
+        for i, ln in enumerate(lines):
+            if offs[i] > budget:
+                break
+            if pred(ln, i):
+                hit = i
+        return hit
+
+    # 首选：切在「下一块」的开头，上一块就是完整的
+    cut = last_break(lambda ln, i: bool(ln.strip()) and starts_block(ln))
+    if cut is None:                 # 退一步：段落之间（空行），至少不断句
+        cut = last_break(lambda ln, i: not ln.strip())
+    if cut:                          # 断点处收尾，后半篇换尾注
+        return "".join(lines[:cut]).rstrip() + TAIL
+    return text.encode("utf-8")[:budget].decode("utf-8", "ignore").rstrip() + TAIL
 
 
 def short_description(path: Path) -> str:
@@ -217,10 +275,15 @@ def main() -> int:
         raise SystemExit(f"[错误] 读不到 {readme}")
     desc = short_description(Path(args.short))
     full = render(readme.read_text(encoding="utf-8"))
+    fitted = fit_full(full)
 
     print(f"==> Hub 仓库页 {args.repo}")
-    print(f"    短描述  {desc}（{len(desc)} 字符）")
-    print(f"    完整页  {len(full)} 字符 / {full.count(chr(10)) + 1} 行")
+    print(f"    短描述  {desc}（{len(desc.encode('utf-8'))} 字节 / {len(desc)} 字）")
+    print(f"    完整页  {len(full)} 字符 / {len(full.encode('utf-8'))} 字节 / "
+          f"{full.count(chr(10)) + 1} 行（上限 {FULL_MAX} 字节）")
+    if fitted != full:
+        print(f"    ⚠ 超上限，已截到 {len(fitted.encode('utf-8'))} 字节，"
+              f"尾部换成指向 GitHub 与官网的尾注（Hub 上看到的是节选）")
 
     if args.dry_run:
         bad = [ln for ln in full.splitlines()
@@ -231,7 +294,7 @@ def main() -> int:
             print("      " + ln.strip()[:110])
         return 0
 
-    push(args.repo, desc, full)
+    push(args.repo, desc, fitted)
     print(f"    已更新 https://hub.docker.com/r/{args.repo}")
     return 0
 

@@ -503,7 +503,7 @@ still-stream/
 ├── tools/               set-version.py（一处改版本）、check-site.py（官网自检）、诊断脚本
 ├── .github/workflows/   ci / docker-publish / site-deploy / hub-description
 ├── docs/                设计规格（设计-静流.md）、控制台截图
-├── tests/               256 条测试（含真实录音样本的标识向量）
+├── tests/               266 条测试（含真实录音样本的标识向量）
 └── config.example.toml  配置模板```
 
 ---
@@ -511,7 +511,7 @@ still-stream/
 ## 开发
 
 ```bash
-python -m pytest -q                    # 256 passed
+python -m pytest -q                    # 266 passed
 python -m compileall -q src
 python tools/set-version.py --check    # 五处版本号是否同一个值
 python tools/check-site.py             # 官网自检：死链、根绝对路径、.nojekyll
