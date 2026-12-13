@@ -8,9 +8,13 @@
 
 三个刻意的设计：
 1. **先落盘再标记**。文件写成功才 mark done，避免库里说「下完了」而磁盘上没有。
-2. **尺寸校验**。接口报的 fileSize 和实际字节数对不上（>5%）就丢掉重试下一个
-   档位——CDN 偶尔返回错误体或截断流，这种文件混进媒体库最难查。
+2. **尺寸校验**。完整性以服务端 Content-Length 为准；接口报的 fileSize 只在
+   判不出总长时才用于否决（>5% 偏差）。CDN 偶尔返回错误体或截断流，这种
+   文件混进媒体库最难查；但接口报错了尺寸不该反过来把好文件丢掉。
 3. **中途可以停**。每次 mark 都 commit，Ctrl-C 或熔断退出后重跑只补缺失。
+4. **「网络不行」不等于「这一集不行」**。取地址超时不扣这一集的重试次数；
+   连着 `MAX_NET_STREAK` 集一个字都收不到就停手——那不是某几集的问题，
+   是通道，继续跑只会 30 秒一集地空转。
 
 分层边界：这里只管「集」这一级（pending→done/failed/forbidden），**不写任务
 级状态机**——`run_queue` 起一张专辑、跑完一张专辑，都只是回调
@@ -24,8 +28,8 @@ from pathlib import Path
 
 from .adapters.catalog import fetch_album_meta
 from .domain.models import AlbumMeta, Quality
-from .errors import (AuthError, CircuitOpenError, RiskControlError,
-                     SignError, XmdError)
+from .errors import (AuthError, CircuitOpenError, NetworkError,
+                     RiskControlError, SignError, StagingError, XmdError)
 from .library import (archive_album, prune_empty_album_dir, ready_to_archive,
                       scan_gaps)
 from .naming import (GROUP_SIZE, album_folder, clean_title, group_dir,
@@ -34,12 +38,27 @@ from .ratelimit import RateLimiter, fmt_span
 from .store import Store
 
 SIZE_TOLERANCE = 0.05          # 与接口 fileSize 的允许偏差
+# 落地文件至少要有接口报的这么多比例。降一档码率（256k→128k）正好是 0.5，
+# 再低就只能是试听片段或者根本是别的资源——那种「完整」不能算数。
+SIZE_FLOOR = 0.5
 MAX_TRIES = 3                  # 单集最多尝试次数（跨运行累计）
 
 # 「这条地址被拒」的 HTTP 码。这类失败不该计入 MAX_TRIES：地址过期/签名被
 # CDN 判不匹配，跟「这一集下不下来」是两件事。烧光次数会把集永久跳过，
 # 而下一轮重取地址本来就能拿到一条新的。
 ADDRESS_REJECTED = (401, 403, 410)
+
+# 连续多少次传输层失败就当「通道坏了」，本轮收工。
+#
+# 为什么必须有这道闸：超时是每集 30 秒起步（外加 9~16 秒抖动），243 集全撞
+# 一遍是两小时四十分钟的纯空转，一集都下不下来；而且每集都先过
+# `limiter.acquire()`，等于把 300 集/h 的配额按 12.5 秒一个的节奏烧干净。
+# 风控（ret=1001）早就有熔断，超时/断连没有——2026-12 实测：第 25 集起
+# mobile 域「连上了但不回一个字」，六集连撞，日志里只有六行一样的超时。
+#
+# 阈值比风控的 max_streak(3) 宽：网络抖动是本地/链路问题，偶发一两次很常见，
+# 一两次就停手会把「刚好抖了一下」也判死；而真断了的话 5 次也足够认出来。
+MAX_NET_STREAK = 5
 
 # 付费集走哪条通道取地址（免费集走 track/quality，是常态，不报）。
 _CHANNEL_LABEL = {
@@ -76,6 +95,9 @@ class RunReport:
     planned: int = 0
     stopped: str = ""
     tripped: bool = False          # 是不是「连续风控拉闸」停的（决定推什么）
+    # 连续传输失败停的本轮。跟风控拉闸同样的结局（留在队列，下一轮接着来），
+    # 但不能共用 tripped：那条会发「命中风控」的推送，而网络断掉说风控是误导。
+    net_tripped: bool = False
     elapsed: float = 0.0
     failures: list[tuple[str, str]] = field(default_factory=list)
 
@@ -294,6 +316,29 @@ def run_album(cfg, album_id: str, *,
               total=album.total or total, left=total)
     risk_notified = False          # 这一张专辑只推第一条风控，别刷屏
     channel = ""                   # 上一集走的是哪个通道，变了才打日志
+    net_streak = 0                 # 连续几集「一个字都没收到」；成功一次就归零
+
+    def _net_trip(brief: str) -> bool:
+        """记一次传输层失败，够数就返回 True（调用方 break）。
+
+        跟 `limiter.penalize()` 分开：那边管的是「平台说你别来了」，这里管的是
+        「一个字都没回来」。两者的处置相反——风控要等冷却，断网只要别再空转，
+        下一轮自动调度自然会重试。所以这里不落闸门、不发风控推送。
+        """
+        nonlocal net_streak
+        net_streak += 1
+        if net_streak < MAX_NET_STREAK:
+            return False
+        report.stopped = (f"连续 {net_streak} 次网络失败，本轮停手"
+                          f"（最后一次：{brief[:80]}）")
+        report.net_tripped = True
+        log(f"\n[stop] {report.stopped}")
+        log("       一直等不到数据，多半是出口 IP 被静默限流、代理或容器出网断了。"
+            "下一轮会自动重试；"
+            "要定位，在同一网络里同时 curl 一个别的域做对照——只有喜马拉雅超时"
+            "就是被限，全都超时就是链路。")
+        return True
+
     for pos, row in enumerate(pending, 1):
         prefix = f"[{pos}/{total}] {row.idx:>4} {row.title[:28]}"
 
@@ -393,6 +438,20 @@ def run_album(cfg, album_id: str, *,
             _emit(notify, "risk", f"签名接口不可用：{report.title or album_id}",
                   brief, album=report.title, album_id=album_id, level="error")
             break
+        except NetworkError as e:
+            # 传输层：30 秒没数据 / 连接被掐断。这时连**地址都没拿到**，谈不上
+            # 「这一集下不动」——所以不扣 tries。扣了会连累整批集：三轮之后
+            # tries 撞满 MAX_TRIES，它们被「累计失败 3 次，跳过」永久挡在门外，
+            # 只能 --requeue 一条条捞回来（2026-12 实测：一次通道抽风，30 集
+            # 里一半被扣到 2~3 次）。风控那条早就是这么改的，超时是同一个道理。
+            brief = str(e).splitlines()[0]
+            store.mark(row.track_id, "failed", note=f"网络：{brief}"[:200])
+            report.failed += 1
+            report.failures.append((row.track_id, brief))
+            log(f"{prefix}  失败：{e}")
+            if _net_trip(brief):
+                break
+            continue
         except XmdError as e:
             store.mark(row.track_id, "failed", note=str(e), bump_tries=True)
             report.failed += 1
@@ -400,6 +459,8 @@ def run_album(cfg, album_id: str, *,
             log(f"{prefix}  失败：{e}")
             continue
 
+        # 走到这里说明地址拿到了，通道是通的：连续失败计数归零。
+        net_streak = 0
         chan = getattr(track, "channel", "")
         if chan in _CHANNEL_LABEL and chan != channel:
             channel = chan
@@ -447,14 +508,26 @@ def run_album(cfg, album_id: str, *,
             # 以前一律 bump_tries，三轮之后撞满 MAX_TRIES 被永久跳过——
             # 用户看到的正是「一个专辑中间少了几集」，而且再也补不回来。
             addr_rejected = getattr(derr, "status", None) in ADDRESS_REJECTED
+            # 没回状态码的传输失败（超时 / 断流）照旧计次数：它可能就是死链，
+            # 不计数会被每轮无限重试。但若连着好几集都这样，是通道而不是地址，
+            # 由 `_net_trip` 收工——档位链已经换过地址还是不通，重试没有意义。
+            net_fail = (isinstance(derr, NetworkError)
+                        and getattr(derr, "status", None) is None)
+            # 接口报的尺寸与实际不符（且响应头又判不出总长）同样是「元数据
+            # 不可信」，不是这一集下不下来：地址每轮都一样，重试还是同一个
+            # 偏差。不扣次数，让它每轮重试一次而不是三轮后被永久跳过。
+            size_bad = isinstance(derr, StagingError)
             brief = str(derr).splitlines()[0] if derr else "所有档位均下载失败"
             note = ("地址鉴权被拒（下一轮重取地址）" if addr_rejected
+                    else "尺寸与接口不符（下一轮重试）" if size_bad
                     else "所有档位均下载失败")
             store.mark(row.track_id, "failed", note=note[:200],
-                       bump_tries=not addr_rejected)
+                       bump_tries=not (addr_rejected or size_bad))
             report.failed += 1
             report.failures.append((row.track_id, brief))
             log(f"{prefix}  全部档位失败：{brief}")
+            if net_fail and _net_trip(brief):
+                break
             continue
 
         cand, dest, size = saved
@@ -555,7 +628,9 @@ def _download_first(http, chain, *, album_dir: Path, index: int, title: str,
                     total: int, max_chars: int = 240, log=print):
     """按降级链试地址；返回 ((candidate, 落地路径, 字节数) | None, 最后一个错误)。
 
-    尺寸偏差超过 5% 的文件会被删掉再换下一个档位，避免残缺文件混进媒体库。
+    完整性先看服务端给的 Content-Length：真少了字节，`download()` 已经按
+    断流报错并留下 `.part`。只有「没法从响应头判断总长」时，才拿接口报的
+    `fileSize` 当判据——偏差超过 5% 就删掉换下一个档位。
     后缀跟着实际档位走——降级到 MP3 就存 .mp3，不能沿用首选的 .m4a。
 
     失败时把**最后一个**异常一起返回：调用方要靠 `err.status` 区分
@@ -566,19 +641,41 @@ def _download_first(http, chain, *, album_dir: Path, index: int, title: str,
         dest = _dest_for(album_dir, index, title, cand.ext, total,
                          max_chars=max_chars)
         try:
-            size = http.download(cand.url, dest)
+            size, served = http.download(cand.url, dest)
         except XmdError as e:
             log(f"      {cand.type} 下载失败：{e}")
             last_err = e
             continue
 
         if cand.file_size and abs(size / cand.file_size - 1) > SIZE_TOLERANCE:
-            log(f"      {cand.type} 尺寸异常（{size} vs {cand.file_size}），丢弃")
-            try:
-                dest.unlink()
-            except OSError:
-                pass
-            continue
+            # 谁说了算：**服务端自己的 Content-Length** 才是完整性的标准。
+            # 接口报的 downloadSize 只是参考，而且经常是错的——2026-12 实测
+            # 客户端通道（download/v2）报 12.5 MB、CDN 实际给 9.4 MB（-25%），
+            # 每集都差同一个比例，是「申请 256k、账号只给 192k」而不是文件残缺。
+            # 以前一律丢弃，于是这条通道上的集每轮重试都是同一个偏差，
+            # 三轮撞满 MAX_TRIES 被永久跳过——「重试后无法下载」就是这么来的。
+            if served and size >= served and size >= cand.file_size * SIZE_FLOOR:
+                log(f"      {cand.type} 接口报 {cand.file_size / 1048576:.1f} MB、"
+                    f"实际 {size / 1048576:.1f} MB"
+                    f"（{size / cand.file_size - 1:+.0%}），文件完整，按实际入库")
+            else:
+                # 到这儿只剩两种：判不出总长（分块传输）而接口说差很多，
+                # 或者连一半都不到——后者多半是试听片段 / 拿错档，不能收。
+                if served and size >= served:
+                    log(f"      {cand.type} 实际只有接口报的 "
+                        f"{size / cand.file_size:.0%}（{size} vs {cand.file_size}），"
+                        f"疑似试听片段，丢弃")
+                else:
+                    log(f"      {cand.type} 尺寸异常（{size} vs {cand.file_size}），丢弃")
+                try:
+                    dest.unlink()
+                except OSError:
+                    pass
+                # 用 StagingError 而不是 NetworkError：它不是「通道不通」，
+                # 别让连续几集这种情况触发网络熔断（_net_trip）。
+                last_err = StagingError(
+                    f"接口报 {cand.file_size} 字节、实际 {size} 字节")
+                continue
         return (cand, dest, size), None
     return None, last_err
 
@@ -630,6 +727,10 @@ def resolve_outcome(store, album_id: str, report: RunReport) -> "Outcome":
         # 风控拉闸不是这张专辑的错：放回队列，闸门到期后自然接着下。
         # 记成 failed 的话 `next_job()` 就不再捡它了，队列会安静地停在
         # 「没有待下载的任务」上，只能靠用户点一次开始。
+        state, note = "pending", report.stopped
+    elif report.net_tripped:
+        # 通道断了同理，只是不用等闸门：下一轮自动调度（默认 5 分钟）就接着试。
+        # 也不发推送——断网时每轮一条「有 N 集失败」只会刷屏，而它自己会恢复。
         state, note = "pending", report.stopped
     elif report.stopped == "外部停止":
         # 「停止」不是失败：放回队列，下次点开始就接着下

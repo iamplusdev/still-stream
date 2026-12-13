@@ -283,7 +283,7 @@ class Api:
             return 400, {"error": "专辑 ID 不合法（要数字，或粘贴专辑链接）"}
 
         cfg = self.cfg()
-        http = HttpClient(cfg.impersonate, cfg.timeout)
+        http = HttpClient(cfg.impersonate, cfg.timeout, cfg.api_timeout)
         try:
             meta = fetch_album_meta(http, album_id)
         except Exception as e:      # noqa: BLE001 - 网络抖动不该 500
@@ -345,7 +345,7 @@ class Api:
         meta = self._meta_for(album_id)
         if meta is None:
             cfg = self.cfg()
-            http = HttpClient(cfg.impersonate, cfg.timeout)
+            http = HttpClient(cfg.impersonate, cfg.timeout, cfg.api_timeout)
             try:
                 meta = fetch_album_meta(http, album_id)
             except Exception as e:      # noqa: BLE001 - 网络抖动不该 500
@@ -553,6 +553,7 @@ class Api:
         w = body.get("web") or {}
         c = body.get("cookie") or {}
         n = body.get("notify") or {}
+        t = body.get("net") or {}
 
         updates: dict[str, dict] = {}
 
@@ -646,6 +647,30 @@ class Api:
                 return 400, {"error": "启用推送要先填推送地址"}
             if notify_updates:
                 updates["notify"] = notify_updates
+
+        # 两档网络超时。取地址 0 = 自动（min(音频流, 12)）。
+        # 只认提交上来的键：没传的不要顺手补默认值，否则会把用户手调的值改回去。
+        net_updates: dict = {}
+        if "timeout" in t:
+            net_updates["timeout"] = int(_num(t.get("timeout"), 30,
+                                               lo=5, hi=300))
+        if "api_timeout" in t:
+            raw = str(t.get("api_timeout")).strip()
+            if t.get("api_timeout") is None or raw in ("", "auto", "自动"):
+                value = 0.0
+            else:
+                value = round(_num(raw, 0, lo=0, hi=120), 1)
+            net_updates["api_timeout"] = value
+        if net_updates:
+            # 键的插入顺序就是写进 config.toml 的顺序：音频流在前、接口在后，
+            # 和 config.example.toml 一致，第一次保存出来的段落读起来顺。
+            if "timeout" in net_updates:
+                ordered = {"timeout": net_updates["timeout"]}
+            else:
+                ordered = {}
+            if "api_timeout" in net_updates:
+                ordered["api_timeout"] = net_updates["api_timeout"]
+            updates["net"] = ordered
 
         if not updates:
             return 400, {"error": "没有可保存的字段"}

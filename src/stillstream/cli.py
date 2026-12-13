@@ -89,7 +89,7 @@ def cmd_probe(args) -> int:
     track_id = parse_track_id(args.target)
     levels = tuple(int(x) for x in args.levels.split(",") if x.strip().isdigit())
 
-    http = HttpClient(cfg.impersonate, cfg.timeout)
+    http = HttpClient(cfg.impersonate, cfg.timeout, cfg.api_timeout)
     with PcSource(cfg, http=http) as src:
         result = src.probe(track_id, levels=levels, with_paid=not args.no_paid)
 
@@ -171,7 +171,7 @@ def cmd_fetch(args) -> int:
     quality = Quality.parse(args.quality or cfg.quality)
     track_id = parse_track_id(args.target)
 
-    http = HttpClient(cfg.impersonate, cfg.timeout)
+    http = HttpClient(cfg.impersonate, cfg.timeout, cfg.api_timeout)
     with PcSource(cfg, http=http) as src:
         track = src.track(track_id, quality=quality)
 
@@ -198,7 +198,7 @@ def cmd_fetch(args) -> int:
             print(f"      {show_url(cand.url, args.show_url)}")
             continue
         try:
-            size = http.download(
+            size, served = http.download(
                 cand.url, dest,
                 headers={"Referer": platform.SOUND_URL.format(track_id=track_id)})
         except XmdError as e:
@@ -225,6 +225,13 @@ def cmd_fetch(args) -> int:
         ratio = size / cand.file_size
         if abs(ratio - 1) <= 0.02:
             print(f"校验   与接口 fileSize 相差 {abs(ratio - 1) * 100:.2f}% —— 档位正确")
+        elif served and size >= served:
+            # 服务端自己的 Content-Length 与落地字节一致：文件是完整的，
+            # 偏的是接口报的 fileSize（客户端通道申请 256k、账号只给 192k 时
+            # 常见，比例恒定）。这种情况不该判成「拿错档」。
+            print(f"校验   接口报 {human_size(cand.file_size)}、实际 "
+                  f"{human_size(size)}（{(ratio - 1) * 100:+.1f}%）—— 文件完整"
+                  f"（服务端长度对得上），是接口报的尺寸偏了")
         else:
             print(f"校验   与接口 fileSize 相差 {(ratio - 1) * 100:+.1f}%"
                   f"（接口 {human_size(cand.file_size)}）—— 可能拿错档或被 CDN 替换")
@@ -332,7 +339,7 @@ def cmd_run(args) -> int:
 
     store = Store(_db_path(cfg, args.db))
     limiter = _build_limiter(cfg, args, gap)
-    http = HttpClient(cfg.impersonate, cfg.timeout)
+    http = HttpClient(cfg.impersonate, cfg.timeout, cfg.api_timeout)
     staging = Path(args.staging) if args.staging else None
     library = _library_path(cfg, args.library)
     if library:
@@ -411,7 +418,7 @@ def cmd_archive(args) -> int:
             return 1
 
         ready, why = ready_to_archive(store, album_id)
-        http = HttpClient(cfg.impersonate, cfg.timeout)
+        http = HttpClient(cfg.impersonate, cfg.timeout, cfg.api_timeout)
         meta = meta_from_store(store, album_id)
         print(f"专辑   {meta.title}   [{album_id}]")
         print(f"目录   {Path(library) / album_folder(meta)}")
@@ -454,7 +461,7 @@ def cmd_add(args) -> int:
     if args.cookie:
         cfg.cookie = args.cookie
     store = Store(_db_path(cfg, args.db))
-    http = HttpClient(cfg.impersonate, cfg.timeout)
+    http = HttpClient(cfg.impersonate, cfg.timeout, cfg.api_timeout)
     added: list[tuple[str, str]] = []
     existed: list[tuple[str, str]] = []
     rejected: list[str] = []
@@ -990,7 +997,7 @@ def cmd_album(args) -> int:
     if args.cookie:
         cfg.cookie = args.cookie
     album_id = parse_album_id(args.target)
-    http = HttpClient(cfg.impersonate, cfg.timeout)
+    http = HttpClient(cfg.impersonate, cfg.timeout, cfg.api_timeout)
 
     with PcSource(cfg, http=http) as src:
         album = src.album(album_id)
@@ -1106,8 +1113,11 @@ def cmd_doctor(args) -> int:
     else:
         line("设备指纹", "未提供，付费集将用内置模板（更易风控）", None)
 
-    http = HttpClient(cfg.impersonate, cfg.timeout)
+    http = HttpClient(cfg.impersonate, cfg.timeout, cfg.api_timeout)
     line("传输指纹", http.tls_fingerprint)
+    # 两档分开写：「取地址超时」和「下载超时」在日志里都只有一句「N 秒无数据」，
+    # 出问题时先要能一眼看出这两档各是多少。
+    line("超时", f"接口 {http.api_timeout:g} 秒 / 音频流 {cfg.timeout} 秒")
 
     if args.sign:
         # 只测一次很容易骗人：这条链路是「偶发被掐」，平时一次就能过，

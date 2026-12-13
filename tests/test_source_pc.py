@@ -259,6 +259,61 @@ def test_album_list_falls_back_to_pc_when_batch_blocked(tmp_path):
     assert album.tracks[0].track_id == "888"
 
 
+def test_address_timeout_is_retried_once(tmp_path, monkeypatch):
+    """取地址超时补一次：一次 30 秒超时不该把这一集判死。
+
+    这些接口只读幂等，补一次的代价是 1.5 秒；不补的代价是一轮空等 + 一集
+    记成失败（2026-12 实测第 25 集起连续六集就是这么被判死的）。
+    """
+    from stillstream.adapters import source_pc
+    from stillstream.errors import NetworkError
+    monkeypatch.setattr(source_pc, "_ADDR_BACKOFF", 0.0)
+
+    class FlakyHttp(FakeHttp):
+        def get_json(self, url, params=None, headers=None):
+            self.calls.append((url, params or {}, headers or {}))
+            raise NetworkError("请求超时（30 秒无数据）：x")
+
+    class OnceFlaky(FlakyHttp):
+        def __init__(self, routes):
+            super().__init__(routes)
+            self.left = 1
+
+        def get_json(self, url, params=None, headers=None):
+            if self.left:
+                self.left -= 1
+                return super().get_json(url, params, headers)
+            return FakeHttp.get_json(self, url, params, headers)
+
+    src = _source(tmp_path, {"/playpage/track/quality/": _free_quality()})
+    src._http = OnceFlaky({"/playpage/track/quality/": _free_quality()})
+
+    track = src.track("1")
+
+    assert track.play_urls
+    assert len(src._http.calls) == 2, "超时一次 + 补一次，然后拿到地址"
+    assert all("/playpage/track/quality/" in u for u in src._http.urls())
+
+
+def test_address_timeout_gives_up_after_one_retry(tmp_path, monkeypatch):
+    """两次都不回来说明通道真没响应；再来第三次只是把 30 秒变 90 秒。"""
+    from stillstream.adapters import source_pc
+    from stillstream.errors import NetworkError
+    monkeypatch.setattr(source_pc, "_ADDR_BACKOFF", 0.0)
+
+    class DeadHttp(FakeHttp):
+        def get_json(self, url, params=None, headers=None):
+            self.calls.append((url, params or {}, headers or {}))
+            raise NetworkError("请求超时（30 秒无数据）：x")
+
+    src = _source(tmp_path, {})
+    src._http = DeadHttp({})
+
+    with pytest.raises(NetworkError):
+        src.track("1")
+    assert len(src._http.calls) == 2
+
+
 def test_baseinfo_is_last_resort(tmp_path):
     """客户端接口失败、但有权限时，仍用 baseInfo 老路拿到地址。"""
     src = _source(tmp_path, {

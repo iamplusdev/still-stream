@@ -43,7 +43,7 @@ if not rows:
 row = rows[0]
 print(f"待下第一集 {row.track_id}  {row.title}  (idx={row.idx})")
 
-http = HttpClient(cfg.impersonate, cfg.timeout)
+http = HttpClient(cfg.impersonate, cfg.timeout, cfg.api_timeout)
 
 
 def _hit_download(src, track_id: str, *, device: str, signed: bool) -> str:

@@ -42,7 +42,7 @@ class FakeHttp:
         dest = Path(dest)
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(b"\0" * SIZE)
-        return SIZE
+        return SIZE, SIZE
 
 
 @pytest.fixture(autouse=True)

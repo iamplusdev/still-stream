@@ -51,8 +51,9 @@ def base_url():
 
 def test_download_full(tmp_path, base_url):
     dest = tmp_path / "a.mp3"
-    size = HttpClient().download(f"{base_url}/a.mp3", dest)
+    size, total = HttpClient().download(f"{base_url}/a.mp3", dest)
     assert size == len(DATA)
+    assert total == len(DATA), "服务端的 Content-Length 要一起报上来"
     assert dest.read_bytes() == DATA
     assert not (tmp_path / "a.mp3.part").exists()
 
@@ -63,8 +64,10 @@ def test_download_resumes_from_part(tmp_path, base_url):
     part = tmp_path / "b.m4a.part"
     part.write_bytes(DATA[:40000])
 
-    size = HttpClient().download(f"{base_url}/b.m4a", dest)
+    size, total = HttpClient().download(f"{base_url}/b.m4a", dest)
     assert size == len(DATA)
+    # 206 的 Content-Length 只是这一段，总数要从 Content-Range 里读
+    assert total == len(DATA)
     assert dest.read_bytes() == DATA
     assert not part.exists()
 
@@ -272,3 +275,143 @@ def test_impersonate_off_falls_back_to_requests(tmp_path):
 
     cfg_file.write_text("[net]\ntimeout = 45\n", encoding="utf-8")
     assert load_config(str(cfg_file)).impersonate == "chrome146", "没写就保持默认"
+
+
+# ---- 两套超时：取地址用少的，音频流用多的 ----
+def test_api_requests_use_short_timeout():
+    """JSON 接口 12 秒，音频流 30 秒——同一个 `[net] timeout` 不该两边共用。
+
+    接口正常 TTFB 不到 1 秒；用 30 秒等它，只会让「通道断了」晚 25 倍被发现
+    （2026-12：连续 6 集各白等 30 秒，日志里只有六行一模一样的超时）。
+    而音频流是低速超时（N 秒不足 1 字节/秒），30 秒才不会误杀慢慢传的大文件。
+    """
+    from stillstream import net
+
+    seen: list = []
+
+    class _Resp:
+        status_code = 200
+
+        def json(self):
+            return {"ok": True}
+
+    class _Session:
+        def get(self, url, params=None, headers=None, timeout=None, stream=False):
+            seen.append(timeout)
+            return _Resp()
+
+    http = net.HttpClient(timeout=30)
+    http._impersonate = "chrome146"
+    http._session = _Session()
+
+    http.get_json("http://x/api")
+    http.get("http://x/a.mp3", stream=True)
+
+    assert seen == [12, 30]
+    assert http.api_timeout == 12
+
+
+def test_api_timeout_message_says_which_timeout(monkeypatch):
+    """日志里「12 秒无数据」= 取地址，「30 秒无数据」= 音频流，一眼分得开。"""
+    from stillstream import net
+
+    class _Slow(Exception):
+        code = 28                     # CURLE_OPERATION_TIMEDOUT
+
+    class _DeadSession:
+        def get(self, *a, **k):
+            raise _Slow("Operation too slow")
+
+    monkeypatch.setattr(net, "TRANSPORT_ERRORS", (_Slow,))
+
+    http = net.HttpClient(timeout=30)
+    http._impersonate = "chrome146"
+    http._session = _DeadSession()
+
+    with pytest.raises(NetworkError) as ei:
+        http.get_json("http://x/api?sign=abc")
+    assert "12 秒无数据" in str(ei.value)
+    assert "sign=abc" not in str(ei.value), "日志别把签名串出来"
+
+
+def test_api_timeout_config_and_auto_clamp(tmp_path):
+    """`api_timeout = 0` 是自动，且绝不超过音频流那档。"""
+    from stillstream import net
+    from stillstream.config import load_config
+
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text("[net]\ntimeout = 30\napi_timeout = 5\n", encoding="utf-8")
+    cfg = load_config(str(cfg_file))
+    assert cfg.api_timeout == 5
+    http = net.HttpClient(cfg.impersonate, cfg.timeout, cfg.api_timeout)
+    assert http.api_timeout == 5
+
+    cfg_file.write_text("[net]\ntimeout = 8\n", encoding="utf-8")
+    cfg = load_config(str(cfg_file))
+    assert cfg.api_timeout == 0, "没写就是 0（自动）"
+    http = net.HttpClient(cfg.impersonate, cfg.timeout, cfg.api_timeout)
+    assert http.api_timeout == 8, "用户把 timeout 调到 8 秒时，接口不该等得更久"
+
+
+class _ShortResp:
+    """对端说了 5000 字节，只发 300 就「正常」收工——不抛异常的那种残缺。"""
+
+    status_code = 200
+    headers = {"Content-Length": "5000"}
+
+    def iter_content(self, chunk_size=None):
+        yield b"z" * 300
+
+
+def test_short_body_is_incomplete_not_success(tmp_path, monkeypatch):
+    """服务端说了多大就必须收到多大，少一个字节都是残缺。
+
+    以前根本不看 Content-Length：对端正常收工（没抛异常）时，300 字节会被
+    当成「下完了」直接入库——残缺文件混进媒体库最难查。这里守住那条线，
+    并确认 `.part` 留着供 Range 续传。
+    """
+    from stillstream import net
+
+    monkeypatch.setattr(net.HttpClient, "get",
+                        lambda self, *a, **k: _ShortResp())
+
+    dest = tmp_path / "e.m4a"
+    with pytest.raises(NetworkError) as ei:
+        net.HttpClient().download("http://example.invalid/e.m4a", dest)
+
+    msg = str(ei.value)
+    assert "下载不完整（300/5000 字节" in msg and "续传" in msg
+    assert (tmp_path / "e.m4a.part").stat().st_size == 300
+    assert not dest.exists()
+
+
+class _ShortResp:
+    """对端说了 5000 字节，只发 300 就「正常」收工——不抛异常的那种残缺。"""
+
+    status_code = 200
+    headers = {"Content-Length": "5000"}
+
+    def iter_content(self, chunk_size=None):
+        yield b"z" * 300
+
+
+def test_short_body_is_incomplete_not_success(tmp_path, monkeypatch):
+    """服务端说了多大就必须收到多大，少一个字节都是残缺。
+
+    以前根本不看 Content-Length：对端正常收工（没抛异常）时，300 字节会被
+    当成「下完了」直接入库——残缺文件混进媒体库最难查。这里守住那条线，
+    并确认 `.part` 留着供 Range 续传。
+    """
+    from stillstream import net
+
+    monkeypatch.setattr(net.HttpClient, "get",
+                        lambda self, *a, **k: _ShortResp())
+
+    dest = tmp_path / "e.m4a"
+    with pytest.raises(NetworkError) as ei:
+        net.HttpClient().download("http://example.invalid/e.m4a", dest)
+
+    msg = str(ei.value)
+    assert "下载不完整（300/5000 字节" in msg and "续传" in msg
+    assert (tmp_path / "e.m4a.part").stat().st_size == 300
+    assert not dest.exists()

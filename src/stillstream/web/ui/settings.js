@@ -59,6 +59,15 @@ export async function loadSettings() {
       : "粘贴 Cookie 整串（VIP 集需要）";
     $("#cookieState").textContent = s.cookie.has_cookie ? "已配置" : "未配置，VIP 集可能拿不到地址";
 
+    /* 两档超时：表单里存的是显式值（取地址 0 = 自动）。生效值另给一行，
+       否则填 0 的人看不出到底在等几秒。 */
+    const net = s.net || {};
+    $("#f-api-timeout").value = net.api_timeout ?? 0;
+    $("#f-net-timeout").value = net.timeout ?? 30;
+    $("#apiTimeoutState").textContent = net.api_timeout
+      ? `接口最多等 ${net.api_timeout} 秒`
+      : `自动：现在是 ${net.api_timeout_effective ?? 12} 秒 = min(音频流 ${net.timeout ?? 30} 秒, ${net.api_timeout_auto ?? 12})`;
+
     const n = s.notify || {};
     $("#f-notify-on").checked = !!n.enabled;
     $("#f-notify-url").value = n.url || "";
@@ -97,6 +106,13 @@ async function saveSettings() {
     paths: {
       library_dir: $("#f-library").value.trim(),
       staging_dir: $("#f-staging").value.trim(),
+    },
+    net: {
+      // 空值当作「自动」再交给后端 clamp；取地址 0 = 自动 = min(音频流, 12)
+      api_timeout: $("#f-api-timeout").value.trim() === ""
+        ? 0 : +$("#f-api-timeout").value,
+      timeout: $("#f-net-timeout").value.trim() === ""
+        ? 30 : +$("#f-net-timeout").value,
     },
     web: {
       // 空值回落到「仅本机」：后端也做同样的兜底，两边一致才不会存出空 host

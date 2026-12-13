@@ -992,3 +992,185 @@ def test_ui_has_per_job_and_global_controls(server):
 
 
 # ---------------- 单任务控制（每个任务自己一个「开始」） ----------------
+
+
+# ---------------- 取地址超时能在页面上调 ----------------
+
+def test_settings_can_save_api_timeout(tmp_path):
+    """`[net] api_timeout` 以前只能在 config.toml 手改，设置页要能调。
+
+    0 是「自动」（min(音频流, 12)），得原样写回 0 而不是被 clamp 成别的数。
+    """
+    from stillstream.config import load_config
+    from stillstream.web.api import Api
+    from stillstream.web.worker import Worker
+
+    cfg = _config(tmp_path)
+    api = Api(Worker(config_path=cfg, default_autopilot=False), config_path=cfg)
+
+    status, _ = api.save_settings({"net": {"api_timeout": 20}})
+    assert status == 200
+    text = cfg.read_text(encoding="utf-8")
+    assert "[net]" in text and "api_timeout = 20" in text
+    assert load_config(cfg).api_timeout == 20
+
+    status, _ = api.save_settings({"net": {"api_timeout": 0}})
+    assert status == 200
+    assert load_config(cfg).api_timeout == 0          # 0 还是 0，没被当成缺失
+
+
+def test_settings_net_does_not_touch_audio_timeout(tmp_path):
+    """只提交 api_timeout 时，同段的 `timeout`（音频流）不能被顺手改回默认。"""
+    from stillstream.config import load_config
+    from stillstream.web.api import Api
+    from stillstream.web.worker import Worker
+
+    cfg = _config(tmp_path)
+    cfg.write_text(cfg.read_text(encoding="utf-8") + "\n[net]\ntimeout = 45\n",
+                   encoding="utf-8")
+    api = Api(Worker(config_path=cfg, default_autopilot=False), config_path=cfg)
+    status, _ = api.save_settings({"net": {"api_timeout": 8}})
+    assert status == 200
+    back = load_config(cfg)
+    assert back.timeout == 45
+    assert back.api_timeout == 8
+
+
+def test_settings_shows_effective_api_timeout(tmp_path):
+    """填 0 时页面要能看到真正生效的秒数，而不是让人猜 min(30, 12)。"""
+    from stillstream.web.api import Api
+    from stillstream.web.worker import Worker
+
+    cfg = _config(tmp_path)
+    api = Api(Worker(config_path=cfg, default_autopilot=False), config_path=cfg)
+
+    status, body = api.get("/api/settings", {})
+    assert status == 200
+    assert body["net"]["api_timeout"] == 0
+    assert body["net"]["api_timeout_effective"] == 12
+    assert body["net"]["timeout"] == 30
+
+
+def test_ui_exposes_api_timeout_field():
+    """前端要真有这个 input。少一个 id，loadSettings 会在那一行炸掉，
+    整个设置页停在空白——比「调不了」更糟（tokenState 那次就是这样）。"""
+    root = Path(__file__).parent.parent / "src" / "stillstream" / "web"
+    html = (root / "ui.html").read_text(encoding="utf-8")
+    js = (root / "ui" / "settings.js").read_text(encoding="utf-8")
+    assert 'id="f-api-timeout"' in html
+    assert 'id="apiTimeoutState"' in html
+    assert '#f-api-timeout' in js
+    assert "net: {" in js              # 保存时要带上这一段
+
+
+def test_ui_exposes_api_timeout_field():
+    """前端要真有这个 input。少一个 id，loadSettings 会在那一行炸掉，
+    整个设置页停在空白——比「调不了」更糟（tokenState 那次就是这样）。"""
+    root = Path(__file__).parent.parent / "src" / "stillstream" / "web"
+    html = (root / "ui.html").read_text(encoding="utf-8")
+    js = (root / "ui" / "settings.js").read_text(encoding="utf-8")
+    assert 'id="f-api-timeout"' in html
+    assert 'id="apiTimeoutState"' in html
+    assert '#f-api-timeout' in js
+    assert "net: {" in js              # 保存时要带上这一段
+
+
+def test_settings_can_save_audio_timeout_and_auto_follows(tmp_path):
+    """音频流超时也能在页面上调；取地址填 0（自动）时要跟着它走。"""
+    from stillstream.config import load_config
+    from stillstream.web.api import Api
+    from stillstream.web.worker import Worker
+
+    cfg = _config(tmp_path)
+    api = Api(Worker(config_path=cfg, default_autopilot=False), config_path=cfg)
+
+    status, _ = api.save_settings({"net": {"timeout": 60, "api_timeout": 0}})
+    assert status == 200
+    back = load_config(cfg)
+    assert back.timeout == 60
+    assert back.api_timeout == 0
+
+    status, body = api.get("/api/settings", {})
+    assert status == 200
+    assert body["net"]["timeout"] == 60
+    assert body["net"]["api_timeout_effective"] == 12      # 仍是 min(60, 12)
+
+    # 音频流调到 8 秒时，自动的接口超时不能反超它
+    api.save_settings({"net": {"timeout": 8, "api_timeout": 0}})
+    _, body = api.get("/api/settings", {})
+    assert body["net"]["api_timeout_effective"] == 8
+
+
+def test_settings_clamps_net_timeouts(tmp_path):
+    """乱填的值要落在合理区间，别写出 0 秒超时（那样每次请求都立刻失败）。"""
+    from stillstream.config import load_config
+    from stillstream.web.api import Api
+    from stillstream.web.worker import Worker
+
+    cfg = _config(tmp_path)
+    api = Api(Worker(config_path=cfg, default_autopilot=False), config_path=cfg)
+
+    api.save_settings({"net": {"timeout": 0, "api_timeout": 999}})
+    back = load_config(cfg)
+    assert back.timeout == 5              # 下限
+    assert back.api_timeout == 120        # 上限
+
+
+def test_settings_can_save_audio_timeout_and_auto_follows(tmp_path):
+    """音频流超时也能在页面上调；取地址填 0（自动）时要跟着它走。"""
+    from stillstream.config import load_config
+    from stillstream.web.api import Api
+    from stillstream.web.worker import Worker
+
+    cfg = _config(tmp_path)
+    api = Api(Worker(config_path=cfg, default_autopilot=False), config_path=cfg)
+
+    status, _ = api.save_settings({"net": {"timeout": 60, "api_timeout": 0}})
+    assert status == 200
+    back = load_config(cfg)
+    assert back.timeout == 60
+    assert back.api_timeout == 0
+
+    status, body = api.get("/api/settings", {})
+    assert status == 200
+    assert body["net"]["timeout"] == 60
+    assert body["net"]["api_timeout_effective"] == 12      # 仍是 min(60, 12)
+
+    # 音频流调到 8 秒时，自动的接口超时不能反超它
+    api.save_settings({"net": {"timeout": 8, "api_timeout": 0}})
+    _, body = api.get("/api/settings", {})
+    assert body["net"]["api_timeout_effective"] == 8
+
+
+def test_settings_clamps_net_timeouts(tmp_path):
+    """乱填的值要落在合理区间，别写出 0 秒超时（那样每次请求都立刻失败）。"""
+    from stillstream.config import load_config
+    from stillstream.web.api import Api
+    from stillstream.web.worker import Worker
+
+    cfg = _config(tmp_path)
+    api = Api(Worker(config_path=cfg, default_autopilot=False), config_path=cfg)
+
+    api.save_settings({"net": {"timeout": 0, "api_timeout": 999}})
+    back = load_config(cfg)
+    assert back.timeout == 5              # 下限
+    assert back.api_timeout == 120        # 上限
+
+
+def test_new_key_lands_above_section_separator(tmp_path):
+    """给已有段落补键时，空行要留在段与段之间，别把一段劈成两截。
+
+    第一次从设置页保存 `api_timeout` 就会走这条路：原来写出的是
+    `timeout = 25` / 空行 / `api_timeout = 9` / `[rate]`。
+    """
+    from stillstream.config import load_config, patch_config
+
+    cfg = tmp_path / "config.toml"
+    cfg.write_text("[net]\ntimeout = 25\n\n[rate]\nper_hour = 300\n",
+                   encoding="utf-8")
+    patch_config(cfg, {"net": {"api_timeout": 9}})
+
+    text = cfg.read_text(encoding="utf-8")
+    assert "timeout = 25\napi_timeout = 9\n\n[rate]" in text
+    assert load_config(cfg).api_timeout == 9
+    assert load_config(cfg).per_hour == 300

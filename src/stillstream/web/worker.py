@@ -453,7 +453,7 @@ class Worker:
             limiter.restore_trip(store.risk_trip_until())
             if limiter.tripped:
                 return False
-            self._http = HttpClient(cfg.impersonate, cfg.timeout)
+            self._http = HttpClient(cfg.impersonate, cfg.timeout, cfg.api_timeout)
             self._warn_if_degraded_tls()
 
             def on_track(row, pos, total):

@@ -42,6 +42,18 @@ _MAX_PAGES = 2000
 _PAGE_SLEEP = 0.3
 _AUTH_RETS = {927}
 
+# 取地址请求（track/quality、download/v2、play/v1/audio、baseInfo）的重试。
+#
+# 这些接口是**只读幂等**的：重发一次不会多买一份、不会改状态，代价只有几百
+# 毫秒。而一次 30 秒超时就把这一集判成失败，换来的是一轮空等 + 一集记成
+# 「失败」——2026-12 实测第 25 集起连续六集因为一次通道抽风被判死。
+#
+# 只补一次，且只在超时/断连时补：两次都不回来说明通道真没响应，再来第三次
+# 只是把 30 秒变 90 秒（超时本身是 30 秒的低速超时，不是整集总时长）。
+# 连撞几集的收工交给 runner 的 `MAX_NET_STREAK`。
+_ADDR_RETRIES = 1
+_ADDR_BACKOFF = 1.5
+
 # download/v2 的 trackQualityLevel 口径：官方客户端里是 [24,64,128,256].indexOf()
 # 的下标，跟 baseInfo 的 level 同一套（0 最低、3 最高）。
 _LEVEL_BITRATE = {0: 24, 1: 64, 2: 128, 3: 256}
@@ -101,7 +113,8 @@ class PcSource:
     def __init__(self, cfg, http: HttpClient | None = None,
                  signer: PySignProvider | None = None):
         self._cfg = cfg
-        self._http = http or HttpClient(cfg.impersonate, cfg.timeout)
+        self._http = http or HttpClient(cfg.impersonate, cfg.timeout,
+                                        cfg.api_timeout)
         self._signer = signer or PySignProvider(
             device_info_path=(str(cfg.device_info_path())
                               if cfg.device_info_path() else None))
@@ -156,6 +169,23 @@ class PcSource:
         if with_sign:
             headers["xm-sign"] = fake_xm_sign()
         return headers
+
+    def _get_json(self, url: str, params: dict | None = None,
+                  headers: dict | None = None) -> dict:
+        """取地址用的 GET：超时就地补一次，业务错误照原样抛。
+
+        **只重试传输层**。风控（ret=1001）、927 无权限这些是服务端给了明确
+        答复，重发一遍只会再来一次同样的答复，还多撞一次风控。
+        """
+        attempt = 0
+        while True:
+            try:
+                return self._http.get_json(url, params, headers)
+            except NetworkError as e:
+                if attempt >= _ADDR_RETRIES or not getattr(e, "retryable", False):
+                    raise
+                attempt += 1
+                time.sleep(_ADDR_BACKOFF)
 
     # ---- 专辑曲目 ----
     def album(self, album_id: str) -> Album:
@@ -309,7 +339,7 @@ class PcSource:
             platform.MOBILE_BASE, with_sign=False)
         headers["xm-sign"] = self._signer.sign()
 
-        body = self._http.get_json(url, params, headers)
+        body = self._get_json(url, params, headers)
         ret = body.get("ret")
         data = body.get("data") or {}
         raw = str(data.get("downloadAacUrl") or "")
@@ -351,7 +381,7 @@ class PcSource:
 
     def _check_play_authority(self, track_id: str) -> bool:
         params = {"id": track_id, "ptype": 1}
-        body = self._http.get_json(
+        body = self._get_json(
             platform.PC_PLAY_AUDIO_URL, params,
             self._headers(platform.PC_BASE, platform.PC_BASE, with_sign=True),
         )
@@ -365,7 +395,7 @@ class PcSource:
     def _track_quality(self, track_id: str) -> Track:
         url = platform.TRACK_QUALITY_URL.format(
             track_id=track_id, ts=int(time.time() * 1000))
-        body = self._http.get_json(
+        body = self._get_json(
             url, {},
             self._headers(platform.MOBILE_BASE, platform.MOBILE_BASE,
                           with_sign=False),
@@ -433,7 +463,7 @@ class PcSource:
             with_sign=False)
         headers["xm-sign"] = self._signer.sign()
         try:
-            return self._http.get_json(url, params, headers)
+            return self._get_json(url, params, headers)
         except NetworkError:
             raise
         except ApiError as e:
@@ -497,7 +527,7 @@ class PcSource:
     def _track_quality_raw(self, track_id: str) -> dict:
         url = platform.TRACK_QUALITY_URL.format(
             track_id=track_id, ts=int(time.time() * 1000))
-        return self._http.get_json(
+        return self._get_json(
             url, {},
             self._headers(platform.MOBILE_BASE, platform.MOBILE_BASE,
                           with_sign=False),

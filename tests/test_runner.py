@@ -21,11 +21,17 @@ SIZE = 100
 
 
 class FakeHttp:
-    """写固定字节数的假下载器。"""
+    """写固定字节数的假下载器。
 
-    def __init__(self, *, write_size: int = SIZE, fail_urls: tuple = ()):
+    `served` 模拟服务端 Content-Length：默认跟写出去的一样（文件完整）；
+    传 0 就是分块传输、判不出总长（这时才轮到接口报的 fileSize 说话）。
+    """
+
+    def __init__(self, *, write_size: int = SIZE, fail_urls: tuple = (),
+                 served: int | None = None):
         self.write_size = write_size
         self.fail_urls = fail_urls
+        self.served = write_size if served is None else served
         self.calls: list[str] = []
 
     def download(self, url, dest, headers=None):
@@ -36,7 +42,7 @@ class FakeHttp:
         dest = Path(dest)
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(b"\0" * self.write_size)
-        return self.write_size
+        return self.write_size, self.served
 
 
 class FakeSource:
@@ -138,9 +144,13 @@ def test_existing_file_is_skipped_without_requery(tmp_path):
 
 
 def test_size_mismatch_discards_file_and_tries_next(tmp_path):
-    """接口说 100 字节，实际只来 30 —— 残缺文件必须丢掉，不能进库。"""
+    """接口说 100 字节，实际只来 30，而且服务端没给总长 —— 丢掉，不能进库。
+
+    「文件是残缺的」和「接口报错了尺寸」必须分开判：前者要丢，后者要留。
+    这里模拟前者（分块传输，没有 Content-Length 可核对）。
+    """
     src = FakeSource(_album(1), {"t1": _track("t1")})
-    http = FakeHttp(write_size=30)
+    http = FakeHttp(write_size=30, served=0)
     report, store, logs = _run(tmp_path, src, http)
 
     assert report.failed == 1 and report.done == 0
@@ -149,6 +159,38 @@ def test_size_mismatch_discards_file_and_tries_next(tmp_path):
     assert store.counts("a1")["failed"] == 1
     assert any("尺寸异常" in line for line in logs)
     store.close()
+
+
+def test_complete_file_is_kept_when_api_size_is_wrong(tmp_path):
+    """服务端长度对得上、接口报的却是别人的尺寸 —— 留下，别把好文件反复丢掉。
+
+    2026-12 实测：客户端通道申请 256k，账号实际只给 192k，downloadAacSize
+    仍是 256k 的（每集都差 25%）。以前一律丢弃，每轮重试都是同一个偏差，
+    三轮撞满 MAX_TRIES 就永久跳过——「重试后无法下载」。
+    """
+    src = FakeSource(_album(1), {"t1": _track("t1")})
+    http = FakeHttp(write_size=75, served=75)     # 接口报 100，服务端说 75
+    report, store, logs = _run(tmp_path, src, http)
+
+    assert report.done == 1 and report.failed == 0
+    assert store.all_tracks("a1")[0].file_size == 75
+    assert any("文件完整" in line and "-25%" in line for line in logs)
+    store.close()
+
+
+def test_size_mismatch_does_not_burn_retries(tmp_path):
+    """尺寸不符不是这一集下不下来：地址每轮都一样，烧次数等于永久跳过。"""
+    src = FakeSource(_album(1), {"t1": _track("t1")})
+    http = FakeHttp(write_size=30, served=0)
+    _run(tmp_path, src, http)
+
+    store = Store(tmp_path / "t.db")
+    try:
+        row = store.all_tracks("a1")[0]
+        assert row.tries == 0
+        assert "尺寸" in (row.note or "")
+    finally:
+        store.close()
 
 
 def test_fallback_to_next_url_on_network_error(tmp_path):
@@ -450,3 +492,97 @@ def test_plain_network_failure_still_burns_retries(tmp_path):
         assert store.all_tracks("a1")[0].tries == 1
     finally:
         store.close()
+
+
+def test_address_timeout_does_not_burn_track_retries(tmp_path):
+    """取地址超时是通道的问题，不该记在这一集头上。
+
+    扣了会怎么死：三轮通道抽风之后 tries 撞满 MAX_TRIES，这些集被
+    「累计失败 3 次，跳过」永久挡在门外，只能 --requeue 一条条捞回来。
+    2026-12 实测就是这种局面：第 25 集起连着六集超时，每集都被扣一次。
+    """
+    from stillstream.errors import NetworkError
+
+    src = FakeSource(_album(3), {},
+                     error=NetworkError("请求超时（30 秒无数据）：/track/quality"))
+    report, store, _logs = _run(tmp_path, src, FakeHttp())
+
+    assert report.failed == 3
+    rows = store.all_tracks("a1")
+    assert all(r.tries == 0 for r in rows), "超时不该计入 tries"
+    assert all(r.state == "failed" for r in rows)
+    assert all("网络：" in (r.note or "") for r in rows)
+    assert not report.net_tripped, "3 次还没到收工的线"
+    store.close()
+
+
+def test_consecutive_timeouts_stop_the_round(tmp_path):
+    """连着 MAX_NET_STREAK 集一个字都收不到，就是通道断了，别再空转。
+
+    不设这道闸的后果：243 集 × 40 秒 ≈ 2.7 小时，一集都下不下来，而且每集
+    先过 `limiter.acquire()`，把 300 集/h 的配额按 12.5 秒一个烧干净。
+    """
+    from stillstream.errors import NetworkError
+
+    src = FakeSource(_album(10), {},
+                     error=NetworkError("请求超时（30 秒无数据）：/track/quality"))
+    report, store, logs = _run(tmp_path, src, FakeHttp())
+
+    assert report.failed == runner.MAX_NET_STREAK, "不该把 10 集全撞一遍"
+    assert report.net_tripped and "网络失败" in report.stopped
+    counts = store.counts("a1")
+    assert counts["failed"] == runner.MAX_NET_STREAK
+    assert counts["pending"] == 10 - runner.MAX_NET_STREAK
+    assert any("[stop]" in line for line in logs)
+    # 断网不是这张专辑的失败：回队列，下一轮自动调度接着试
+    outcome = runner.resolve_outcome(store, "a1", report)
+    assert outcome.state == "pending"
+    store.close()
+
+
+def test_net_streak_resets_after_a_success(tmp_path):
+    """抖两下就恢复的算抖动，不该把整轮停掉。"""
+    from stillstream.errors import NetworkError
+
+    class BlipSource(FakeSource):
+        def track(self, track_id, quality=None):
+            if int(track_id[1:]) % 2:          # 奇数集超时
+                raise NetworkError("请求超时（30 秒无数据）")
+            return super().track(track_id, quality)
+
+    tracks = {f"t{i}": _track(f"t{i}") for i in range(1, 11)}
+    src = BlipSource(_album(10), tracks)
+    report, store, _logs = _run(tmp_path, src, FakeHttp())
+
+    assert report.done == 5 and report.failed == 5
+    assert not report.stopped and not report.net_tripped
+    store.close()
+
+
+
+def test_tiny_complete_file_is_still_rejected(tmp_path):
+    """「完整」也要看量级：只有三成的文件多半是试听片段，不能入库。
+
+    服务端长度对得上只证明「没传丢」，不证明「这是这一集」。
+    """
+    src = FakeSource(_album(1), {"t1": _track("t1")})
+    http = FakeHttp(write_size=30, served=30)      # 完整，但只有接口报的 30%
+    report, store, logs = _run(tmp_path, src, http)
+
+    assert report.failed == 1 and report.done == 0
+    assert any("疑似试听片段" in line for line in logs)
+    store.close()
+
+
+def test_tiny_complete_file_is_still_rejected(tmp_path):
+    """「完整」也要看量级：只有三成的文件多半是试听片段，不能入库。
+
+    服务端长度对得上只证明「没传丢」，不证明「这是这一集」。
+    """
+    src = FakeSource(_album(1), {"t1": _track("t1")})
+    http = FakeHttp(write_size=30, served=30)      # 完整，但只有接口报的 30%
+    report, store, logs = _run(tmp_path, src, http)
+
+    assert report.failed == 1 and report.done == 0
+    assert any("疑似试听片段" in line for line in logs)
+    store.close()

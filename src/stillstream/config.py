@@ -62,7 +62,12 @@ class Config:
     # 故默认取 3：上限只会更高、不会更低。
     level: int = 3
     impersonate: str = "chrome146"
+    # 音频流/大响应用的慢速超时（秒）：连续 N 秒不足 1 字节/秒才算卡住，
+    # 不是整集总时长。大文件慢慢传不会触发。
     timeout: int = 30
+    # 取地址接口（JSON）的超时（秒）。0 = 自动 = min(timeout, 12)。
+    # 接口正常 TTFB <1 秒，用 30 秒等它只会让「通道断了」晚 25 倍被发现。
+    api_timeout: float = 0.0
     device_info: str = ""
     # 限速口径是**集**，不是 HTTP 请求。一集大约打 3 个请求
     # （track/quality + baseInfo + 音频流），所以 300 集/h ≈ 900 请求/h。
@@ -193,6 +198,10 @@ def load_config(explicit: str | None = None) -> Config:
         cfg.impersonate = "" if raw_imp.lower() in ("", "off", "none", "requests") else raw_imp
     try:
         cfg.timeout = int(net.get("timeout") or cfg.timeout)
+    except (TypeError, ValueError):
+        pass
+    try:
+        cfg.api_timeout = float(net.get("api_timeout") or 0)
     except (TypeError, ValueError):
         pass
 
@@ -354,6 +363,11 @@ def _patch_key(text: str, section: str, key: str, rendered: str) -> str:
         return "\n".join(lines + ([""] if lines else []) + block) + "\n"
 
     pos = end if end is not None else len(lines)
+    # 段尾到下一个段头之间的空行是「分隔符」，新键要插在它上面而不是下面：
+    # 否则第一次从设置页补 `api_timeout`，会写出 `timeout = 25` / 空行 /
+    # `api_timeout = 9` / `[rate]`，一段被劈成两截，下次手改时很容易看错。
+    while pos > 0 and not lines[pos - 1].strip():
+        pos -= 1
     lines.insert(pos, f"{key} = {rendered}")
     return "\n".join(lines) + "\n"
 

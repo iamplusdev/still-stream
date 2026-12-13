@@ -14,6 +14,7 @@ from pathlib import Path
 
 from .. import __version__
 from ..naming import safe_name
+from ..net import DEFAULT_API_TIMEOUT, resolve_api_timeout
 
 JOB_LABEL = {"pending": "排队", "running": "下载中", "paused": "已暂停",
              "done": "已完成", "failed": "待重试"}
@@ -146,6 +147,15 @@ def render_settings(cfg, *, config_path: str = "") -> dict:
                 "idle_seconds": cfg.idle_seconds},
         "cookie": {"masked": mask(cfg.cookie_string()),
                    "has_cookie": bool(cfg.cookie_string())},
+        "net": {
+            # 表单里填的是「显式值」，0 = 自动。生效值单独给一份：
+            # 页面上要能显示「现在是 12 秒」，而不是让用户去猜 min(30, 12)。
+            "api_timeout": cfg.api_timeout or 0,
+            "api_timeout_effective": resolve_api_timeout(
+                cfg.timeout, cfg.api_timeout),
+            "api_timeout_auto": DEFAULT_API_TIMEOUT,
+            "timeout": cfg.timeout,
+        },
         "notify": {
             "enabled": cfg.notify_enabled,
             "url": cfg.notify_url,

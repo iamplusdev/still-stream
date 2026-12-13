@@ -333,7 +333,7 @@
           <div class="card form-card">
             <div class="hd">
               <h3>账号与网络</h3>
-              <p>VIP 集需要登录 Cookie，否则拿不到播放地址；监听地址与口令决定谁能打开这个页面。</p>
+              <p>VIP 集需要登录 Cookie，否则拿不到播放地址；监听地址与口令决定谁能打开这个页面；取地址超时决定通道卡住时多快能发现。</p>
             </div>
             <div class="bd">
               <div class="fields">
@@ -365,6 +365,17 @@
                   <label>访问口令<span>留空则不校验</span></label>
                   <input type="text" id="f-token" placeholder="局域网暴露时强烈建议设置">
                   <span class="hint" id="tokenState"></span>
+                </div>
+                <div class="field">
+                  <label>取地址接口超时<span>秒</span></label>
+                  <!-- 只调「取地址」这一档，音频流那档是右边那个。填 0 表示自动。 -->
+                  <input type="number" id="f-api-timeout" min="0" max="120" step="1">
+                  <span class="hint" id="apiTimeoutState"></span>
+                </div>
+                <div class="field">
+                  <label>音频流超时<span>秒</span></label>
+                  <input type="number" id="f-net-timeout" min="5" max="300" step="5">
+                  <span class="hint">连续这么多秒收不到 1 字节才算卡住，不是整集总时长；大文件慢慢传不会触发</span>
                 </div>
               </div>
             </div>

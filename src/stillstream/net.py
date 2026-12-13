@@ -3,9 +3,14 @@
 
 为什么要 curl_cffi：PC 通道的 play/v1/* 虽然只校验一个可伪造的 xm-sign，
 但网关仍会看 TLS/JA3。requests 的默认指纹在长批量下更容易被限流。
+
+**两套超时**：JSON 接口（取地址）默认 12 秒，音频流用 `[net] timeout`（30 秒）。
+两者都是 curl 的「低速超时」（连续 N 秒不足 1 字节/秒），但合理的量级差一个
+数量级——接口正常 TTFB <1 秒，音频流却真的会慢慢传。
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import requests
@@ -34,6 +39,31 @@ TRANSPORT_ERRORS: tuple = (requests.RequestException,) + _CFFI_ERRORS
 # curl 的 CURLE_OPERATION_TIMEDOUT。curl_cffi 把 timeout 实现成「低速超时」，
 # 所以卡住时报的是 (28) Operation too slow 而不是常见的 read timeout。
 _CURL_TIMEOUT = 28
+
+# 取地址的 JSON 接口用多长的超时（秒）。
+#
+# `[net] timeout` 是给音频流的：大文件慢慢传不会触发，真卡住才等 30 秒。
+# 拿它去等一个 JSON 接口是纯亏——正常 TTFB <1 秒，真挂了也是这个数，
+# 于是「通道断了」这件事被拖到 30 秒才暴露：2026-12 那次连续 6 集超时，
+# 日志里就是六行一模一样的「30 秒无数据」，白等三分钟才看出不对。
+#
+# 12 秒仍然宽松（一次慢响应不至于误杀），但又不会让故障隐身。
+DEFAULT_API_TIMEOUT = 12.0
+
+
+def resolve_api_timeout(timeout: float, api_timeout: float | None) -> float:
+    """取地址接口该等多久。
+
+    显式值优先；`0`/空 = 自动，取 `min(音频流超时, 12)`——用户把 `timeout`
+    调到 8 秒时，接口不该反而等得更久。设置页、`doctor`、`HttpClient` 三处
+    共用这一个口径，免得页面上显示的「生效值」和真正打出去的超时不一致。
+    """
+    try:
+        if api_timeout and float(api_timeout) > 0:
+            return float(api_timeout)
+        return min(float(timeout), DEFAULT_API_TIMEOUT)
+    except (TypeError, ValueError):
+        return DEFAULT_API_TIMEOUT
 
 
 def _is_timeout(e: BaseException) -> bool:
@@ -74,6 +104,26 @@ def _query_keys(url: str) -> list[str]:
     return [kv.split("=", 1)[0] for kv in qs.split("&") if kv]
 
 
+def _content_total(resp: Any, existing: int, status: int) -> int:
+    """服务端声明的**整个文件**有多少字节；判断不出来返回 0。
+
+    206 的 `Content-Length` 只是这一段（`bytes 40000-102399/102400`），
+    绝对总数在 `Content-Range` 的斜杠后面；没有 `Content-Range` 时才拿
+    `Content-Length + 已有字节` 凑。分块传输两个头都没有，返回 0——这时
+    调用方**没有**能力判断完整性，只能拿接口报的尺寸当参考。
+    """
+    headers = getattr(resp, "headers", None) or {}
+    if status == 206:
+        m = re.search(r"/\s*(\d+)\s*$",
+                      str(headers.get("Content-Range") or ""))
+        if m:
+            return int(m.group(1))
+    raw = str(headers.get("Content-Length") or "").strip()
+    if raw.isdigit():
+        return int(raw) + (existing if status == 206 else 0)
+    return 0
+
+
 def _download_error(url: str, resp: Any) -> NetworkError:
     """把 HTTP 4xx 的原因说清楚，而不是只留一句 `HTTP 403`。
 
@@ -100,9 +150,14 @@ def _download_error(url: str, resp: Any) -> NetworkError:
 
 
 class HttpClient:
-    def __init__(self, impersonate: str = "chrome146", timeout: int = 30):
+    def __init__(self, impersonate: str = "chrome146", timeout: int = 30,
+                 api_timeout: float | None = None):
         self._impersonate = impersonate if _HAS_CFFI else ""
+        # 音频流/大响应用的慢速超时。
         self._timeout = timeout
+        # 取地址接口用的超时。0 / None = 自动：min(timeout, DEFAULT_API_TIMEOUT)
+        # ——用户把 timeout 调到 10 秒时，接口不该反而等得更久。
+        self._api_timeout = resolve_api_timeout(timeout, api_timeout)
         self._session = None
         self._degraded = not _HAS_CFFI or not self._impersonate
         # 实际打出去的 HTTP 次数（含音频流）。限额是按「集」算的，
@@ -126,34 +181,40 @@ class HttpClient:
         return self._session
 
     def get(self, url: str, params: dict | None = None,
-            headers: dict | None = None, *, stream: bool = False):
+            headers: dict | None = None, *, stream: bool = False,
+            timeout: float | None = None):
+        """发一次 GET。`timeout` 不传就用音频流那档（30 秒）——取地址走
+        `get_json`，它自己换成接口那档。
+        """
+        timeout = self._timeout if timeout is None else float(timeout)
         headers = dict(headers or {})
         self.request_count += 1
         session = self._session_or_none()
         if session is not None:
             try:
                 return session.get(url, params=params or {}, headers=headers,
-                                   timeout=self._timeout, stream=stream)
+                                   timeout=timeout, stream=stream)
             except TRANSPORT_ERRORS as e:
                 if _is_timeout(e):
                     # 超时不是 TLS 指纹的问题：同一条 URL 换 requests 只会再等
                     # 一个 timeout，还多打一次请求（多烧一份配额）。直接报上去，
                     # 让降级链去换下一个地址，或者让这一集算失败继续下一集。
                     raise NetworkError(
-                        f"请求超时（{self._timeout} 秒无数据）：{_short(url)}"
+                        f"请求超时（{timeout:g} 秒无数据）：{_short(url)}"
                     ) from e
                 print(f"[warn] curl_cffi 请求失败，改用 requests 兜底: {_describe(e)}")
                 self._session = None
         headers.setdefault("User-Agent", platform.UA)
         try:
             return requests.get(url, params=params or {}, headers=headers,
-                                timeout=self._timeout, stream=stream)
+                                timeout=timeout, stream=stream)
         except requests.RequestException as e:
             raise NetworkError(f"请求失败（{_short(url)}）：{_describe(e)}") from e
 
     def get_json(self, url: str, params: dict | None = None,
                  headers: dict | None = None) -> dict[str, Any]:
-        resp = self.get(url, params, headers)
+        # 接口用短超时：它是「有没有响应」的探测，不是大文件传输。
+        resp = self.get(url, params, headers, timeout=self._api_timeout)
         if resp.status_code >= 400:
             raise ApiError(
                 f"HTTP {resp.status_code}：{url} —— {resp.text[:200]!r}",
@@ -168,8 +229,11 @@ class HttpClient:
             ) from e
 
     def download(self, url: str, dest, headers: dict | None = None,
-                 chunk: int = 256 * 1024) -> int:
-        """流式下载到 dest，带 .part 断点续传；返回落地字节数。
+                 chunk: int = 256 * 1024) -> tuple[int, int]:
+        """流式下载到 dest，带 .part 断点续传。
+
+        返回 `(落地字节数, 服务端声明的文件总长)`；总长判不出来（分块传输）
+        时为 0，表示**没法证明完整**。
 
         Range 续传在这里很实用：CDN 偶发断流时不用从 0 重来，
         从而少一次请求——对限流敏感的账号等于省配额。
@@ -189,10 +253,12 @@ class HttpClient:
         status = resp.status_code
         if status == 416:                       # 已经下完
             part.replace(dest)
-            return dest.stat().st_size
+            size = dest.stat().st_size
+            return size, size
         if status >= 400:
             raise _download_error(url, resp)
 
+        total = _content_total(resp, existing, status)
         # 服务端忽略 Range 时返回 200，此时必须从 0 重写，不能追加
         mode = "ab" if (existing and status == 206) else "wb"
         written = existing if mode == "ab" else 0
@@ -212,9 +278,20 @@ class HttpClient:
                 raise NetworkError(
                     f"下载中断（已收 {written} 字节，重试会续传）：{_describe(e)}"
                 ) from e
+        # 收尾核对：对端说了整个文件多大，就一个字节都不能少。
+        # 少的那部分可能是 CDN 提前收工（没抛异常），以前会当成「下完了」
+        # 直接入库——残缺文件混进媒体库才最难查。
+        if total and written < total:
+            raise NetworkError(
+                f"下载不完整（{written}/{total} 字节，重试会续传）：{_short(url)}")
         part.replace(dest)
-        return written
+        return written, total
 
     @property
     def tls_fingerprint(self) -> str:
         return "requests(默认)" if self._degraded else f"curl_cffi({self._impersonate})"
+
+    @property
+    def api_timeout(self) -> float:
+        """取地址接口那档超时（秒）。诊断输出用。"""
+        return self._api_timeout
