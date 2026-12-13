@@ -521,8 +521,14 @@ def run_album(cfg, album_id: str, *,
             # 不可信」，不是这一集下不下来：地址每轮都一样，重试还是同一个
             # 偏差。不扣次数，让它每轮重试一次而不是三轮后被永久跳过。
             size_bad = isinstance(derr, StagingError)
+            # 对端不认断点：那不是「这一轮没赶上」，带 Range 去问它回的是 200
+            # 从头给，同一个地址每轮都只会重下同一个前缀。断点留着（换地址后
+            # 仍能续），但别再让人以为「下一轮接着下」就能成。
+            no_resume = bool(getattr(derr, "no_resume", False))
             brief = str(derr).splitlines()[0] if derr else "所有档位均下载失败"
             note = ("地址鉴权被拒（下一轮重取地址）" if addr_rejected
+                    else "对端不认断点（断点已留，换地址才可能好）"
+                    if no_resume
                     else "断了但已有断点（下一轮续传）" if cut_midway
                     else "尺寸与接口不符（下一轮重试）" if size_bad
                     else "所有档位均下载失败")

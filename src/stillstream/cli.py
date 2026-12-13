@@ -43,7 +43,7 @@ from .library import archive_album, meta_from_store, ready_to_archive
 from .maintenance import renumber_album
 from .naming import (album_folder, book_name, clean_title, index_width,
                      safe_name)
-from .net import HttpClient
+from .net import HttpClient, env_proxies
 from .notify import Notifier, warn_if_silent
 from .ratelimit import RateLimiter
 from .pipeline import heal_jobs, run_targets
@@ -1118,6 +1118,15 @@ def cmd_doctor(args) -> int:
     # 两档分开写：「取地址超时」和「下载超时」在日志里都只有一句「N 秒无数据」，
     # 出问题时先要能一眼看出这两档各是多少。
     line("超时", f"接口 {http.api_timeout:g} 秒 / 音频流 {cfg.timeout} 秒")
+    # 代理是静默生效的（trust_env），配置里看不到，却能让断点续传彻底失效：
+    # 缓存代理会把 Range 吃掉回整份 200，再按 8 MiB 截断。查「下到 8 MB 就断」
+    # 之前，先看这一行。
+    proxies = env_proxies()
+    if proxies:
+        name, value = next(iter(proxies.items()))
+        line("代理", f"{name}={value}（Range/续传可能被吃掉）", None)
+    else:
+        line("代理", "未设置，直连", True)
 
     if args.sign:
         # 只测一次很容易骗人：这条链路是「偶发被掐」，平时一次就能过，

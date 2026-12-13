@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import os
 import re
 import time
 from typing import Any
@@ -65,6 +66,36 @@ _MAX_RESUMES = 24
 _RESUME_BACKOFF = 0.8
 
 
+def env_proxies() -> dict[str, str]:
+    """环境变量里配的代理。
+
+    为什么要单独拎出来：requests 与 curl_cffi 默认 `trust_env=True`，代理是
+    **静默**生效的——配置里看不到、日志里也没写，但整条链路都从它过。而常见
+    的 HTTP 缓存代理会做两件正好毁掉下载的事：把 `Range` 请求头吃掉（回整份
+    200），以及按固定体积（实测 8 MiB）截断响应。线上那句「续传两次都没多出
+    字节，对端可能不认断点」十有八九就是它。
+    """
+    out: dict[str, str] = {}
+    for key in ("http_proxy", "https_proxy", "all_proxy"):
+        for name in (key, key.upper()):
+            value = os.environ.get(name)
+            if value:
+                # 统一按小写键收：Windows 的环境变量不分大小写，`HTTPS_PROXY`
+                # 设进去、`https_proxy` 也能读出来，按读到的名字记会和平台相关。
+                out[key] = value
+                break
+    return out
+
+
+def _proxy_hint() -> str:
+    """出错时补一句「你这儿配了代理」，省得人在服务端和自己之间瞎猜。"""
+    proxies = env_proxies()
+    if not proxies:
+        return ""
+    name, value = next(iter(proxies.items()))
+    return f"；环境里配了 {name}={value}，经代理时 Range 常被吃掉，先试着绕过它"
+
+
 def _size(n: int) -> str:
     """字节数说成人话。日志里 `8388608` 没人愿意自己换算。"""
     if not n:
@@ -78,14 +109,21 @@ def _size(n: int) -> str:
 
 
 def _incomplete(url: str, written: int, total: int,
-                err: BaseException | None, stalls: int) -> str:
+                err: BaseException | None, stalls: int,
+                no_resume: bool = False) -> str:
     """下载没下完时的报错文案：差多少、为什么、还能不能救。"""
     if total:
         got = (f"已收 {_size(written)} / {_size(total)}，"
                f"还差 {_size(max(total - written, 0))}")
     else:
         got = f"已收 {_size(written)}（对端没说总长）"
-    if stalls >= 2:
+    if no_resume:
+        # 最有价值的一句：带 Range 去问，对端回的是 200。这说明断点在它眼里
+        # 根本不存在（对象存储不会这样，多半是中间的缓存代理把 Range 吃掉
+        # 了），此时「再重试几次」和「删掉 .part 重下」都不会改变结局。
+        why = ("对端不认断点（带 Range 去问，回的是 200 从头给），"
+               "已清断点整份重下一次仍未完成")
+    elif stalls >= 2:
         why = "续传两次都没多出字节，对端可能不认断点"
     elif err is not None:
         why = _describe(err)
@@ -94,7 +132,8 @@ def _incomplete(url: str, written: int, total: int,
             why = "对端提前关闭了连接"
     else:
         why = "对端提前收工"
-    tail = "；断点已保留，下一轮接着下" if written else ""
+    tail = ("；断点已留，换一条地址仍能续" + _proxy_hint() if no_resume
+            else "；断点已保留，下一轮接着下" if written else "")
     return f"下载中断（{got}）：{why}{tail}"
 
 
@@ -306,6 +345,13 @@ class HttpClient:
 
         循环的护栏是「有没有前进」：连续两次一个字节都没多出来（对端不认
         Range、或者每次都从 0 重来），就不再空转，老老实实报错。
+
+        对端不认 Range 时（带 Range 去问，回的是整份 200），那一趟下载本身
+        就是「清断点整份重下」——`mode` 取 `wb`，`.part` 被截断重写。所以不要
+        因为它「从 0 重来」就判它没进展再重试一次：只给这一趟机会，下完就成，
+        下不完就是这个地址拿不全，再问也只会重给同一个前缀。以前这里会连续
+        重来三趟（每趟白读 8 MiB），日志里那句「续传两次都没多出字节，对端
+        可能不认断点」就是它。
         """
         from pathlib import Path
 
@@ -317,6 +363,8 @@ class HttpClient:
         best = 0             # 历次尝试收到的最大字节数，用来判断有没有前进
         stalls = 0           # 连续几次续传一个字节都没多出来
         err: Exception | None = None
+        written = 0          # 最近一次尝试结束时的落地字节数
+        no_resume = False    # 对端不认断点：带 Range 去问，回的是整份 200
 
         for attempt in range(_MAX_RESUMES + 1):
             existing = part.stat().st_size if part.exists() else 0
@@ -340,6 +388,14 @@ class HttpClient:
                 return existing, total or existing
             if status >= 400:
                 raise _download_error(url, resp)
+            if existing and status != 206:
+                # 对端没接受 Range：回 200，从第 0 字节整份重给。断点在它眼里
+                # 不存在，所以这一趟本身就是「清断点整份重下」——下面的 mode
+                # 会取 wb，把 .part 截断重写。只给它这一次机会：下完就成，下
+                # 不完就是这个地址拿不全，再问也只会重给同一个前缀。
+                no_resume = True
+                print(f"[续传] 对端不认断点（Range 回 {status}）："
+                      f"这一趟就整份重下，不再带断点")
 
             seg_total = _content_total(resp, existing, status)
             if seg_total:
@@ -375,14 +431,22 @@ class HttpClient:
                 stalls = 0
             else:
                 stalls += 1
+            # 断点在这个地址上已经无效（对端回 200 从头给），刚才那一趟就是
+            # 整份重下：到此为止，别再发请求。
+            if no_resume:
+                break
             if attempt >= _MAX_RESUMES or stalls >= 2:
-                exc = NetworkError(
-                    _incomplete(url, written, total, err, stalls),
-                    partial=written)
-                raise exc from err
+                raise NetworkError(
+                    _incomplete(url, written, total, err, stalls, no_resume),
+                    partial=written, no_resume=no_resume) from err
             print(f"[续传] {_size(written)}/{_size(total) if total else '?'}，"
                   f"第 {attempt + 1} 次从断点接着下")
             time.sleep(min(_RESUME_BACKOFF * (attempt + 1), 5.0))
+
+        # 走到这儿只有一种情况：没下完，并且再试也是同一个结果。
+        raise NetworkError(
+            _incomplete(url, max(best, written), total, err, stalls, no_resume),
+            partial=max(best, written), no_resume=no_resume)
 
     @property
     def tls_fingerprint(self) -> str:

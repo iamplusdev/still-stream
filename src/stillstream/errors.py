@@ -35,7 +35,7 @@ class NetworkError(XmdError):
     category = "network"
 
     def __init__(self, message: str, status: int | None = None,
-                 partial: int = 0):
+                 partial: int = 0, no_resume: bool = False):
         super().__init__(message)
         # 只有「服务器真回了一个错误码」时才有值。
         # 上层靠它区分两类失败：401/403/410 是**这一条地址**的鉴权问题
@@ -48,6 +48,10 @@ class NetworkError(XmdError):
         # 这儿接着下。这两类在重试策略上必须分开：前者越重试越确定是坏的，
         # 后者每重试一次就离下完更近一步。
         self.partial = partial
+        # 对端不认断点（带 Range 去问，回 200 从头给）。有它就别再指望「下一轮
+        # 接着下」：同一个地址每轮只会重下同一个前缀，换地址才可能好。上层据此
+        # 换个说法，用户也不用再问「是不是该删掉 .part 重下」——程序已经试过了。
+        self.no_resume = no_resume
 
 
 class DecodeError(XmdError):
