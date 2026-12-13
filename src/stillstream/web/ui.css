@@ -362,15 +362,43 @@ code, kbd { font-family: var(--mono); }
   font-size: 11.5px; font-weight: 620;
 }
 .count-badge:empty { display: none; }
+
+/* 任务筛选：三段胶囊。选中态用填充色 + 白字，和顶栏按钮的主次关系一致；
+   `<i>` 里是数量，字号比标签小一号，避免「进行中12」糊成一串。 */
+.job-filter {
+  display: inline-flex; align-items: center; gap: 2px; padding: 3px;
+  border-radius: 11px; background: var(--bg-sub);
+  border: 1px solid var(--border);
+}
+.job-filter .seg {
+  display: inline-flex; align-items: center; gap: 5px;
+  height: 28px; padding: 0 11px; border: 0; border-radius: 8px;
+  background: transparent; color: var(--text-2);
+  font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer;
+  transition: background .15s, color .15s;
+}
+.job-filter .seg i {
+  font-style: normal; font-size: 11.5px; font-weight: 620;
+  color: var(--text-3); font-variant-numeric: tabular-nums;
+}
+.job-filter .seg:hover { color: var(--text); }
+/* 选中态用「浅色底 + 强调色字」而不是「白底 + 深字」：深色主题里 bg-elev
+   和 bg-sub 差得太小，白底在深底上几乎看不出边界。accent-weak/accent-strong
+   两套主题都有定义，一条规则就够，不用再抄一份 prefers-color-scheme。 */
+.job-filter .seg.on {
+  background: var(--accent-weak); color: var(--accent-strong);
+}
+.job-filter .seg.on i { color: var(--accent-strong); opacity: .75; }
+.job-filter .seg:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .qhint { color: var(--text-3); }
 .inline-num {
-  display: flex; align-items: center; gap: 6px;
+  display: flex; align-items: center; gap: 6px; flex: none;
   color: var(--text-3); font-size: 12.5px; white-space: nowrap;
 }
 .inline-num input {
   width: 74px; height: 32px; padding: 0 9px; border-radius: 9px;
   border: 1px solid var(--border-strong); background: var(--bg-elev);
-  outline: none;
+  outline: none; flex: none;
 }
 .inline-num input:focus {
   border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-weak);

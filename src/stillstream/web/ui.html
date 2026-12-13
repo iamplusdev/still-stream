@@ -194,7 +194,20 @@
       </div>
 
       <div class="section-head">
-        <h2>全部任务<span class="count-badge" id="queueCount"></span></h2>
+        <h2>任务</h2>
+        <!-- 筛选默认「进行中」：下完的书会越攒越多，全铺在首屏等于把要盯的
+             那几张挤走。数量小字直接标在按钮上，不点进去也知道还剩几本。 -->
+        <div class="job-filter" id="jobFilter" role="group" aria-label="筛选任务">
+          <button class="seg on" data-filter="active" aria-pressed="true">
+            进行中<i id="numActive">0</i>
+          </button>
+          <button class="seg" data-filter="done" aria-pressed="false">
+            已完成<i id="numDone">0</i>
+          </button>
+          <button class="seg" data-filter="all" aria-pressed="false">
+            全部<i id="numAll">0</i>
+          </button>
+        </div>
         <div class="spacer"></div>
         <label class="inline-num" for="runLimit" title="整轮运行总共下这么多集就停，跨专辑共享；留空或 0 = 不限">
           本次最多 <input type="number" id="runLimit" min="0" step="10" placeholder="不限"> 集

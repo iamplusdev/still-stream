@@ -991,6 +991,29 @@ def test_ui_has_per_job_and_global_controls(server):
         assert action in js
 
 
+def test_jobs_filter_and_drag_are_wired(server):
+    """筛选（进行中 / 已完成）与拖拽手柄都必须真的接上。
+
+    这两处坏起来都「看着没事」：筛选没做，一个号攒几百本下完的书会把要盯的
+    那几张挤到首屏外；手柄漏设 `draggable`，dragstart 永不触发，界面上明明
+    有个抓手、拖起来毫无反应——上一版重做卡片时就是这么掉的。
+    """
+    client, *_ = server
+    root = Path(__file__).parent.parent / "src" / "stillstream" / "web"
+    html = (root / "ui.html").read_text(encoding="utf-8")
+    js = (root / "ui" / "jobs.js").read_text(encoding="utf-8")
+
+    assert 'id="jobFilter"' in html, "任务页要有筛选控件"
+    for key in ("active", "done", "all"):
+        assert f'data-filter="{key}"' in html
+    assert 'data-filter="active"' in html and 'class="seg on"' in html, \
+        "默认选中的必须是「进行中」"
+
+    assert 'return "active"' in js, "没存过偏好时默认进行中"
+    assert "grip.draggable = true" in js, "手柄不可拖 = 拖拽永远不触发"
+    assert '"/api/jobs/order"' in js, "拖完要把完整顺序提交回去"
+
+
 # ---------------- 单任务控制（每个任务自己一个「开始」） ----------------
 
 

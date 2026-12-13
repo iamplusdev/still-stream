@@ -186,6 +186,10 @@ function buildJob(job) {
   const grip = el("div", "job-grip");
   grip.innerHTML = ICON_GRIP;
   grip.title = "拖动可调整下载顺序";
+  // 只有手柄能起拖：整卡 draggable 的话，想选一段文字、或按「暂停」时手抖
+  // 几像素就会变成拖拽，按钮的 click 也就没了。
+  // 上一版重做卡片时漏了这一句，于是 dragstart 永不触发——「拖动不生效」。
+  grip.draggable = true;
 
   const cover = coverTile(job);
 
@@ -277,6 +281,9 @@ function bindDrag(card, job) {
     e.dataTransfer.effectAllowed = "move";
     // Firefox 不设 data 就不会触发 drag
     e.dataTransfer.setData("text/plain", job.album_id);
+    // 拖的是 10×16 的手柄，拖影只有几个点太小了：把整张卡当拖影，
+    // 落点判断才跟眼睛看到的一致。
+    try { e.dataTransfer.setDragImage(card, 28, 22); } catch { /* 老浏览器 */ }
   });
 
   card.addEventListener("dragend", () => {
@@ -296,7 +303,10 @@ function bindDrag(card, job) {
     card.classList.toggle("drop-before", !after);
   });
 
-  card.addEventListener("dragleave", () => {
+  card.addEventListener("dragleave", (e) => {
+    // 移到卡片内部的子元素也会触发 dragleave（事件从子元素冒上来），
+    // 不判一下就会一边拖一边闪，落点标记根本看不清。
+    if (e.relatedTarget && card.contains(e.relatedTarget)) return;
     card.classList.remove("drop-before", "drop-after");
   });
 
@@ -352,21 +362,94 @@ function emptyState() {
   return box;
 }
 
+/* ---------------- 筛选：进行中 / 已完成 / 全部 ----------------
+   下完的书会越攒越多（一个号能攒几百本），全铺在首屏等于把「还要盯的那几张」
+   挤到屏幕外面去。默认只看进行中，数量直接标在按钮上，不点进去也知道有几本。 */
+
+const FILTER_KEY = "ss.jobFilter";
+const FILTERS = ["active", "done", "all"];
+const isDone = (job) => job.state === "done";
+
+function readFilter() {
+  try {
+    const saved = localStorage.getItem(FILTER_KEY);
+    if (FILTERS.includes(saved)) return saved;
+  } catch { /* 隐私模式下 localStorage 会抛，按默认走 */ }
+  return "active";              // 首次进来只看进行中
+}
+
+let filter = readFilter();
+
+function visibleJobs() {
+  if (filter === "done") return store.jobs.filter(isDone);
+  if (filter === "active") return store.jobs.filter((j) => !isDone(j));
+  return store.jobs;
+}
+
+function syncFilterButtons() {
+  document.querySelectorAll("#jobFilter .seg").forEach((b) => {
+    const on = b.dataset.filter === filter;
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-pressed", String(on));
+  });
+}
+
+function setFilter(next) {
+  if (!FILTERS.includes(next) || next === filter) return;
+  filter = next;
+  try { localStorage.setItem(FILTER_KEY, next); } catch { /* 忽略 */ }
+  syncFilterButtons();
+  paintJobs(true);              // 换了口径，卡片缓存全作废
+}
+
+function filteredEmpty() {
+  const active = filter === "active";
+  const box = el("div", "card empty");
+  box.innerHTML = active
+    ? `<b>没有进行中的任务</b><p>队列里的书都下完了，剩下的在「已完成」里。</p>`
+    : `<b>还没有已完成的任务</b><p>一本下完会自动归到这里，正在下的在「进行中」。</p>`;
+  const go = el("button", "btn sm", active ? "查看已完成" : "查看进行中");
+  go.onclick = () => setFilter(active ? "done" : "active");
+  box.appendChild(go);
+  return box;
+}
+
 export function renderJobs(list) {
   // 正在拖的时候别重排：轮询每两秒回来一次，会把拖到一半的卡片抽走
   if (store.dragging) return;
   store.jobs = list;
-  const box = $("#jobs");
-  $("#queueCount").textContent = list.length ? String(list.length) : "";
-  // Tab 上的数量徽标：不切回任务页也知道队列里还有多少张
-  const badge = $("#tabCount");
-  badge.textContent = String(list.length || "");
-  badge.classList.toggle("on", list.length > 0);
+  paintJobs();
+}
 
-  if (!list.length) {
+function paintJobs(reset = false) {
+  const box = $("#jobs");
+  const all = store.jobs;
+  const doneN = all.filter(isDone).length;
+
+  $("#numActive").textContent = String(all.length - doneN);
+  $("#numDone").textContent = String(doneN);
+  $("#numAll").textContent = String(all.length);
+  // 侧栏徽标跟着默认视图走：写着「3」点进去就该有 3 张在等你，
+  // 而不是 12 张里自己数出哪 3 张没下完。
+  const badge = $("#tabCount");
+  badge.textContent = String(all.length - doneN || "");
+  badge.classList.toggle("on", all.length > doneN);
+
+  if (reset) {
     jobNodes.clear();
     box.innerHTML = "";
-    box.appendChild(emptyState());
+  }
+
+  const list = visibleJobs();
+  if (!list.length) {
+    jobNodes.clear();
+    const node = all.length ? filteredEmpty() : emptyState();
+    // 每两秒重画一次空状态会让里面的按钮移位、点击落空，同一种就复用
+    const cur = box.querySelector(".empty");
+    if (cur && cur.dataset.kind === (all.length ? filter : "none")) return;
+    box.innerHTML = "";
+    node.dataset.kind = all.length ? filter : "none";
+    box.appendChild(node);
     return;
   }
 
@@ -389,7 +472,7 @@ export function renderJobs(list) {
   });
 
   for (const [id, node] of jobNodes) {
-    if (!alive.has(id)) {          // 任务被删了
+    if (!alive.has(id)) {          // 任务被删了，或刚被筛掉
       node.card.remove();
       jobNodes.delete(id);
     }
@@ -673,5 +756,9 @@ export function initJobs({ refresh }) {
   $("#albumInput").addEventListener("keydown", (e) => {
     if (e.key === "Enter") probeAlbums();
   });
+  document.querySelectorAll("#jobFilter .seg").forEach((b) => {
+    b.onclick = () => setFilter(b.dataset.filter);
+  });
+  syncFilterButtons();          // 上次停在哪个口径，这次就还是它
   bindRunControls();
 }
