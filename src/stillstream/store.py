@@ -313,6 +313,11 @@ class Store:
         """
         sql = ("SELECT j.album_id, "
                "  COALESCE(NULLIF(j.title,''), a.title, '') AS title, "
+               # 作者/演播/封面本来只服务识别卡与归档，任务列表要用就得一起带出来：
+               # 封面缩略图是任务卡的识别锚点，作者行让「同名专辑」不至于认错。
+               "  COALESCE(a.author, '') AS author, "
+               "  COALESCE(a.narrator, '') AS narrator, "
+               "  COALESCE(a.cover_url, '') AS cover_url, "
                "  j.folder, j.state, j.order_no, j.note, "
                "  j.created_at, j.updated_at, j.started_at, j.finished_at, "
                "  COALESCE(NULLIF((SELECT COUNT(*) FROM track t "

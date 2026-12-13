@@ -483,7 +483,7 @@ def test_address_rejected_does_not_burn_retries(tmp_path):
 
 
 def test_plain_network_failure_still_burns_retries(tmp_path):
-    """不是地址问题的失败照旧计数，不然死链会被无限重试。"""
+    """一个字节都没收到（`partial=0`）的失败照旧计数，不然死链会被无限重试。"""
     src = FakeSource(_album(1), {"t1": _track("t1")})
     http = FakeHttp(fail_urls=("http://x/t1.m4a", "http://x/t1.mp3"))
     _run(tmp_path, src, http)
@@ -492,6 +492,35 @@ def test_plain_network_failure_still_burns_retries(tmp_path):
         assert store.all_tracks("a1")[0].tries == 1
     finally:
         store.close()
+
+
+def test_cut_midway_does_not_burn_track_retries(tmp_path):
+    """断在流中间但已经收到一半：`.part` 就是断点，不能当死链烧次数。
+
+    2026-12 的「重试后无法下载」正是这个形状：CDN 每连接只给 8 MiB，
+    10 MB 的集每次都在 8388608 字节处断，而旧代码每轮都扣一次次数，
+    三轮后撞满 MAX_TRIES 被永久跳过。它其实每轮都在往前走。
+    """
+    from stillstream.errors import NetworkError
+
+    src = FakeSource(_album(1), {"t1": _track("t1")})
+
+    class _CutHttp(FakeHttp):
+        def download(self, url, dest, headers=None):
+            self.calls.append(url)
+            Path(dest).parent.mkdir(parents=True, exist_ok=True)
+            Path(dest).with_name(Path(dest).name + ".part").write_bytes(b"\0" * 4096)
+            raise NetworkError("下载中断（已收 4.0 KB / 9.0 MB）：断流",
+                               partial=4096)
+
+    http = _CutHttp()
+    report, store, logs = _run(tmp_path, src, http)
+
+    row = store.all_tracks("a1")[0]
+    assert report.failed == 1
+    assert row.tries == 0, "有断点的失败不该计数"
+    assert "断点" in row.note and "续传" in row.note
+    store.close()
 
 
 def test_address_timeout_does_not_burn_track_retries(tmp_path):

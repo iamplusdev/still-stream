@@ -1174,3 +1174,30 @@ def test_new_key_lands_above_section_separator(tmp_path):
     assert "timeout = 25\napi_timeout = 9\n\n[rate]" in text
     assert load_config(cfg).api_timeout == 9
     assert load_config(cfg).per_hour == 300
+
+
+def test_jobs_carry_cover_and_credits(tmp_path):
+    """任务卡要能显示封面与作者：这两个字段在 album 表里躺着，但以前没被带出来。
+
+    前端拿不到就只能画一个灰方块，`同名专辑` 也分不清。
+    """
+    from stillstream.store import Store
+    from stillstream.web.view import render_jobs
+    from stillstream.config import load_config
+
+    cfg = _config(tmp_path)
+    made = load_config(cfg)
+    store = Store(tmp_path / "data" / "tasks.db")
+    store.upsert_album("1001", title="三体 | 全本", author="刘慈欣",
+                       narrator="紫襟",
+                       cover_url="https://img.example/c.jpg")
+    store.add_job("1001", title="三体 | 全本")
+    rows = store.jobs()
+    store.close()
+
+    job = render_jobs(made, rows, running=False)[0]
+    assert job["author"] == "刘慈欣"
+    assert job["narrator"] == "紫襟"
+    assert job["cover"] == "https://img.example/c.jpg"
+    # 没同步过的专辑也不能因为 SQL 改成 LEFT JOIN 而丢字段
+    assert job["title"] == "三体"

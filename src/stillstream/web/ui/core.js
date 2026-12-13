@@ -112,10 +112,12 @@ document.addEventListener("keydown", (ev) => {
   if (masks.length) masks[masks.length - 1].remove();   // 只关最上面那层
 });
 
-/* 顶栏是 sticky 的，窄屏还会换行成两排；设置页的分区条要正好贴在它下沿，
-   所以量一个真实高度写进 --topbar-h，别用写死的 56/76 去猜。 */
+/* 布局换成「侧栏 + 单一滚动容器」之后，不再需要把顶栏高度写进 CSS 变量：
+   侧栏是 flex 子项、不参与滚动，设置页的分区条直接停在它自己的 sticky
+   位置上。这里只留一个兜底——真有 .topbar 时仍报高度，供旧样式/外挂用。 */
 (function syncTopbarHeight() {
   const bar = document.querySelector(".topbar");
+  if (!bar) return;
   const apply = () => document.documentElement.style
     .setProperty("--topbar-h", bar.offsetHeight + "px");
   apply();

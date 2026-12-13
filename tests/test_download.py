@@ -107,9 +107,11 @@ class _BrokenStream:
 
 
 def test_download_midstream_timeout_becomes_network_error(tmp_path, monkeypatch):
+    """断在流中间要报成人话，并把断点留在 .part 里。"""
     from stillstream import net
 
     monkeypatch.setattr(net, "TRANSPORT_ERRORS", (_CurlTimeout,))
+    monkeypatch.setattr(net, "_RESUME_BACKOFF", 0)
     monkeypatch.setattr(net.HttpClient, "get",
                         lambda self, *a, **k: _BrokenStream())
 
@@ -118,7 +120,7 @@ def test_download_midstream_timeout_becomes_network_error(tmp_path, monkeypatch)
         net.HttpClient().download("http://example.invalid/x.m4a", dest)
 
     msg = str(ei.value)
-    assert "已收 2000 字节" in msg and "续传" in msg
+    assert "已收 2.0 KB" in msg and "断点已保留" in msg
     assert "Operation too slow" not in msg, "curl 原文不该直接丢给用户"
 
     # 已收到的字节必须留在 .part 里，下次 Range 接着下
@@ -207,54 +209,6 @@ def test_download_error_without_query_says_so():
 
     err = net._download_error("https://x/y.m4a", _Fail400(403))
     assert "地址不带鉴权参数" in str(err)
-
-
-# ---- 4xx 要说清原因（Tengine 的 X-TENGINE-ERROR 直接给结论） ----
-class _Fail400:
-    def __init__(self, status=403, tengine=None):
-        self.status_code = status
-        self.headers = {"X-TENGINE-ERROR": tengine} if tengine else {}
-
-
-def test_download_error_carries_tengine_reason():
-    from stillstream import net
-
-    err = net._download_error(
-        "https://audiopaydl.ali.xmcdn.com/x/a.m4a?auth_key=SECRET&expires=1",
-        _Fail400(403, "auth failed - expired"))
-
-    msg = str(err)
-    assert err.status == 403
-    assert "auth_key,expires" in msg, "参数名要留下，才知道地址带没带鉴权"
-    assert "SECRET" not in msg, "参数值就是凭据，不能进日志"
-    assert "auth failed - expired" in msg, "CDN 的结论比 HTTP 码有用得多"
-
-
-def test_download_error_without_query_says_so():
-    from stillstream import net
-
-    err = net._download_error("https://x/y.m4a", _Fail400(403))
-    assert "地址不带鉴权参数" in str(err)
-
-
-# ---- 关掉 TLS 指纹的开关（诊断 403 用） ----
-def test_impersonate_off_falls_back_to_requests(tmp_path):
-    """`[net] impersonate = ""` 要真的关掉 curl_cffi。
-
-    以前这行是 `str(net.get("impersonate") or cfg.impersonate)`：写空串等于
-    没写，开关是坏的。而 403 到底是地址问题还是指纹/HTTP2 问题，全靠它来切。
-    """
-    from stillstream.config import load_config
-
-    cfg_file = tmp_path / "config.toml"
-    cfg_file.write_text('[net]\nimpersonate = "off"\n', encoding="utf-8")
-    assert load_config(str(cfg_file)).impersonate == ""
-
-    cfg_file.write_text('[net]\nimpersonate = "chrome124"\n', encoding="utf-8")
-    assert load_config(str(cfg_file)).impersonate == "chrome124"
-
-    cfg_file.write_text("[net]\ntimeout = 45\n", encoding="utf-8")
-    assert load_config(str(cfg_file)).impersonate == "chrome146", "没写就保持默认"
 
 
 # ---- 关掉 TLS 指纹的开关（诊断 403 用） ----
@@ -367,11 +321,12 @@ def test_short_body_is_incomplete_not_success(tmp_path, monkeypatch):
     """服务端说了多大就必须收到多大，少一个字节都是残缺。
 
     以前根本不看 Content-Length：对端正常收工（没抛异常）时，300 字节会被
-    当成「下完了」直接入库——残缺文件混进媒体库最难查。这里守住那条线，
-    并确认 `.part` 留着供 Range 续传。
+    当成「下完了」直接入库——残缺文件混进媒体库最难查。现在不但要拦住，
+    还要先试着续传（这里对端每次都只给 300，续两次没进展才放弃）。
     """
     from stillstream import net
 
+    monkeypatch.setattr(net, "_RESUME_BACKOFF", 0)
     monkeypatch.setattr(net.HttpClient, "get",
                         lambda self, *a, **k: _ShortResp())
 
@@ -380,38 +335,98 @@ def test_short_body_is_incomplete_not_success(tmp_path, monkeypatch):
         net.HttpClient().download("http://example.invalid/e.m4a", dest)
 
     msg = str(ei.value)
-    assert "下载不完整（300/5000 字节" in msg and "续传" in msg
+    assert "下载中断" in msg and "已收 300 B / 4.9 KB" in msg
+    assert "断点已保留" in msg
     assert (tmp_path / "e.m4a.part").stat().st_size == 300
     assert not dest.exists()
 
 
-class _ShortResp:
-    """对端说了 5000 字节，只发 300 就「正常」收工——不抛异常的那种残缺。"""
+# ---- 连接被按体积掐断（2026-12 实测：正好 8 MiB） ----
 
-    status_code = 200
-    headers = {"Content-Length": "5000"}
-
-    def iter_content(self, chunk_size=None):
-        yield b"z" * 300
+class _IncompleteRead(Exception):
+    """requests 在 CDN 提前关连接时抛的那一类。"""
 
 
-def test_short_body_is_incomplete_not_success(tmp_path, monkeypatch):
-    """服务端说了多大就必须收到多大，少一个字节都是残缺。
+def _capped_get(total: int, cap: int, honor_range: bool = True):
+    """每次连接最多给 cap 字节就断；honor_range=False 模拟对端不认 Range。"""
 
-    以前根本不看 Content-Length：对端正常收工（没抛异常）时，300 字节会被
-    当成「下完了」直接入库——残缺文件混进媒体库最难查。这里守住那条线，
-    并确认 `.part` 留着供 Range 续传。
+    calls: list[int] = []
+
+    class _Resp:
+        def __init__(self, status, headers, left):
+            self.status_code = status
+            self.headers = headers
+            self._left = left
+
+        def iter_content(self, chunk_size=None):
+            take = min(cap, self._left)      # 这条连接只给 cap 字节
+            sent = 0
+            while sent < take:
+                n = min(256 * 1024, take - sent)
+                yield b"z" * n
+                sent += n
+            raise _IncompleteRead("Connection broken: IncompleteRead("
+                                  f"0 bytes read, {self._left - sent} more expected)")
+
+    def _get(self, url, params=None, headers=None, *, stream=False,
+             timeout=None):
+        rng = str((headers or {}).get("Range") or "")
+        start = int(rng.split("=")[1].rstrip("-")) if (honor_range and rng) else 0
+        left = total - start
+        hdrs = {"Content-Length": str(left)}
+        if start:
+            hdrs["Content-Range"] = f"bytes {start}-{total - 1}/{total}"
+        calls.append(start)
+        return _Resp(206 if start else 200, hdrs, left)
+
+    return _get, calls
+
+
+def test_capped_connection_resumes_within_the_same_attempt(tmp_path, monkeypatch):
+    """每条连接只给 8 MiB 时，一轮之内用 Range 补连接把剩下的拿完。
+
+    这就是「重试也下不下来」的真身：8388608 处断流、文件 10.03 MiB，
+    而客户端通道每轮只发一条地址、没有第二个档位可换。以前这一轮直接记
+    失败并扣次数，三轮后撞满 MAX_TRIES 被永久跳过——明明再要一条连接就行。
     """
     from stillstream import net
 
-    monkeypatch.setattr(net.HttpClient, "get",
-                        lambda self, *a, **k: _ShortResp())
+    total = 8 * 1024 * 1024 + 2127750          # 10.03 MB，断口正好 8 MiB
+    get, calls = _capped_get(total, cap=8 * 1024 * 1024)
+    monkeypatch.setattr(net, "TRANSPORT_ERRORS", (_IncompleteRead,))
+    monkeypatch.setattr(net, "_RESUME_BACKOFF", 0)
+    monkeypatch.setattr(net.HttpClient, "get", get)
 
-    dest = tmp_path / "e.m4a"
+    dest = tmp_path / "a.m4a"
+    size, declared = net.HttpClient().download("http://x/a.m4a", dest)
+
+    assert (size, declared) == (total, total)
+    assert dest.stat().st_size == total
+    assert not (tmp_path / "a.m4a.part").exists()
+    assert calls == [0, 8 * 1024 * 1024], "第二条连接必须从断点开始，不是从 0 重来"
+
+
+def test_endpoint_ignoring_range_gives_up_instead_of_looping(tmp_path, monkeypatch):
+    """对端不认 Range（永远 200 从头给）：两次没进展就收手，不能空转。
+
+    这条护栏是给「续传」这个新循环兜底的——没有它，一个不认断点的地址
+    会被反复从 0 重下，每一轮都白烧流量和配额。
+    """
+    from stillstream import net
+
+    total = 8 * 1024 * 1024 + 2127750
+    get, calls = _capped_get(total, cap=8 * 1024 * 1024, honor_range=False)
+    monkeypatch.setattr(net, "TRANSPORT_ERRORS", (_IncompleteRead,))
+    monkeypatch.setattr(net, "_RESUME_BACKOFF", 0)
+    monkeypatch.setattr(net.HttpClient, "get", get)
+
+    dest = tmp_path / "b.m4a"
     with pytest.raises(NetworkError) as ei:
-        net.HttpClient().download("http://example.invalid/e.m4a", dest)
+        net.HttpClient().download("http://x/b.m4a", dest)
 
     msg = str(ei.value)
-    assert "下载不完整（300/5000 字节" in msg and "续传" in msg
-    assert (tmp_path / "e.m4a.part").stat().st_size == 300
+    assert "不认断点" in msg
+    assert calls == [0, 0, 0], "两次没进展就停，别无限重来"
+    assert (tmp_path / "b.m4a.part").stat().st_size == 8 * 1024 * 1024
     assert not dest.exists()
+

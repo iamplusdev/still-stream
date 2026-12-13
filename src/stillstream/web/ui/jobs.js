@@ -45,6 +45,10 @@ export function renderState(s) {
     $("#btnAllStop").disabled = false;
   }
 
+  // 侧栏底部的版本号：排障时第一句就是「你装的是哪版」
+  const ver = $("#appVersion");
+  if (ver) ver.textContent = s.version ? "v" + s.version : "v–";
+
   $("#sJobs").textContent = q.jobs ?? "–";
   $("#sDone").textContent = q.done ?? "–";
   $("#sLeft").textContent = q.pending ?? "–";
@@ -109,28 +113,32 @@ export function renderState(s) {
    节点，之后只改文字/宽度/状态标签，状态没变连按钮都不动。 */
 const jobNodes = new Map();      // album_id → { card, refs, state }
 
-/* 环形进度：比横条更适合「一眼看整本读到哪」。
-   周长 2πr，r=15.5 → 97.39。用 dashoffset 控制填充，不做动画时也不闪。 */
-const RING_C = 2 * Math.PI * 15.5;
-const SVG_NS = "http://www.w3.org/2000/svg";
+/* 封面块：有封面就用封面，没有就画一个按 album_id 定色的首字块。
+   色相只给一个 --hue，具体明度由 CSS 按深浅色模式决定——在 JS 里写死
+   浅色值的话，深色模式下会变成一排刺眼的亮方块。
+   `referrerPolicy="no-referrer"` 是刻意的：喜马拉雅的图床会看 Referer，
+   带本站地址过去容易被判成盗链，图片静默 403。 */
+const HUES = [204, 262, 152, 32, 348, 232];
 
-function buildRing() {
-  const box = el("div", "job-ring");
-  const svg = document.createElementNS(SVG_NS, "svg");
-  svg.setAttribute("viewBox", "0 0 36 36");
-  svg.setAttribute("aria-hidden", "true");
-  const bg = document.createElementNS(SVG_NS, "circle");
-  bg.setAttribute("cx", "18"); bg.setAttribute("cy", "18");
-  bg.setAttribute("r", "15.5"); bg.setAttribute("class", "ring-bg");
-  const fg = document.createElementNS(SVG_NS, "circle");
-  fg.setAttribute("cx", "18"); fg.setAttribute("cy", "18");
-  fg.setAttribute("r", "15.5"); fg.setAttribute("class", "ring-fg");
-  fg.setAttribute("stroke-dasharray", String(RING_C.toFixed(2)));
-  fg.setAttribute("stroke-dashoffset", String(RING_C.toFixed(2)));
-  svg.append(bg, fg);
-  const pct = el("span", "ring-pct", "0");
-  box.append(svg, pct);
-  return { box, fg, pct };
+function coverTile(job) {
+  const box = el("div", "job-cover");
+  const seed = [...String(job.album_id || job.title || "0")]
+    .reduce((sum, ch) => sum + ch.charCodeAt(0), 0);
+  box.style.setProperty("--hue", String(HUES[seed % HUES.length]));
+  box.appendChild(el("span", "init", (job.title || "?").trim().charAt(0) || "?"));
+
+  const url = job.cover || "";
+  if (url) {
+    const img = el("img");
+    img.alt = "";
+    img.loading = "lazy";
+    img.referrerPolicy = "no-referrer";
+    img.onload = () => box.classList.add("has-img");
+    img.onerror = () => img.remove();
+    img.src = url;
+    box.insertBefore(img, box.firstChild);
+  }
+  return box;
 }
 
 const ICON_UP = `<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M8 3.5 12 8H4z" fill="currentColor"/><path d="M4 11.5h8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>`;
@@ -179,7 +187,7 @@ function buildJob(job) {
   grip.innerHTML = ICON_GRIP;
   grip.title = "拖动可调整下载顺序";
 
-  const ring = buildRing();
+  const cover = coverTile(job);
 
   const body = el("div", "job-body");
   const head = el("div", "job-head");
@@ -187,26 +195,29 @@ function buildJob(job) {
   const chip = el("span", "chip " + (job.state || "pending"), job.label || "");
   head.append(title, chip);
 
+  const credits = el("div", "job-credits");
+
   const meta = el("div", "job-meta");
   const id = el("span", "job-id", "#" + job.album_id);
   const countText = el("span");
   const etaText = el("span");
+  const pctText = el("span", "job-pct");
   const note = el("span", "job-note");
-  meta.append(id, countText, etaText, note);
+  meta.append(id, countText, etaText, pctText, note);
 
   const bar = el("div", "bar");
   const fill = el("i");
   bar.appendChild(fill);
 
-  body.append(head, meta, bar);
+  body.append(head, credits, meta, bar);
 
   const side = el("div", "job-side");
-  card.append(grip, ring.box, body, side);
+  card.append(grip, cover, body, side);
 
   bindDrag(card, job);
 
-  return { card, refs: { title, id, chip, countText, etaText, note, bar, fill,
-                         side, ring, grip },
+  return { card, refs: { title, id, chip, credits, countText, etaText, pctText,
+                         note, bar, fill, side, cover, grip },
            state: "" };
 }
 
@@ -215,25 +226,29 @@ function updateJob(node, job) {
   refs.title.textContent = job.title || "（未命名）";
   refs.id.textContent = "#" + job.album_id;
 
+  // 「作者 · 演播」一行：同名专辑靠它认，比 #id 直观
+  const who = [job.author, job.narrator].filter(Boolean);
+  refs.credits.textContent = who.length === 2 && job.narrator
+    ? `${job.author} · ${job.narrator} 演播`
+    : who.join(" · ");
+
   refs.countText.textContent = job.track_count
     ? `${job.done_count} / ${job.track_count} 集`
     : "未同步章节";
   // 下完的任务「预计剩余」已经没有意义，那块位置改成说清什么时候下完的
   if (job.state === "done" && job.finished_at) {
     refs.etaText.textContent = "完成于 " + fmtWhen(job.finished_at);
+    refs.pctText.textContent = "100%";
   } else {
     refs.etaText.textContent = job.eta_hours ? "约 " + fmtHours(job.eta_hours) : "";
+    refs.pctText.textContent = job.track_count
+      ? Math.round(Math.max(0, Math.min(100, job.percent || 0))) + "%"
+      : "";
   }
   refs.note.textContent = job.note ? "· " + job.note : "";
   refs.note.title = job.note || "";
   refs.fill.style.width = (job.percent || 0) + "%";
   refs.bar.className = "bar" + (job.state === "done" ? " ok" : "");
-
-  const pct = Math.max(0, Math.min(100, job.percent || 0));
-  refs.ring.fg.style.strokeDashoffset = String(RING_C * (1 - pct / 100));
-  refs.ring.pct.textContent = Math.round(pct);
-  refs.ring.box.className = "job-ring" + (job.state === "done" ? " ok" : "") +
-    (job.state === "running" ? " live" : "");
 
   const chipCls = "chip " + (job.interrupted ? "interrupted" : job.state);
   refs.chip.className = chipCls;
@@ -497,7 +512,6 @@ async function addOne(r) {
 function probeCard(r) {
   const card = el("div", "card probe");
   const left = el("div");
-
   const head = el("div", "p-head");
   head.appendChild(el("span", "p-title", r.title || "（无标题）"));
   head.appendChild(el("span", "p-id", "#" + r.album_id));
@@ -544,6 +558,8 @@ function probeCard(r) {
     meta.appendChild(s);
   }
   left.appendChild(meta);
+  // 识别卡也带封面：这一步就是「看清再入队」，封面是最快的确认方式
+  card.appendChild(coverTile(r));
   card.appendChild(left);
 
   const side = el("div", "p-side");

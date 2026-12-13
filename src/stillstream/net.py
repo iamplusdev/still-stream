@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import re
+import time
 from typing import Any
 
 import requests
@@ -50,6 +51,52 @@ _CURL_TIMEOUT = 28
 # 12 秒仍然宽松（一次慢响应不至于误杀），但又不会让故障隐身。
 DEFAULT_API_TIMEOUT = 12.0
 
+# 同一个文件在一轮里最多续传几次（总请求数 = 1 + 这个数）。
+#
+# 有的 CDN 边缘节点按连接体积掐断（实测 2026-12：正好 8 MiB），10 MB 的集
+# 要两条连接、30 MB 的要四条，一集 76 MB 的有声书要十条。24 次 × 8 MiB ≈
+# 192 MiB 足够覆盖；而它对「对端不认 Range」那种情况不起作用——那种靠
+# download() 里的「连续两次没进展就收手」来兜。真正的护栏是后者，
+# 这个数只是防「对端每次只给 1 字节」那种空转。
+_MAX_RESUMES = 24
+
+# 续传前的退避（秒，线性递增，封顶 5 秒）。断流多半是瞬时拥塞，
+# 立刻重连往往落回同一个已经过载的节点。
+_RESUME_BACKOFF = 0.8
+
+
+def _size(n: int) -> str:
+    """字节数说成人话。日志里 `8388608` 没人愿意自己换算。"""
+    if not n:
+        return "0 B"
+    if n < 1024:
+        return f"{n} B"
+    kb = n / 1024
+    if kb < 1024:
+        return f"{kb:.0f} KB" if kb >= 10 else f"{kb:.1f} KB"
+    return f"{kb / 1024:.1f} MB"
+
+
+def _incomplete(url: str, written: int, total: int,
+                err: BaseException | None, stalls: int) -> str:
+    """下载没下完时的报错文案：差多少、为什么、还能不能救。"""
+    if total:
+        got = (f"已收 {_size(written)} / {_size(total)}，"
+               f"还差 {_size(max(total - written, 0))}")
+    else:
+        got = f"已收 {_size(written)}（对端没说总长）"
+    if stalls >= 2:
+        why = "续传两次都没多出字节，对端可能不认断点"
+    elif err is not None:
+        why = _describe(err)
+        # 「差多少」上面已经按响应头算过了，别在同一条日志里说两遍
+        if why.startswith("对端提前关闭了连接"):
+            why = "对端提前关闭了连接"
+    else:
+        why = "对端提前收工"
+    tail = "；断点已保留，下一轮接着下" if written else ""
+    return f"下载中断（{got}）：{why}{tail}"
+
 
 def resolve_api_timeout(timeout: float, api_timeout: float | None) -> float:
     """取地址接口该等多久。
@@ -81,10 +128,25 @@ def _describe(e: BaseException) -> str:
 
     原文长这样：`Failed to perform, curl: (28) Operation too slow. Less than
     1 bytes/sec transferred the last 30 seconds`——用户看到只会以为程序坏了。
+
+    还有一类更糟的：requests 把底层原因塞进 `args` 元组，`str(e)` 出来是
+    `("Connection broken: IncompleteRead(0 bytes read, 2127750 more expected)", ...)`
+    ——一行里两个括号两份原文，日志里全是噪声。这里剥掉外层、把
+    `IncompleteRead` 换成「还差多少」。
     """
     if _is_timeout(e):
         return "超时（对端长时间没有数据；[net] timeout 嫌短可调大）"
     text = str(e).strip()
+    args = getattr(e, "args", ())
+    if text.startswith("(") and args and isinstance(args[0], str):
+        text = args[0]
+    text = text.replace("Connection broken: ", "")
+    m = re.search(r"IncompleteRead\((\d+) bytes read, (\d+) more expected\)",
+                  text)
+    if m:
+        return f"对端提前关闭了连接（还差 {_size(int(m.group(2)))}）"
+    if re.search(r"IncompleteRead\(", text):
+        return "对端提前关闭了连接"
     return (text.splitlines()[0] if text else type(e).__name__)[:160]
 
 
@@ -230,13 +292,20 @@ class HttpClient:
 
     def download(self, url: str, dest, headers: dict | None = None,
                  chunk: int = 256 * 1024) -> tuple[int, int]:
-        """流式下载到 dest，带 .part 断点续传。
+        """流式下载到 dest，带 `.part` 断点续传与**同一轮内**的续传重试。
 
         返回 `(落地字节数, 服务端声明的文件总长)`；总长判不出来（分块传输）
         时为 0，表示**没法证明完整**。
 
-        Range 续传在这里很实用：CDN 偶发断流时不用从 0 重来，
-        从而少一次请求——对限流敏感的账号等于省配额。
+        为什么要在同一轮里续传：有的 CDN 边缘节点按**连接体积**掐断——2026-12
+        实测正好断在 8 MiB（8388608 字节）报 `Connection broken:
+        IncompleteRead`，而文件是 10.03 MiB。那既不是这一集坏了，也不是通道
+        挂了，只是这条连接被截断；带上 `Range` 换一条连接就能把剩下的拿完。
+        以前续传只发生在「下一轮」，于是这一轮直接记失败、扣次数，三轮之后
+        被「累计失败 3 次，跳过」永久挡在门外——用户看到的就是「重试也下不下来」。
+
+        循环的护栏是「有没有前进」：连续两次一个字节都没多出来（对端不认
+        Range、或者每次都从 0 重来），就不再空转，老老实实报错。
         """
         from pathlib import Path
 
@@ -244,48 +313,76 @@ class HttpClient:
         part = dest.with_name(dest.name + ".part")
         part.parent.mkdir(parents=True, exist_ok=True)
 
-        existing = part.stat().st_size if part.exists() else 0
-        req_headers = dict(headers or {})
-        if existing:
-            req_headers["Range"] = f"bytes={existing}-"
+        total = 0            # 服务端声明的整个文件长度（跨尝试沿用）
+        best = 0             # 历次尝试收到的最大字节数，用来判断有没有前进
+        stalls = 0           # 连续几次续传一个字节都没多出来
+        err: Exception | None = None
 
-        resp = self.get(url, headers=req_headers, stream=True)
-        status = resp.status_code
-        if status == 416:                       # 已经下完
-            part.replace(dest)
-            size = dest.stat().st_size
-            return size, size
-        if status >= 400:
-            raise _download_error(url, resp)
+        for attempt in range(_MAX_RESUMES + 1):
+            existing = part.stat().st_size if part.exists() else 0
+            req_headers = dict(headers or {})
+            if existing:
+                req_headers["Range"] = f"bytes={existing}-"
 
-        total = _content_total(resp, existing, status)
-        # 服务端忽略 Range 时返回 200，此时必须从 0 重写，不能追加
-        mode = "ab" if (existing and status == 206) else "wb"
-        written = existing if mode == "ab" else 0
-        with open(part, mode) as fh:
-            try:
-                for block in resp.iter_content(chunk_size=chunk):
-                    if not block:
-                        continue
-                    fh.write(block)
-                    written += len(block)
-            except TRANSPORT_ERRORS as e:
-                # 断在流中间。以前这里什么都不接：curl_cffi 的 Timeout 不继承
-                # requests 的异常，也不是 XmdError，于是一路穿过 `except XmdError`
-                # 的降级链和逐集失败处理，冒到 worker 最外层——一次 CDN 卡 30 秒
-                # 就把整轮下停，日志只有一句看不懂的 curl 原文。
-                # `.part` 故意留着：下次 Range 从这里接着下，不白下已经收到的字节。
-                raise NetworkError(
-                    f"下载中断（已收 {written} 字节，重试会续传）：{_describe(e)}"
-                ) from e
-        # 收尾核对：对端说了整个文件多大，就一个字节都不能少。
-        # 少的那部分可能是 CDN 提前收工（没抛异常），以前会当成「下完了」
-        # 直接入库——残缺文件混进媒体库才最难查。
-        if total and written < total:
-            raise NetworkError(
-                f"下载不完整（{written}/{total} 字节，重试会续传）：{_short(url)}")
-        part.replace(dest)
-        return written, total
+            # 这一句抛 NetworkError 时直接往上走：连建连都没成功，
+            # 换第二条连接只是再失败一次（死链要按次计数）。
+            resp = self.get(url, headers=req_headers, stream=True)
+            status = resp.status_code
+            if status == 416 and existing:
+                # 断点落在文件末尾之外：要么真下完了，要么**对端手里的文件
+                # 比它自己声明的短**。后者绝不能当成功——半截文件入库比失败
+                # 更难查（播放时才发现，而且再也不会被重下）。
+                if total and existing < total:
+                    raise NetworkError(
+                        f"服务端只给到 {_size(existing)}、声明 {_size(total)}："
+                        f"{_short(url)}", partial=existing)
+                part.replace(dest)
+                return existing, total or existing
+            if status >= 400:
+                raise _download_error(url, resp)
+
+            seg_total = _content_total(resp, existing, status)
+            if seg_total:
+                total = seg_total
+            # 服务端忽略 Range 时返回 200，此时必须从 0 重写，不能追加
+            resume = bool(existing) and status == 206
+            mode = "ab" if resume else "wb"
+            written = existing if resume else 0
+            err = None
+            with open(part, mode) as fh:
+                try:
+                    for block in resp.iter_content(chunk_size=chunk):
+                        if not block:
+                            continue
+                        fh.write(block)
+                        written += len(block)
+                except TRANSPORT_ERRORS as e:
+                    err = e
+
+            # 正常收尾也要核对：对端可能「无异常」地提前收工（少给一截）。
+            # 少的那部分以前会当成「下完了」直接入库——残缺文件混进媒体库
+            # 才最难查，所以这里同样走续传，而不是放过。
+            # 反过来，最后一个分块收完、连接才断的，字节数已经够了：不能因为
+            # 那句异常把一份完整的文件判死（重下反而是白烧配额）。
+            if (written >= total > 0
+                    or (err is None and not (total and written < total))):
+                part.replace(dest)
+                return written, total
+
+            # 没下完：先看这一趟到底有没有往前走
+            if written > best:
+                best = written
+                stalls = 0
+            else:
+                stalls += 1
+            if attempt >= _MAX_RESUMES or stalls >= 2:
+                exc = NetworkError(
+                    _incomplete(url, written, total, err, stalls),
+                    partial=written)
+                raise exc from err
+            print(f"[续传] {_size(written)}/{_size(total) if total else '?'}，"
+                  f"第 {attempt + 1} 次从断点接着下")
+            time.sleep(min(_RESUME_BACKOFF * (attempt + 1), 5.0))
 
     @property
     def tls_fingerprint(self) -> str:

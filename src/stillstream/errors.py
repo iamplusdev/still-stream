@@ -34,7 +34,8 @@ class NetworkError(XmdError):
     retryable = True
     category = "network"
 
-    def __init__(self, message: str, status: int | None = None):
+    def __init__(self, message: str, status: int | None = None,
+                 partial: int = 0):
         super().__init__(message)
         # 只有「服务器真回了一个错误码」时才有值。
         # 上层靠它区分两类失败：401/403/410 是**这一条地址**的鉴权问题
@@ -42,6 +43,11 @@ class NetworkError(XmdError):
         # 可能就好了；所以不能像死链那样把重试次数烧光——烧光了这一集就被
         # 永久挡在门外，用户看到的正是「中间少了几集」。
         self.status = status
+        # 已经落到 `.part` 里的字节数。0 = 连一条数据都没收到（多半是死链，
+        # 该按次计数）；>0 = 断在流中间，`.part` 就是断点，下一轮 Range 能从
+        # 这儿接着下。这两类在重试策略上必须分开：前者越重试越确定是坏的，
+        # 后者每重试一次就离下完更近一步。
+        self.partial = partial
 
 
 class DecodeError(XmdError):

@@ -508,21 +508,26 @@ def run_album(cfg, album_id: str, *,
             # 以前一律 bump_tries，三轮之后撞满 MAX_TRIES 被永久跳过——
             # 用户看到的正是「一个专辑中间少了几集」，而且再也补不回来。
             addr_rejected = getattr(derr, "status", None) in ADDRESS_REJECTED
-            # 没回状态码的传输失败（超时 / 断流）照旧计次数：它可能就是死链，
-            # 不计数会被每轮无限重试。但若连着好几集都这样，是通道而不是地址，
-            # 由 `_net_trip` 收工——档位链已经换过地址还是不通，重试没有意义。
+            # 没回状态码的传输失败（超时 / 断流）：**已经收到一部分字节**的
+            # 不算死链——`.part` 就是断点，下一轮 Range 从这儿接着下，每轮都在
+            # 往前走。烧次数只会让它在三轮后被「累计失败 3 次，跳过」永久挡在
+            # 门外，而它其实再补一两条连接就能下完（2026-12：CDN 每连接只给
+            # 8 MiB，10 MB 的集就是这样「重试也下不下来」的）。
+            # 一个字节都没收到的才按次计数：那多半是死链，无限重试纯烧配额。
             net_fail = (isinstance(derr, NetworkError)
                         and getattr(derr, "status", None) is None)
+            cut_midway = net_fail and getattr(derr, "partial", 0) > 0
             # 接口报的尺寸与实际不符（且响应头又判不出总长）同样是「元数据
             # 不可信」，不是这一集下不下来：地址每轮都一样，重试还是同一个
             # 偏差。不扣次数，让它每轮重试一次而不是三轮后被永久跳过。
             size_bad = isinstance(derr, StagingError)
             brief = str(derr).splitlines()[0] if derr else "所有档位均下载失败"
             note = ("地址鉴权被拒（下一轮重取地址）" if addr_rejected
+                    else "断了但已有断点（下一轮续传）" if cut_midway
                     else "尺寸与接口不符（下一轮重试）" if size_bad
                     else "所有档位均下载失败")
             store.mark(row.track_id, "failed", note=note[:200],
-                       bump_tries=not (addr_rejected or size_bad))
+                       bump_tries=not (addr_rejected or size_bad or cut_midway))
             report.failed += 1
             report.failures.append((row.track_id, brief))
             log(f"{prefix}  全部档位失败：{brief}")

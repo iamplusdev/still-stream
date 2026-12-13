@@ -110,6 +110,12 @@ def render_jobs(cfg, rows: list[dict], *, running: bool) -> list[dict]:
             "album_id": r["album_id"],
             "title": safe_name(r["title"], drop_after_pipe=True,
                                maxlen=60, default=""),
+            # 作者 / 演播 / 封面：任务卡的「这本书长什么样」。
+            # 三个都可能为空（老库、识别时移动端接口没给），前端按空处理，
+            # 不要在这里编占位串——「未知作者」比留白更吵。
+            "author": r.get("author") or "",
+            "narrator": r.get("narrator") or "",
+            "cover": r.get("cover_url") or "",
             "folder": r["folder"] or "",
             "state": state,
             "label": INTERRUPTED_LABEL if interrupted else JOB_LABEL.get(state, state),
