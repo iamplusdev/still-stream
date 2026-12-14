@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import re
+import struct
 import time
 import threading
 import urllib.error
@@ -59,6 +60,12 @@ class Client:
         """取非 JSON 资源（页面、样式、脚本）。"""
         with urllib.request.urlopen(self.base + path, timeout=10) as resp:
             return resp.status, resp.read().decode("utf-8")
+
+    def raw(self, path: str) -> tuple[int, str, bytes]:
+        """取二进制资源（favicon 之类）：返回状态码、Content-Type 与原始字节。"""
+        with urllib.request.urlopen(self.base + path, timeout=10) as resp:
+            return (resp.status, resp.headers.get("Content-Type", ""),
+                    resp.read())
 
     def request(self, method: str, path: str, body: dict | None = None):
         data = json.dumps(body).encode() if body is not None else None
@@ -541,6 +548,23 @@ def test_ui_assets_are_served_from_disk(tmp_path):
 
         status, board = client.text("/ui/board.js")
         assert status == 200 and "api/board" in board
+
+        # 标签页图标：以前 /favicon.ico 回 204 空响应，标签页是默认白纸。
+        # 现在必须真把打包好的 ICO 发出去，且页面要显式声明它。
+        assert 'href="/favicon.ico"' in html
+        status, ctype, ico = client.raw("/favicon.ico")
+        assert status == 200
+        assert ctype.startswith("image/x-icon"), ctype
+        magic, kind, count = struct.unpack_from("<HHH", ico, 0)
+        assert (magic, kind) == (0, 1), "不是 ICO 头（应为 00 00 01 00）"
+        assert count >= 3, f"ICO 里只有 {count} 个尺寸，标签页/任务栏都要够用"
+        # 每个条目都应指向合法的 PNG（ICO 条目里内嵌 PNG，偏移别越界）
+        for i in range(count):
+            w, _h, _cc, _res, _planes, _bpp, size, off = struct.unpack_from(
+                "<BBBBHHII", ico, 6 + 16 * i)
+            assert w in (0, 16, 32, 48, 64, 256), w
+            assert ico[off:off + 8] == b"\x89PNG\r\n\x1a\n", f"条目 {i} 不是 PNG"
+            assert off + size <= len(ico)
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -565,6 +589,33 @@ def test_frontend_imports_resolve():
         text = f.read_text(encoding="utf-8")
         for rel in re.findall(r'from\s+"\./([^"]+)"', text):
             assert (f.parent / rel).is_file(), f"{f.name} 引用了不存在的 {rel}"
+
+
+def test_web_assets_are_declared_as_package_data():
+    """web 目录下的前端文件必须都在 pyproject 的 package-data 里。
+
+    `load_assets()` 启动时无条件读 ui.html/css/js 和 favicon.ico：源码里跑测试
+    全都找得到，但 wheel / 容器里少一个就是进程起不来。这类错只能靠这里拦。
+    """
+    import fnmatch
+    import tomllib
+    from pathlib import Path
+
+    from stillstream.web import server as server_mod
+
+    root = Path(__file__).resolve().parent.parent
+    meta = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    patterns = meta["tool"]["setuptools"]["package-data"]["stillstream.web"]
+
+    web = server_mod.WEB_DIR
+    files = [p for p in web.iterdir()
+             if p.is_file() and p.suffix in (".html", ".css", ".js", ".ico")]
+    files += list((web / "ui").glob("*.js"))
+    assert files
+    for f in files:
+        rel = f.relative_to(web).as_posix()
+        assert any(fnmatch.fnmatch(rel, pat) for pat in patterns), \
+            f"{rel} 没写进 pyproject 的 package-data，打包后容器里会缺文件"
 
 
 def test_token_required(tmp_path):
