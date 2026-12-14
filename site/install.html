@@ -104,7 +104,7 @@ mkdir -p config data library
 cp config.example.toml config/config.toml   # 也可以跳过，直接在网页上填
 docker compose up -d --build</code></pre></div>
       <p>
-        compose 文件里钉的是<b>版本号</b>（例如 <code>:0.2.12</code>），不是 <code>latest</code>：
+        compose 文件里钉的是<b>版本号</b>（例如 <code>:0.2.13</code>），不是 <code>latest</code>：
         照它起的人今天和三个月后拉到的是同一份镜像。只想拉现成镜像、不想构建，
         把 <code>services</code> 里那四行 <code>build:</code> 删掉再 <code>docker compose up -d</code>。
       </p>
@@ -157,7 +157,7 @@ stillstream run                              # 探完水再跑整个队列</code
       <p>升级只换镜像，三个挂载原样留着：</p>
       <div class="code"><pre data-code="bash"><code>docker compose pull &amp;&amp; docker compose up -d
 # 或者不用 compose：
-docker rm -f still-stream &amp;&amp; docker run ... iamplusdev/still-stream:0.2.12</code></pre></div>
+docker rm -f still-stream &amp;&amp; docker run ... iamplusdev/still-stream:0.2.13</code></pre></div>
       <p>备份就是那两个目录，没别的东西要导：</p>
       <div class="code"><pre data-code="bash"><code>tar czf still-stream-backup.tgz -C ~/still-stream data config
 # library/ 是媒体库，本身就是成品，按你自己的备份策略走</code></pre></div>

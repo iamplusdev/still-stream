@@ -82,7 +82,7 @@ cp config.example.toml config/config.toml     # 填 [cookie] value；也可跳�
 docker compose up -d --build
 ```
 
-compose 里钉的是**版本号**（`image: iamplusdev/still-stream:0.2.12`），不是 `latest`：
+compose 里钉的是**版本号**（`image: iamplusdev/still-stream:0.2.13`），不是 `latest`：
 照它起的人今天和三个月后拉到的是同一份镜像，回滚才有意义。升级时把那一行改成新版本再
 `docker compose pull`——写漏了 CI 会拦住发版（见 [发布](#发布打标签即发版)）。
 
@@ -663,7 +663,7 @@ python docker/hub-push.py             # 单独同步，不重新构建镜像
 镜像里的版本与提交写进了 OCI label，`docker inspect` 能看到：
 
 ```bash
-docker inspect iamplusdev/still-stream:0.2.12 \
+docker inspect iamplusdev/still-stream:0.2.13 \
   --format '{{index .Config.Labels "org.opencontainers.image.version"}}'
 ```
 
