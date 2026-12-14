@@ -35,3 +35,7 @@ xmd-test/
 # 系统杂物
 .DS_Store
 Thumbs.db
+
+# 本地工作区数据（会话记忆、临时分析文件）
+.workbuddy/
+*.miora
