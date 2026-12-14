@@ -16,7 +16,7 @@
   <div class="bar">
     <a class="logo" href="index.html">
       <span class="mark"><img src="assets/img/mark.svg" alt=""></span>
-      <b>静流</b><span class="ver">0.2.5</span>
+      <b>静流</b><span class="ver">0.2.12</span>
     </a>
     <button id="navBtn" type="button" aria-label="打开菜单">☰</button>
     <nav class="links">
@@ -84,12 +84,18 @@ docker run -d --name still-stream --restart unless-stopped \
       <table>
         <thead><tr><th>挂载</th><th>里面是什么</th></tr></thead>
         <tbody>
-          <tr><td><code>/config</code></td><td><code>config.toml</code>：Cookie、音质、限速、访问口令。网页上「保存设置」改的就是它</td></tr>
+          <tr><td><code>/config</code></td><td><code>config.toml</code>：Cookie、音质、限速、访问口令、磁盘余量下限。网页上「保存设置」改的就是它</td></tr>
           <tr><td><code>/data</code></td><td>任务库 <code>tasks.db</code> + 还没归档的原始音频。<b>这个目录丢了就要重下</b></td></tr>
           <tr><td><code>/library</code></td><td>媒体库。Ting Reader 之类直接扫这里，也可以指向 NAS 上已有的目录</td></tr>
         </tbody>
       </table>
       <p>起来之后浏览器打开 <code>http://&lt;NAS-IP&gt;:8765</code>。<b>不必提前准备 <code>config.toml</code></b>：没有配置文件时按内置默认值跑，点一次「保存设置」才会在 <code>/config</code> 里生成一份（只写你改过的项）。</p>
+      <div class="callout">
+        <p><b>盘快满了它会自己停</b></p>
+        <p>默认余量下限 2 GB（<code>[paths] min_free_gb</code>，设置页「目录」可改，<code>STILLSTREAM_MIN_FREE_GB</code> 也能覆盖）。
+        低于下限时停在集边界、任务留在待下载、不推「下载失败」、也不扣重试次数——清完盘点「开始」接着下。
+        NAS 上建议把它设成「一集最大体积 + 归档开销」之上，否则会在最后一集反复停下。</p>
+      </div>
 
       <h2 id="compose">docker compose（从源码，或只拉镜像）</h2>
       <div class="code"><pre data-code="bash"><code>git clone https://github.com/iamplusdev/still-stream.git
@@ -98,7 +104,7 @@ mkdir -p config data library
 cp config.example.toml config/config.toml   # 也可以跳过，直接在网页上填
 docker compose up -d --build</code></pre></div>
       <p>
-        compose 文件里钉的是<b>版本号</b>（例如 <code>:0.2.5</code>），不是 <code>latest</code>：
+        compose 文件里钉的是<b>版本号</b>（例如 <code>:0.2.12</code>），不是 <code>latest</code>：
         照它起的人今天和三个月后拉到的是同一份镜像。只想拉现成镜像、不想构建，
         把 <code>services</code> 里那四行 <code>build:</code> 删掉再 <code>docker compose up -d</code>。
       </p>
@@ -151,7 +157,7 @@ stillstream run                              # 探完水再跑整个队列</code
       <p>升级只换镜像，三个挂载原样留着：</p>
       <div class="code"><pre data-code="bash"><code>docker compose pull &amp;&amp; docker compose up -d
 # 或者不用 compose：
-docker rm -f still-stream &amp;&amp; docker run ... iamplusdev/still-stream:0.2.5</code></pre></div>
+docker rm -f still-stream &amp;&amp; docker run ... iamplusdev/still-stream:0.2.12</code></pre></div>
       <p>备份就是那两个目录，没别的东西要导：</p>
       <div class="code"><pre data-code="bash"><code>tar czf still-stream-backup.tgz -C ~/still-stream data config
 # library/ 是媒体库，本身就是成品，按你自己的备份策略走</code></pre></div>

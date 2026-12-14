@@ -200,6 +200,16 @@ html[data-theme="dark"] .shot.dark { display: block; }
   .shot img { width: 700px; max-width: none; }
 }
 
+/* 主题相关的图：同一位置放两张（浅色 / 深色），按 data-theme 选一张。
+   `.shot` 那对是历史写法，作用一样；这里给不带 .shot 的容器（手机框）用。 */
+.dark-only { display: none; }
+html[data-theme="dark"] .light-only { display: none; }
+html[data-theme="dark"] .dark-only { display: block; }
+
+/* 局部特写：图本身只有 540 宽（抽屉裁图），别让它被拉满整栏——
+   拉满等于把 1:1 的字又放大一倍，反而糊。 */
+.shot.zoom { width: min(100%, 542px); margin-left: auto; margin-right: auto; }
+
 /* 窄屏截图放在手机框里，和旁边的文字并排 */
 .mocks { display: grid; gap: 26px; grid-template-columns: 284px minmax(0, 1fr); align-items: start; margin: 20px 0; }
 .mocks > * { min-width: 0; }
@@ -339,6 +349,10 @@ table { width: 100%; border-collapse: collapse; margin: 14px 0; font-size: 14px;
 th, td { text-align: left; padding: 9px 11px; border-bottom: 1px solid var(--divider); vertical-align: top; }
 th { color: var(--fg-2); font-weight: 600; font-size: 12px; letter-spacing: .04em; text-transform: uppercase; }
 tbody tr:hover { background: var(--bubble); }
+/* 表格第一列多是路径与配置名。全局的 `overflow-wrap:anywhere` 会把
+   `/library` 掰成「/librar / y」——很难看，也不像代码。表格自己带横向滚动，
+   所以这里改成不折断。 */
+td code, th code { overflow-wrap: normal; white-space: nowrap; }
 
 .skip { position: absolute; left: -9999px; top: 0; background: var(--elevated); padding: 8px 12px; border: 1px solid var(--divider); border-radius: 8px; }
 .skip:focus { left: 12px; top: 12px; z-index: 60; }

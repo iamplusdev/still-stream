@@ -82,7 +82,7 @@ cp config.example.toml config/config.toml     # 填 [cookie] value；也可跳�
 docker compose up -d --build
 ```
 
-compose 里钉的是**版本号**（`image: iamplusdev/still-stream:0.2.5`），不是 `latest`：
+compose 里钉的是**版本号**（`image: iamplusdev/still-stream:0.2.12`），不是 `latest`：
 照它起的人今天和三个月后拉到的是同一份镜像，回滚才有意义。升级时把那一行改成新版本再
 `docker compose pull`——写漏了 CI 会拦住发版（见 [发布](#发布打标签即发版)）。
 
@@ -622,13 +622,13 @@ bash docker/wsl-test.sh                # WSL/Linux 里构建镜像并冒烟（--
 发一个版本就三步：
 
 ```bash
-python tools/set-version.py 0.2.6     # 五处一起改，改完会把下面两条命令打出来
+python tools/set-version.py 0.2.6     # 七处一起改，改完会把下面两条命令打出来
 git commit -am "发版 0.2.6" && git push
 git tag v0.2.6 && git push origin v0.2.6
 ```
 
 **版本闸**是这套流程的核心：tag 说的版本、`pyproject.toml`、`__version__`、
-compose 钉的镜像 tag、README 那句「另有 `0.2.12` / `0.2` 版本 tag」必须是同一个值，
+compose 钉的镜像 tag、官网三页的版本徽章、README 那句「另有 `0.2.12` / `0.2` 版本 tag」必须是同一个值，
 任何一个对不上就在构建之前失败——一个字节都推不出去。因为**推送不可逆**：
 被人拉走的那份 manifest 永远错着，而「回滚到 0.2.5」的前提是 `0.2.5` 指的一直是同一份镜像。
 
@@ -663,7 +663,7 @@ python docker/hub-push.py             # 单独同步，不重新构建镜像
 镜像里的版本与提交写进了 OCI label，`docker inspect` 能看到：
 
 ```bash
-docker inspect iamplusdev/still-stream:0.2.5 \
+docker inspect iamplusdev/still-stream:0.2.12 \
   --format '{{index .Config.Labels "org.opencontainers.image.version"}}'
 ```
 

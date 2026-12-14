@@ -1,24 +1,24 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""一处改版本号，五处一起动；也能反过来校验它们是不是同一个值。
+"""一处改版本号，七处一起动；也能反过来校验它们是不是同一个值。
 
 为什么需要这个东西：版本号在仓库里躺在五个地方——
 
     pyproject.toml            包元数据，`pip install` 与 `stillstream --version` 读它
     src/stillstream/__init__.py  `__version__`，Web 控制台右下角与 /api/state 读它
     docker-compose.yml        compose 钉的镜像 tag，决定「照 compose 起的人拉到哪一版」
-    site/index.html           官网顶栏那个版本徽章
+    site/{index,install,usage}.html  官网三页顶栏的版本徽章
     README.md                 「镜像 tag」那一句里的 `0.2.5` / `0.2`
 
 手改的失败方式不是「改错」，是「改漏」：只改了 pyproject 就发了 tag，于是 Hub 上
 多出一个自称 0.2.6、镜像里 `stillstream --version` 还是 0.2.5 的版本——推上去收不回来，
-被人拉走的那份 manifest 永远错着。所以 CI 在构建之前先跑 `--check`，五处不一致直接红。
+被人拉走的那份 manifest 永远错着。所以 CI 在构建之前先跑 `--check`，任何一处不一致直接红。
 
 用法：
 
-    python tools/set-version.py 0.2.6           # 五处一起写
+    python tools/set-version.py 0.2.6           # 各处一起写
     python tools/set-version.py 0.2.6 --dry-run # 只打印将要改的地方
-    python tools/set-version.py --check         # 校验五处一致（CI 用）
+    python tools/set-version.py --check         # 校验各处一致（CI 用）
     python tools/set-version.py --check --expect 0.2.6   # 再核对 tag 说的版本
 
 只依赖标准库；不读 git，不发网络请求。
@@ -32,6 +32,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SEMVER = re.compile(r"^\d+\.\d+\.\d+$")
+
+# 官网每一页顶栏都挂着同一个版本徽章。只登记 index 会漏掉 install / usage——
+# 0.2.12 发完还挂着 0.2.5，是用户自己看出来的。逐页登记，缺了只跳过不算错。
+SITE_PAGES = ("index", "install", "usage")
 
 # 每一处：怎么读、怎么写、以及读不到时该说什么。
 # 写的时候一律用「整行锚定」的正则，不做字符串全局替换——README 里 `0.2` 这种
@@ -60,14 +64,17 @@ TARGETS = [
         "write": None,           # 只换冒号后面那一段，前缀原样保留
         "hint": "docker-compose.yml 里没找到 `image: iamplusdev/still-stream:<tag>`",
     },
-    {
-        "name": "site/index.html",
-        "path": "site/index.html",
-        "read": re.compile(r'<span class="ver">([^<]+)</span>'),
-        "write": '<span class="ver">{v}</span>',
-        "hint": 'site/index.html 里没找到版本徽章 `<span class="ver">x.y.z</span>`',
-        "optional_missing": True,   # 站点先于本脚本存在时，缺了不算错
-    },
+    *[
+        {
+            "name": f"site/{page}.html",
+            "path": f"site/{page}.html",
+            "read": re.compile(r'<span class="ver">([^<]+)</span>'),
+            "write": '<span class="ver">{v}</span>',
+            "hint": f'site/{page}.html 里没找到版本徽章 `<span class="ver">x.y.z</span>`',
+            "optional_missing": True,   # 站点先于本脚本存在时，缺了不算错
+        }
+        for page in SITE_PAGES
+    ],
     {
         "name": "README.md",
         "path": "README.md",
@@ -137,7 +144,7 @@ def cmd_check(expect: str | None) -> int:
         print(f"[失败] {err}", file=sys.stderr)
         return 1
 
-    print(f"==> 校验五处版本号（基准 {golden['path']} = {base}）")
+    print(f"==> 校验 {len(TARGETS)} 处版本号（基准 {golden['path']} = {base}）")
     bad = 0
     for t in TARGETS:
         got, err = current(t)
@@ -212,7 +219,7 @@ def cmd_read() -> int:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
-        description="同步/校验仓库里的版本号（五处）",
+        description="同步/校验仓库里的版本号（pyproject / __init__ / compose / 官网三页 / README）",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__.split("用法：")[1] if "用法：" in __doc__ else None,
     )
