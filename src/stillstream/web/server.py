@@ -32,7 +32,7 @@ MODULE_DIR = WEB_DIR / "ui"        # 前端 ES module：core / jobs / settings /
 ASSETS = {
     "/ui.css": ("ui.css", "text/css; charset=utf-8"),
     "/ui.js": ("ui.js", "application/javascript; charset=utf-8"),
-    # 标签页图标：由 tools/make-favicon.py 从官网 mark.svg 生成（16/32/48/64/256
+    # 标签页图标：由 tools/make-favicon.py 按控制台侧栏 logo 生成（16/32/48/64/256
     # 五个尺寸打进同一个 ICO）。以前这里回 204 空响应，浏览器标签页是默认白纸图标。
     "/favicon.ico": ("favicon.ico", "image/x-icon"),
 }

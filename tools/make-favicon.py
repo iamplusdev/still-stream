@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""控制台左上角那枚 logo → favicon.ico（多尺寸 PNG 打包）。
+"""控制台左上角那枚 logo → favicon.ico（多尺寸 PNG 打包）+ 官网站标 SVG。
 
 图形抄自 `web/ui.html` 的侧栏品牌块：天蓝渐变（145deg，#38bdf8 → #0284c7）圆角方块
 里三道白色波浪线（21px 的 SVG 摆在 34px 的方块里，笔画 1.9/24，第三道 45% 透明）。
 下面 `LOGO_FULL` 是按同一组比例坐标换算到 64 视窗的复刻，34px 下与原图并排看基本
 看不出差别。
+
+`LOGO_FULL` 同时是官网页头与 hero 的 `site/assets/img/mark.svg`：同一份字符串
+原样落盘（`--svg-out`），而不是各画一版——图标从青绿换成蓝色后，页面上挂着的
+还是旧标就是两边漂移的典型。栅格化只服务 ICO，SVG 不需要浏览器。
 
 为什么不用现成库：项目只依赖标准库，本机 .venv 里既没有 Pillow 也没有 cairosvg。
 浏览器本来就能把 SVG 栅格化，headless Chromium 截一张透明底 PNG 就行，剩下的
@@ -21,7 +25,8 @@ ICO 容器格式只有 6 字节头 + 每条 16 字节目录项，用 struct 拼�
 
 用法：
 
-    python tools/make-favicon.py            # 同时写控制台与官网两份 favicon.ico
+    python tools/make-favicon.py            # 写控制台与官网两份 favicon.ico，外加官网 mark.svg
+    python tools/make-favicon.py --svg-only # 只刷官网品牌标 SVG（不重新栅格化）
     python tools/make-favicon.py --out x.ico
 
 依赖 playwright（仅开发机，不进包依赖）。
@@ -36,6 +41,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUT = ROOT / "src" / "stillstream" / "web" / "favicon.ico"
 DEFAULT_SITE_OUT = ROOT / "site" / "assets" / "img" / "favicon.ico"
+# 官网页头与 hero 的站标就是同一枚图形的矢量版：从同一份 LOGO_FULL 写出，
+# 免得图标换成蓝色了、页面还挂着旧标。
+DEFAULT_SVG_OUT = ROOT / "site" / "assets" / "img" / "mark.svg"
 SIZES = (16, 32, 48, 64, 256)
 
 # ---- 图形 ----
@@ -81,6 +89,17 @@ LOGO_SMALL = (
 SMALL_MAX = 16
 
 
+def write_svg(path: Path) -> None:
+    """把 LOGO_FULL 原样写成官网站标（内容没变就不落盘，免得白改 mtime）。"""
+    data = (LOGO_FULL + "\n").encode("utf-8")
+    if path.exists() and path.read_bytes() == data:
+        print(f"站标未变 {path}")
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    print(f"写出 {path}（{len(data)} 字节）")
+
+
 def render_png(svg: str, size: int) -> bytes:
     """用 headless Chromium 把 SVG 按目标像素渲染成透明底 PNG。"""
     from playwright.sync_api import sync_playwright
@@ -123,14 +142,24 @@ def pack_ico(entries: list[tuple[int, bytes]]) -> bytes:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="控制台 logo → favicon.ico")
+    ap = argparse.ArgumentParser(description="控制台 logo → favicon.ico + 官网站标 SVG")
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
     # 控制台与官网共用同一份图标：默认顺手复制一份到官网，免得两边漂移。
     ap.add_argument("--site-out", type=Path, default=DEFAULT_SITE_OUT,
                     help="同时写到官网（与 --out 同路径时只写一次）")
+    ap.add_argument("--svg-out", type=Path, default=DEFAULT_SVG_OUT,
+                    help="同时把 LOGO_FULL 写成官网站标 mark.svg")
+    ap.add_argument("--no-svg", action="store_true", help="只动 favicon，不碰站标 SVG")
+    ap.add_argument("--svg-only", action="store_true",
+                    help="只写站标 SVG，不渲染 favicon")
     ap.add_argument("--sizes", default=",".join(str(s) for s in SIZES),
                     help="逗号分隔的尺寸列表（默认 16,32,48,64,256）")
     args = ap.parse_args(argv)
+
+    if args.svg_out and not args.no_svg:
+        write_svg(args.svg_out)
+    if args.svg_only:
+        return 0
 
     sizes = [int(s) for s in args.sizes.split(",") if s.strip()]
     entries = [(s, render_png(LOGO_SMALL if s <= SMALL_MAX else LOGO_FULL, s))
