@@ -17,6 +17,7 @@ from pathlib import Path
 
 from ..adapters.catalog import fetch_album_meta
 from ..config import config_write_path, load_config, patch_config
+from ..disk import check as disk_check
 from ..domain.models import parse_album_id
 from ..naming import album_folder, book_name, safe_name
 from ..net import HttpClient
@@ -99,6 +100,26 @@ def _clear_parts(cfg, store, row) -> list[str]:
             continue
         removed.append(part.name)
     return removed
+
+
+def _disk_snapshot(cfg) -> dict:
+    """暂存区余量（设置页 / 体检卡用）。
+
+    量不出来就 `known=False`，页面显示「测不出」而不是 0——0 会让人以为
+    盘真的空了，而它可能只是目录还没建、或者权限不够。
+    """
+    gb = 1024 ** 3
+    staging = cfg.staging_dir or Path(cfg.data_dir) / "staging"
+    d = disk_check(staging, cfg.min_free_gb)
+    return {
+        "path": str(d.path),
+        "known": d.known,
+        "ok": d.ok,
+        "free_gb": round(d.free / gb, 1) if d.known else None,
+        "total_gb": round(d.total / gb, 1) if d.known else None,
+        "used_pct": d.used_pct,
+        "text": d.line(),
+    }
 
 
 def _db_stamp(path: Path) -> int:
@@ -309,7 +330,13 @@ class Api:
                            running=bool(self.worker.status().get("running")))
 
     def settings(self) -> dict:
-        return render_settings(self.cfg(), config_path=self.config_path)
+        cfg = self.cfg()
+        data = render_settings(cfg, config_path=self.config_path)
+        # view.py 只拼形状、不做 IO，量磁盘这件事在这里补：设置页要能
+        # 直接看到「现在就剩多少」，否则「至少留 2 GB」是句没有参照的话。
+        data["paths"]["min_free_gb"] = cfg.min_free_gb
+        data["paths"]["disk"] = _disk_snapshot(cfg)
+        return data
 
     # ---- 识别（只读，不入队） ----
     def probe_album(self, raw: str) -> tuple[int, object]:
@@ -668,6 +695,9 @@ class Api:
 
     def save_settings(self, body: dict) -> tuple[int, object]:
         """把前端提交的字段合并进 config.toml（就地改行，保留注释）。"""
+        # 写盘之前的快照：判断「监听地址真的变了吗」只能拿它对比，
+        # 写完再读回来永远等于新值。
+        before = self.cfg()
         q = body.get("quality") or {}
         r = body.get("rate") or {}
         k = body.get("risk") or {}
@@ -713,6 +743,11 @@ class Api:
         if "staging_dir" in p:
             updates.setdefault("paths", {})["staging_dir"] = str(
                 p.get("staging_dir") or "").strip()
+        if "min_free_gb" in p:
+            # 0 = 关掉这道闸（老用户盘紧、又不想被拦住时留着这个口子）；
+            # 上限 1000 GB，比这更大的盘已经不需要这条兜底了。
+            updates.setdefault("paths", {})["min_free_gb"] = round(
+                _num(p.get("min_free_gb"), 2, lo=0, hi=1000), 1)
 
         if w:
             web_updates = {}
@@ -804,7 +839,12 @@ class Api:
             return 409, {"error": f"配置文件不可写：{path}（{e.strerror or e}）"
                                   "。容器里 /config 若是只读挂载，"
                                   "请在宿主机改，或去掉 compose 里的 :ro"}
-        restart = any(k in updates.get("web", {}) for k in ("host", "port"))
+        # 只有「真的改了」才说要重启。设置页每次都把整块 web 提交上来，
+        # 按「提交了 port」判断的话，改一个磁盘下限也会被告知「端口已变，
+        # 重启生效」——攒几次之后没人再信这句话。
+        web_out = updates.get("web", {})
+        restart = (("port" in web_out and web_out["port"] != before.web_port)
+                   or ("host" in web_out and web_out["host"] != before.web_host))
         return 200, {
             "ok": True,
             "saved": updates,

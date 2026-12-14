@@ -26,6 +26,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import disk as disk_guard
 from .adapters.catalog import fetch_album_meta
 from .domain.models import AlbumMeta, Quality
 from .errors import (AuthError, CircuitOpenError, NetworkError,
@@ -42,6 +43,10 @@ SIZE_TOLERANCE = 0.05          # 与接口 fileSize 的允许偏差
 # 再低就只能是试听片段或者根本是别的资源——那种「完整」不能算数。
 SIZE_FLOOR = 0.5
 MAX_TRIES = 3                  # 单集最多尝试次数（跨运行累计）
+# 开跑前查一次余量，之后每这么多集再查一次。一集不过 10 MB 量级，
+# 20 集最多吃掉 200 MB，与 GB 级的下限相比抖动很小；查一次是两个系统调用，
+# 就算摊到每一集也还是可以忽略，取 20 只是想让日志里的停顿点少一点。
+DISK_RECHECK_EVERY = 20
 
 # 「这条地址被拒」的 HTTP 码。这类失败不该计入 MAX_TRIES：地址过期/签名被
 # CDN 判不匹配，跟「这一集下不下来」是两件事。烧光次数会把集永久跳过，
@@ -98,6 +103,9 @@ class RunReport:
     # 连续传输失败停的本轮。跟风控拉闸同样的结局（留在队列，下一轮接着来），
     # 但不能共用 tripped：那条会发「命中风控」的推送，而网络断掉说风控是误导。
     net_tripped: bool = False
+    # 暂存区余量不够停的。和 net_tripped 一样：不是这张专辑的错，留在队列里
+    # 等下一轮；区别是它连一次请求都没发出去，也就不能算「有集失败」。
+    disk_tripped: bool = False
     elapsed: float = 0.0
     failures: list[tuple[str, str]] = field(default_factory=list)
 
@@ -170,6 +178,37 @@ class TrackBudget:
 
     def brief(self) -> dict:
         return {"limit": self.limit, "used": self.used, "left": self.left}
+
+
+def _staging_of(cfg, staging: Path | None = None) -> Path:
+    return Path(staging) if staging else (cfg.staging_dir or
+                                          cfg.data_dir / "staging")
+
+
+def _disk_advice(cfg) -> str:
+    """盘满时该看哪儿。只有真停下来的那一次打，别每轮重复。"""
+    staging = _staging_of(cfg)
+    if cfg.library_dir:
+        first = (f"1) 媒体库 {cfg.library_dir} 里已入库的书挪去别的盘，"
+                 f"或者加容量；")
+    else:
+        first = ("1) 已入库的书在媒体库目录里（[paths] library_dir），"
+                 "挪去别的盘或者加容量；")
+    return (
+        f"      腾地方的三条路：\n"
+        f"      {first}\n"
+        f"      2) 暂存区 {staging} 里残留的 *.part 可以清掉——"
+        f"网页任务卡里点「删断点重下」；\n"
+        f"      3) 盘确实还宽裕就调低下限：paths.min_free_gb = …"
+        f"（现在是 {cfg.min_free_gb:g} GB，0 = 不检查）。")
+
+
+def _disk_stop(report: RunReport, d: "disk_guard.Disk", cfg, log,
+               why: str = "") -> None:
+    report.stopped = d.brief() or (f"磁盘写不进去：{why}" if why else "磁盘不足")
+    report.disk_tripped = True
+    log(f"\n[stop] {report.stopped}")
+    log(_disk_advice(cfg))
 
 
 def run_album(cfg, album_id: str, *,
@@ -269,8 +308,7 @@ def run_album(cfg, album_id: str, *,
     if sync or not cached_total:
         log(f"章节   {album.total} 集，本次新增 {added} 集待下")
 
-    staging = Path(staging) if staging else (cfg.staging_dir or
-                                             cfg.data_dir / "staging")
+    staging = _staging_of(cfg, staging)
     # 一律先落到暂存区。配了媒体库时，等这张专辑「该下的都下完了」再整体
     # 搬过去（`library.archive_album`）——边下边进库的话，Ting Reader 那类
     # 扫描器看到的就是一本残书：150 集里躺着 3 集，还混着没写完的 `.part`。
@@ -304,6 +342,17 @@ def run_album(cfg, album_id: str, *,
             log(f"  {row.idx:>4}  {row.track_id:<12} {row.title}"
                 f"   [dry-run] → {folder}/{sub}{row.idx:0{width}d} "
                 f"{clean_title(row.title, meta.title)[:40]} …")
+        report.elapsed = time.time() - started
+        return report
+
+    # 开工前先问一句「还有地方写吗」。盘满时一集都下不进来，硬跑的结果是
+    # 每集都「失败」、次数还被扣光，最后只能人工 --requeue 一条条捞。
+    # 放在 dry-run 之后：只想看看会下什么，不该被磁盘拦住。
+    space = disk_guard.check(staging, cfg.min_free_gb)
+    if not space.ok:
+        _disk_stop(report, space, cfg, log)
+        # 一集都没试，别让这次的「计划集数」把 --limit 的余额吃掉
+        report.planned = 0
         report.elapsed = time.time() - started
         return report
 
@@ -341,6 +390,15 @@ def run_album(cfg, album_id: str, *,
 
     for pos, row in enumerate(pending, 1):
         prefix = f"[{pos}/{total}] {row.idx:>4} {row.title[:28]}"
+
+        # 长专辑要边下边看：2632 集能吃掉 20 GB，起步时还有 30 GB、跑到一半
+        # 写不进去的情况完全真实。每 20 集复查一次，命中就在集边界收尾——
+        # 这一集不算失败，剩下的仍在 pending，腾出空间下一轮接着下。
+        if pos > 1 and (pos - 1) % DISK_RECHECK_EVERY == 0:
+            space = disk_guard.check(staging, cfg.min_free_gb)
+            if not space.ok:
+                _disk_stop(report, space, cfg, log)
+                break
 
         # Web 的「停止」要能打断一张几千集的专辑，不能等整张跑完
         if should_stop and should_stop():
@@ -497,10 +555,20 @@ def run_album(cfg, album_id: str, *,
             limiter.mark_ok()
             continue
 
-        saved, derr = _download_first(http, chain, album_dir=album_dir,
-                                      index=row.idx, title=title,
-                                      total=total_hint, max_chars=path_budget,
-                                      log=log)
+        try:
+            saved, derr = _download_first(http, chain, album_dir=album_dir,
+                                          index=row.idx, title=title,
+                                          total=total_hint, max_chars=path_budget,
+                                          log=log)
+        except OSError as e:
+            # 走到这儿只有一种可能：写文件时盘满了（`net.download` 不吞
+            # OSError）。这不是这一集的问题，别记 failed、别扣次数，
+            # 剩下的集留在 pending，腾出空间下一轮原样接着下。
+            if not disk_guard.is_full(e):
+                raise
+            _disk_stop(report, disk_guard.check(staging, cfg.min_free_gb), cfg, log,
+                       why=str(e).splitlines()[0][:120])
+            break
         if saved is None:
             # 403/401/410 不是「这一集没有」，是**这一条地址**的鉴权被拒：
             # 地址过期、签名被 CDN 判不匹配。同一条重试没用（所以不烧次数），
@@ -743,6 +811,11 @@ def resolve_outcome(store, album_id: str, report: RunReport) -> "Outcome":
         # 通道断了同理，只是不用等闸门：下一轮自动调度（默认 5 分钟）就接着试。
         # 也不发推送——断网时每轮一条「有 N 集失败」只会刷屏，而它自己会恢复。
         state, note = "pending", report.stopped
+    elif report.disk_tripped:
+        # 盘满也不是这本书的错。记成 failed 的话 `next_job()` 就不再捡它，
+        # 队列会安静地停在「没有待下载的任务」，用户还得手动点一次开始；
+        # 这一件事得靠腾空间解决，不是靠重试，所以也不发推送。
+        state, note = "pending", report.stopped
     elif report.stopped == "外部停止":
         # 「停止」不是失败：放回队列，下次点开始就接着下
         state, note = "pending", "用户停止"
@@ -820,6 +893,15 @@ def run_queue(cfg, *, source, store: Store, limiter: RateLimiter, http,
     这样执行层不用知道「running / pending / failed」该在什么时候写。
     """
     queue = QueueReport()
+
+    # 队列模式先看一次空间：一张专辑都不起，任务状态一个都不动。
+    # 单专辑那一路自己会在开跑前查（`run_album` 的闸门），这里不用管。
+    space = disk_guard.check(_staging_of(cfg, staging), cfg.min_free_gb)
+    if not space.ok:
+        queue.stopped = space.brief() or "磁盘不足"
+        log(f"\n[stop] {queue.stopped}")
+        log(_disk_advice(cfg))
+        return queue
 
     # 一轮里每张专辑只跑一次。`--limit` 跑完会回到 pending（还有集没轮到），
     # 不带这个集合的话 `next_job()` 会立刻把它再捡起来，原地打转。

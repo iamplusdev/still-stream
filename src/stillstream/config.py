@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .disk import FREE_FLOOR_GB
 from .notify import DEFAULT_BODY as DEFAULT_NOTIFY_BODY
 
 # 改名（xmd-archive → still-stream，2026-12-07）时换了配置目录。
@@ -88,6 +89,10 @@ class Config:
     data_dir: Path = field(default_factory=lambda: DEFAULT_DATA_DIR)
     library_dir: Path | None = None
     staging_dir: Path | None = None
+    # 暂存区至少要留多少 GB 才开跑。0 = 不检查。
+    # 盘满以前会走 OSError → 整轮中止 → 退回队列 → 半小时后再撞一次，
+    # 既白烧配额又只留一句「本轮异常」。有这个下限就能在动手之前停下。
+    min_free_gb: float = FREE_FLOOR_GB
     source_path: Path | None = None
 
     # ---- Web 界面 ----
@@ -247,6 +252,10 @@ def load_config(explicit: str | None = None) -> Config:
         cfg.library_dir = _expand_path(paths["library_dir"])
     if paths.get("staging_dir"):
         cfg.staging_dir = _expand_path(paths["staging_dir"])
+    try:
+        cfg.min_free_gb = float(paths.get("min_free_gb", cfg.min_free_gb))
+    except (TypeError, ValueError):
+        pass
 
     web = raw.get("web") or {}
     cfg.web_host = str(web.get("host") or cfg.web_host)
@@ -301,6 +310,12 @@ def load_config(explicit: str | None = None) -> Config:
     env_staging = (env_get("STAGING_DIR") or "").strip()
     if env_staging:
         cfg.staging_dir = _expand_path(env_staging)
+    env_floor = (env_get("MIN_FREE_GB") or "").strip()
+    if env_floor:
+        try:
+            cfg.min_free_gb = float(env_floor)
+        except ValueError:
+            pass
 
     return cfg
 

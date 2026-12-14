@@ -36,6 +36,7 @@ from .adapters.sign_py import (PySignProvider, report_transport_name,
 from .adapters.source_pc import PcSource, ProbeResult
 from .archive import probe_audio
 from .config import load_config
+from .disk import check as disk_check
 from .domain.models import (AlbumMeta, Quality, parse_album_id, parse_track_id,
                             type_score)
 from .errors import XmdError
@@ -1127,6 +1128,16 @@ def cmd_doctor(args) -> int:
         line("代理", f"{name}={value}（Range/续传可能被吃掉）", None)
     else:
         line("代理", "未设置，直连", True)
+
+    # 盘满以前只以「本轮异常：OSError」的形式出现，看到时往往已经白白中止
+    # 过几轮。这里直接给余量：一眼对上「是不是没地方写了」，也能提前发现
+    # NAS 快满（一集 5~12 MB，2 GB 只够两百来集）。
+    staging = cfg.staging_dir or cfg.data_dir / "staging"
+    st = disk_check(staging, cfg.min_free_gb)
+    line("暂存区空间", st.line(), st.ok if st.known else None)
+    if cfg.library_dir:
+        lib = disk_check(cfg.library_dir, cfg.min_free_gb)
+        line("媒体库空间", lib.line(), lib.ok if lib.known else None)
 
     if args.sign:
         # 只测一次很容易骗人：这条链路是「偶发被掐」，平时一次就能过，

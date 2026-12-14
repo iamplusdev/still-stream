@@ -70,6 +70,10 @@ data_dir = "~/.still-stream"
 library_dir = ""
 # 原始落盘目录（M2 使用）
 staging_dir = ""
+# 暂存区至少要留多少 GB。低于这个值就不开跑（也不会中途硬写），
+# 任务留在队列里等腾出空间——盘满时硬下的结果是每集都失败、次数还被扣光。
+# 0 = 不检查。设置页「目录」里能改，也能看到当前分区还剩多少。
+min_free_gb = 2
 
 [web]
 # Web 控制台。Windows 版只监听本机；容器里由 entrypoint 传 --host 0.0.0.0。

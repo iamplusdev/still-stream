@@ -46,6 +46,13 @@ export async function loadSettings() {
     $("#f-library").value = s.paths.library_dir || "";
     $("#f-staging").value = s.paths.staging_dir || "";
     $("#f-data").value = s.paths.data_dir || "";
+    $("#f-min-free").value = s.paths.min_free_gb ?? 2;
+    /* 余量直接显示出来：只写「至少留 2 GB」而不给现在剩多少，用户没法判断
+       该不该调。测不出时说「测不出」，别显示 0——0 会让人以为盘已经空了。 */
+    const d = s.paths.disk || {};
+    $("#diskState").textContent = d.known === false
+      ? "暂时量不出工作目录所在分区（路径可能还没建）"
+      : `工作目录所在分区现在剩 ${(d.free_gb ?? 0).toFixed(1)} GB / ${(d.total_gb ?? 0).toFixed(1)} GB（已用 ${d.used_pct ?? 0}%）；低于下限就停手，不扣任何一集的次数`;
     $("#f-autostart").checked = !!s.web.auto_start;
     $("#f-idle").value = s.web.idle_seconds;
     $("#f-host").value = s.web.host || "127.0.0.1";
@@ -106,6 +113,9 @@ async function saveSettings() {
     paths: {
       library_dir: $("#f-library").value.trim(),
       staging_dir: $("#f-staging").value.trim(),
+      // 空值 = 用默认 2 GB；填 0 才是「关掉这道闸」，所以不能用 || 兜底
+      min_free_gb: $("#f-min-free").value.trim() === ""
+        ? 2 : +$("#f-min-free").value,
     },
     net: {
       // 空值当作「自动」再交给后端 clamp；取地址 0 = 自动 = min(音频流, 12)

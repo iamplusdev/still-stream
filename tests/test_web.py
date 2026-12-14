@@ -1371,3 +1371,25 @@ def test_job_list_carries_failed_count(tmp_path):
     job = render_jobs(made, rows, running=False)[0]
     assert job["failed_count"] == 1
     assert job["done_count"] == 1
+
+
+def test_restart_hint_only_when_endpoint_really_changed(tmp_path):
+    """设置页整块 web 每次都提交：不动端口就不该说「重启生效」。
+
+    以前按「提交里有没有 port」判断，改一个磁盘下限也会被告知
+    「端口/监听地址已变，重启服务后生效」——这句话说多了就没人信了。
+    """
+    from stillstream.web.api import Api
+    from stillstream.web.worker import Worker
+
+    cfg = _config(tmp_path)
+    api = Api(Worker(config_path=cfg, default_autopilot=False), config_path=cfg)
+    same = {"host": "127.0.0.1", "port": 8765}
+
+    _, body = api.save_settings({"paths": {"min_free_gb": 3}, "web": dict(same)})
+    assert body["restart_needed"] is False
+    assert body["message"] == "已保存，下一轮下载生效"
+
+    _, body = api.save_settings({"web": {**same, "port": 8899}})
+    assert body["restart_needed"] is True
+    assert "重启" in body["message"]

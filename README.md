@@ -180,6 +180,13 @@ stillstream run                    # 探完水再跑整个队列
 想提前读已下的章节，用 `stillstream archive <albumId>` 手动入库一次，
 缺的下完会自动补齐。对账结果也能单独看：`stillstream gaps <albumId>`。
 
+暂存区所在分区有**余量下限**（`[paths] min_free_gb`，默认 2 GB，0 = 不检查）。
+低于下限就不开跑、也不硬写：一集都不试，任务留在队列里等腾出空间，日志里
+写明剩多少、下限多少，并列出三条腾地方的路。这条闸是为了避开以前那种
+「盘满了 → 每集都失败 → 次数被扣光 → 只能 `--requeue` 一条条捞回来」的结局；
+跑到一半盘满也一样，停在集边界，**不扣任何一集的次数**。当前余量在
+`stillstream doctor` 和设置页「目录」里都能看到。
+
 ### 3. 限速与风控
 
 三层闸串联，每层都可能让请求先等一等：
@@ -351,7 +358,7 @@ Profile、也不需要 Node sidecar。整个项目只用标准库 + `requests` /
 | `[sign]` | `device_info` 自定义设备指纹，不填用内置模板 |
 | `[rate]` | `per_hour` 300、`gap_min/max` 9/16、`sync_minutes` 60 |
 | `[risk]` | `cooldown_min/max` 60/75、`max_streak` 3、`trip_cooldown_min` 240 |
-| `[paths]` | `data_dir`（`~/.still-stream`）、`library_dir`、`staging_dir` |
+| `[paths]` | `data_dir`（`~/.still-stream`）、`library_dir`、`staging_dir`、`min_free_gb`（暂存区余量下限，默认 2，0=不检查） |
 | `[web]` | `host` `port` `token` `auto_start` `idle_seconds` |
 | `[notify]` | `enabled` `url` `body` 模板与各事件开关 |
 

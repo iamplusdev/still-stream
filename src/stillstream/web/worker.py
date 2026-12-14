@@ -21,6 +21,7 @@ from pathlib import Path
 
 from ..adapters.source_pc import PcSource
 from ..config import config_write_path, load_config
+from ..disk import is_full as disk_full
 from ..errors import AuthError, XmdError
 from ..net import HttpClient
 from ..pipeline import RunOutcome, heal_jobs, run_targets
@@ -59,6 +60,7 @@ class Worker:
         self._limiter: RateLimiter | None = None
         self._limiter_key: tuple | None = None
         self._trip_logged = 0.0          # 上一次为哪个闸门打过日志（防刷屏）
+        self._stop_logged = ("", 0.0)    # 上一条 [stop] 与其时间（同类不重复刷）
         self._warned_no_tls = False      # 「没装 curl_cffi」只提示一次
         self._budget: TrackBudget | None = None
         self._http: HttpClient | None = None
@@ -491,7 +493,12 @@ class Worker:
             # 之前这里只兜 XmdError，裸 OSError（比如打包漏了 data 里的
             # device_info_default.json）会一路冒到 _run，线程直接死掉，
             # 任务状态永远停在 running，用户再点开始就永远捡不到它。
-            self.log(f"[error] 本轮异常：{type(e).__name__}: {e}")
+            if disk_full(e):
+                # 盘满是最常见的「什么都没干就整轮中止」：留在任务库里的状态
+                # 已经被 _heal 接回去了，但日志必须说清是盘，而不是「异常」。
+                self._log_stop(f"磁盘写不进去（{type(e).__name__}: {e}），本轮中止")
+            else:
+                self.log(f"[error] 本轮异常：{type(e).__name__}: {e}")
             self._heal_running_jobs(store)
             return True
         finally:
@@ -543,7 +550,26 @@ class Worker:
         self.log(f"{head}完成 {outcome.done} 集，跳过 {outcome.skipped}，"
                  f"失败 {outcome.failed}，无权限 {outcome.forbidden}")
         if outcome.stopped:
-            self.log(f"[stop] {outcome.stopped}")
+            self._log_stop(outcome.stopped)
+
+    # 同一条停止原因最多隔这么久说一次（秒）
+    _STOP_REPEAT = 1800.0
+
+    def _log_stop(self, message: str) -> None:
+        """停止原因去重。
+
+        自动模式下队列每 5 分钟看一眼，而「磁盘不足」这种原因是**不会自己
+        好的**：不去重就是每 5 分钟一条，一晚上几百条，把日志环形缓冲里
+        真正有用的那几条（哪一集开始失败、换了什么通道）全顶出去。
+        同一条半小时说一次，原因一变立刻说。
+        """
+        now = time.time()
+        with self._lock:
+            last, at = self._stop_logged
+            if message == last and now - at < self._STOP_REPEAT:
+                return
+            self._stop_logged = (message, now)
+        self.log(f"[stop] {message}")
 
 
 def _job_title(store, album_id: str) -> str:
