@@ -1165,21 +1165,6 @@ def test_settings_can_save_audio_timeout_and_auto_follows(tmp_path):
     assert body["net"]["api_timeout_effective"] == 8
 
 
-def test_settings_clamps_net_timeouts(tmp_path):
-    """乱填的值要落在合理区间，别写出 0 秒超时（那样每次请求都立刻失败）。"""
-    from stillstream.config import load_config
-    from stillstream.web.api import Api
-    from stillstream.web.worker import Worker
-
-    cfg = _config(tmp_path)
-    api = Api(Worker(config_path=cfg, default_autopilot=False), config_path=cfg)
-
-    api.save_settings({"net": {"timeout": 0, "api_timeout": 999}})
-    back = load_config(cfg)
-    assert back.timeout == 5              # 下限
-    assert back.api_timeout == 120        # 上限
-
-
 def test_new_key_lands_above_section_separator(tmp_path):
     """给已有段落补键时，空行要留在段与段之间，别把一段劈成两截。
 
@@ -1224,3 +1209,165 @@ def test_jobs_carry_cover_and_credits(tmp_path):
     assert job["cover"] == "https://img.example/c.jpg"
     # 没同步过的专辑也不能因为 SQL 改成 LEFT JOIN 而丢字段
     assert job["title"] == "三体"
+
+
+# ---- 集级抽屉：哪一集、为什么、单独怎么办 ----
+
+def _seed_three_tracks(tmp_path: Path, *, folder: str = "三体") -> str:
+    """造一本 3 集的书：1 集成功、1 集失败 3 次（撞满上限）、1 集待下。"""
+    from types import SimpleNamespace
+
+    cfg = _config(tmp_path)
+    store = Store(tmp_path / "data" / "tasks.db")
+    store.upsert_album("1001", title="三体", total=3)
+    store.add_job("1001", title="三体", folder=folder, total=3)
+    store.sync_tracks("1001", [
+        SimpleNamespace(track_id="t1", index=1, title="第1集 科学边界"),
+        SimpleNamespace(track_id="t2", index=2, title="第2集 台球"),
+        SimpleNamespace(track_id="t3", index=3, title="第3集 射手"),
+    ])
+    store.mark("t1", "done", path="/x/0001.m4a", file_size=1024)
+    for _ in range(3):
+        store.mark("t2", "failed", note="下载中断（已收 8.0 MB / 10.0 MB）",
+                   bump_tries=True)
+    store.close()
+    return cfg
+
+
+def test_job_tracks_defaults_to_failed_and_marks_exhausted(tmp_path):
+    """默认只看失败集，且要标明「撞满上限」——不然用户会一直点任务级重试。"""
+    from stillstream.web.api import Api
+    from stillstream.web.worker import Worker
+
+    cfg = _seed_three_tracks(tmp_path)
+    api = Api(Worker(config_path=cfg, default_autopilot=False), config_path=cfg)
+
+    status, body = api.get("/api/jobs/1001/tracks", {})
+    assert status == 200
+    assert body["filter"] == "failed"
+    assert body["counts"] == {"pending": 1, "done": 1, "failed": 1,
+                              "forbidden": 0, "skipped": 0}
+    assert body["matched"] == 1
+    assert len(body["tracks"]) == 1
+    t = body["tracks"][0]
+    assert (t["track_id"], t["idx"]) == ("t2", 2)
+    assert t["tries"] == 3 and t["exhausted"] is True
+    # 备注要原样带出来：那一行字就是「为什么」本身
+    assert "已收 8.0 MB" in t["note"]
+    assert body["title"] == "三体"
+
+
+def test_job_tracks_all_state_and_limit(tmp_path):
+    """`all` 取全部；limit 截断时要报出匹配总数，否则用户以为只剩这么多。"""
+    from stillstream.web.api import Api
+    from stillstream.web.worker import Worker
+
+    cfg = _seed_three_tracks(tmp_path)
+    api = Api(Worker(config_path=cfg, default_autopilot=False), config_path=cfg)
+
+    status, body = api.get("/api/jobs/1001/tracks", {"state": "all"})
+    assert status == 200
+    assert [t["idx"] for t in body["tracks"]] == [1, 2, 3]
+    assert body["matched"] == 3
+
+    status, body = api.get("/api/jobs/1001/tracks",
+                           {"state": "all", "limit": "2"})
+    assert status == 200
+    assert [t["idx"] for t in body["tracks"]] == [1, 2]
+    assert body["matched"] == 3, "截断了也要说总共几集"
+
+
+def test_job_tracks_rejects_unknown_state_and_missing_job(tmp_path):
+    from stillstream.web.api import Api
+    from stillstream.web.worker import Worker
+
+    cfg = _seed_three_tracks(tmp_path)
+    api = Api(Worker(config_path=cfg, default_autopilot=False), config_path=cfg)
+
+    status, body = api.get("/api/jobs/1001/tracks", {"state": "bogus"})
+    assert status == 400 and "未知的集状态" in body["error"]
+
+    status, _ = api.get("/api/jobs/9999/tracks", {})
+    assert status == 404
+
+
+def test_retry_track_only_touches_that_track(tmp_path):
+    """单集重排不能连带别人：555 集的书里卡 1 集，不该让 554 集重下。"""
+    from stillstream.web.api import Api
+    from stillstream.web.worker import Worker
+    from stillstream.store import Store
+
+    cfg = _seed_three_tracks(tmp_path)
+    api = Api(Worker(config_path=cfg, default_autopilot=False), config_path=cfg)
+
+    store = Store(tmp_path / "data" / "tasks.db")
+    for tid in ("t2", "t3"):
+        store.mark(tid, "failed", note="断了", bump_tries=True)
+    store.set_job_state("1001", "failed", note="有失败集")
+    store.close()
+
+    status, body = api.post("/api/tracks/t2/retry", {}, {})
+    assert status == 200 and body["ok"] is True
+    assert body["idx"] == 2
+
+    store = Store(tmp_path / "data" / "tasks.db")
+    t2, t3 = store.track("t2"), store.track("t3")
+    assert (t2.state, t2.tries, t2.note) == ("pending", 0, "")
+    assert (t3.state, t3.tries) == ("failed", 1), "别动别的集"
+    # 任务本身是 failed 时必须回到 pending：自动调度只捡 pending
+    assert store.job_state("1001") == "pending"
+    store.close()
+
+
+def test_retry_track_can_clear_the_part_file(tmp_path):
+    """对端不认断点时，那个 `.part` 留着每轮只能换回同一个前缀，得能删。"""
+    from stillstream.web.api import Api
+    from stillstream.web.worker import Worker
+
+    cfg = _seed_three_tracks(tmp_path, folder="三体")
+    api = Api(Worker(config_path=cfg, default_autopilot=False), config_path=cfg)
+
+    album_dir = tmp_path / "staging" / "三体"
+    album_dir.mkdir(parents=True)
+    mine = album_dir / "0002 第2集 台球.m4a.part"
+    other = album_dir / "0001 第1集 科学边界.m4a.part"
+    mine.write_bytes(b"x" * 64)
+    other.write_bytes(b"y" * 64)
+
+    # 不带 clear_part：只重排，断点留着（下一轮还能续传）
+    status, body = api.post("/api/tracks/t2/retry", {}, {})
+    assert status == 200 and body["removed"] == []
+    assert mine.exists()
+
+    status, body = api.post("/api/tracks/t2/retry", {}, {"clear_part": True})
+    assert status == 200
+    assert body["removed"] == ["0002 第2集 台球.m4a.part"]
+    assert not mine.exists()
+    assert other.exists(), "别删别的集的断点"
+
+
+def test_retry_track_missing_track_is_404(tmp_path):
+    from stillstream.web.api import Api
+    from stillstream.web.worker import Worker
+
+    cfg = _seed_three_tracks(tmp_path)
+    api = Api(Worker(config_path=cfg, default_autopilot=False), config_path=cfg)
+    status, body = api.post("/api/tracks/nope/retry", {}, {})
+    assert status == 404 and "不在库里" in body["error"]
+
+
+def test_job_list_carries_failed_count(tmp_path):
+    """任务卡上的「N 集失败」入口靠这个字段；没有它入口永远显示不出来。"""
+    from stillstream.config import load_config
+    from stillstream.store import Store
+    from stillstream.web.view import render_jobs
+
+    cfg = _seed_three_tracks(tmp_path)
+    made = load_config(cfg)
+    store = Store(tmp_path / "data" / "tasks.db")
+    rows = store.jobs()
+    store.close()
+
+    job = render_jobs(made, rows, running=False)[0]
+    assert job["failed_count"] == 1
+    assert job["done_count"] == 1

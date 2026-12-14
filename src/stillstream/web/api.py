@@ -18,12 +18,14 @@ from pathlib import Path
 from ..adapters.catalog import fetch_album_meta
 from ..config import config_write_path, load_config, patch_config
 from ..domain.models import parse_album_id
-from ..naming import album_folder, book_name
+from ..naming import album_folder, book_name, safe_name
 from ..net import HttpClient
 from ..notify import DEFAULT_BODY as DEFAULT_NOTIFY_BODY, Notifier, NotifyError
 from ..notify import validate as validate_notify
-from ..store import Store
-from .view import JOB_LABEL, eff_rate, render_jobs, render_settings, render_state
+from ..runner import MAX_TRIES
+from ..store import STATES, Store
+from .view import (JOB_LABEL, TRACK_PAGE, eff_rate, render_jobs,
+                   render_settings, render_state, render_tracks)
 
 # 允许前端改的项。白名单而不是黑名单：漏写一个字段最多是「改不了」，
 # 反过来则可能让浏览器把 device_info 之类的敏感路径写坏。
@@ -66,6 +68,37 @@ def _file_roots(cfg) -> list[Path]:
         if p:
             roots.append(Path(p))
     return roots
+
+
+def _clear_parts(cfg, store, row) -> list[str]:
+    """删掉这一集残留的 `.part`，返回删掉的文件名。
+
+    只在 `job.folder` 指向的暂存目录里找。**不能**按 `track.path` 推导：
+    失败的集根本没有 path（那一列只有下成功时才写）。集号按文件名开头
+    的数字认，不比对完整标题——断点可能是改名之前的旧标题留下的。
+    """
+    job = store.job(row.album_id) or {}
+    folder = str(job.get("folder") or "").strip()
+    if not folder:
+        return []
+    root = Path(cfg.staging_dir or Path(cfg.data_dir) / "staging")
+    album_dir = root / folder
+    roots = _file_roots(cfg)
+    if not album_dir.is_dir() or not _within(album_dir, roots):
+        return []
+    removed: list[str] = []
+    for part in album_dir.rglob("*.part"):
+        head = part.name.split(" ")[0].split(".")[0]
+        if not head.isdigit() or int(head) != int(row.idx):
+            continue
+        if not _within(part, roots):
+            continue
+        try:
+            part.unlink()
+        except OSError:
+            continue
+        removed.append(part.name)
+    return removed
 
 
 def _db_stamp(path: Path) -> int:
@@ -122,6 +155,10 @@ class Api:
                 seq = 0
             lines, last = self.worker.logs_since(seq)
             return 200, {"lines": lines, "last": last}
+        if path.startswith("/api/jobs/") and path.rstrip("/").endswith("/tracks"):
+            album_id = path[len("/api/jobs/"):].rstrip("/")
+            album_id = album_id[:-len("/tracks")].strip("/")
+            return self.job_tracks(album_id, query)
         return 404, {"error": "not found"}
 
     def post(self, path: str, query: dict, body: dict) -> tuple[int, object]:
@@ -131,6 +168,12 @@ class Api:
             return self.add_album(body.get("album_id") or "")
         if path in ("/api/jobs/order", "/api/jobs/order/"):
             return self.reorder_jobs(body)
+        if path.startswith("/api/tracks/"):
+            rest = path[len("/api/tracks/"):].strip("/")
+            parts = rest.split("/")
+            if len(parts) == 2 and parts[1] == "retry":
+                return self.retry_track(parts[0], body)
+            return 404, {"error": "not found"}
         if path.startswith("/api/jobs/"):
             rest = path[len("/api/jobs/"):].strip("/")
             parts = rest.split("/")
@@ -495,6 +538,85 @@ class Api:
         return 200, {"ok": True, "album_id": album_id,
                      "message": (f"已重排 {n} 集，点「开始下载」继续"
                                  if n else "已放回队列")}
+
+    # ---- 集级（任务卡的抽屉） ----
+    # 之前只有「整本重排」：555 集的书里卡住 3 集，点一次「重试」会把 552 集
+    # 的 `tries` 也清零重下一遍——用户不敢点，于是那 3 集永远躺在那里。
+    # 下面两个接口就是为了让「哪一集、为什么、单独怎么办」能落到具体一行。
+    def job_tracks(self, album_id: str, query: dict) -> tuple[int, object]:
+        """某专辑的章节清单。`state=failed`（默认）/`all`/逗号分隔的状态。"""
+        try:
+            album_id = parse_album_id(album_id)
+        except Exception:       # noqa: BLE001 - 任何非合法 ID 都当找不到
+            return 404, {"error": "专辑 ID 不合法"}
+
+        raw = str(query.get("state") or "failed").strip().lower()
+        if raw in ("", "all", "*"):
+            states: tuple[str, ...] | None = None
+            label = "all"
+        else:
+            picked = tuple(s for s in raw.replace(" ", "").split(",")
+                           if s in STATES)
+            if not picked:
+                return 400, {"error": f"未知的集状态：{raw}（可选 "
+                                      f"{'/'.join(STATES)} 或 all）"}
+            states, label = picked, ",".join(picked)
+
+        limit = int(_num(query.get("limit"), TRACK_PAGE, lo=1, hi=500))
+        offset = int(_num(query.get("offset"), 0, lo=0, hi=1_000_000))
+
+        store = self.store()
+        try:
+            job = store.job(album_id)
+            if not job:
+                return 404, {"error": f"{album_id} 不在队列里"}
+            title = (job.get("title")
+                     or (store.album(album_id) or {}).get("title") or "")
+            rows = store.tracks(album_id, states, limit=limit, offset=offset)
+            matched = store.count_tracks(album_id, states)
+            counts = store.counts(album_id)
+        finally:
+            store.close()
+
+        return 200, render_tracks(
+            rows, album_id=album_id,
+            album_title=safe_name(title, drop_after_pipe=True, maxlen=60,
+                                  default=""),
+            counts=counts, matched=matched, limit=limit, offset=offset,
+            max_tries=MAX_TRIES, filter_state=label)
+
+    def retry_track(self, track_id: str, body: dict) -> tuple[int, object]:
+        """单集重排。`clear_part=true` 时顺手删掉这一集的 `.part`。
+
+        为什么需要删断点：对端不认 Range 时，那个 8 MiB 的 `.part` 每一轮
+        都只能换回同一个 8 MiB 前缀，留着它等于永远补不上后面 2 MB。
+        删掉之后下一次从 0 开始，反而可能一条连接拿完。
+        """
+        store = self.store()
+        try:
+            row = store.track(track_id)
+            if not row:
+                return 404, {"error": f"第 {track_id} 集不在库里"}
+            clear = bool(body.get("clear_part"))
+            removed = _clear_parts(self.cfg(), store, row) if clear else []
+            store.retry_track(track_id)
+            # 任务本身已经是 done/failed 时必须一起回到 pending：自动调度只
+            # 捡 state=pending 的任务（`store.next_job`），任务卡在 done 上的话
+            # 这一集放回队列也永远轮不到它。
+            if store.job_state(row.album_id) in ("done", "failed"):
+                store.set_job_state(row.album_id, "pending", note="")
+            idx, album_id = row.idx, row.album_id
+        finally:
+            store.close()
+
+        msg = f"第 {idx} 集已放回队列"
+        if removed:
+            msg += f"，删掉 {len(removed)} 个残留下载文件"
+        elif clear:
+            msg += "，没找到残留下载文件（可能已清过）"
+        return 200, {"ok": True, "album_id": album_id, "track_id": str(track_id),
+                     "idx": idx, "removed": removed,
+                     "message": msg + "，点「开始下载」继续"}
 
     def remove_job(self, album_id: str, *, with_files: bool,
                    yes: bool) -> tuple[int, object]:

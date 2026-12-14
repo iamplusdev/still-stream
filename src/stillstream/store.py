@@ -226,6 +226,53 @@ class Store:
         self._conn.commit()
         return cur.rowcount
 
+    def track(self, track_id: str) -> TrackRow | None:
+        row = self._conn.execute(
+            "SELECT * FROM track WHERE track_id=?", (str(track_id),)).fetchone()
+        return TrackRow(**dict(row)) if row else None
+
+    def tracks(self, album_id: str, states: tuple[str, ...] | None = None,
+               *, limit: int = 200, offset: int = 0) -> list[TrackRow]:
+        """某专辑的章节，按集号排；`states` 为空取全部。
+
+        抽屉里看的是「哪几集出事」，所以按 idx 排而不是按更新时间——
+        失败集散落在一本书各处，乱序等于让用户自己找。
+        """
+        sql = "SELECT * FROM track WHERE album_id=?"
+        args: list = [album_id]
+        if states:
+            sql += f" AND state IN ({','.join('?' * len(states))})"
+            args.extend(states)
+        sql += " ORDER BY idx LIMIT ? OFFSET ?"
+        args.extend([max(1, int(limit)), max(0, int(offset))])
+        return [TrackRow(**dict(r)) for r in self._conn.execute(sql, args)]
+
+    def count_tracks(self, album_id: str,
+                     states: tuple[str, ...] | None = None) -> int:
+        """`tracks()` 的匹配总数：`limit` 截断时界面要能说「还有多少没列出」。"""
+        sql = "SELECT COUNT(*) AS n FROM track WHERE album_id=?"
+        args: list = [album_id]
+        if states:
+            sql += f" AND state IN ({','.join('?' * len(states))})"
+            args.extend(states)
+        row = self._conn.execute(sql, args).fetchone()
+        return int(row["n"] if row else 0)
+
+    def retry_track(self, track_id: str) -> bool:
+        """单集重排：清掉重试计数放回待下载。
+
+        只动这一集。整本 `requeue` 会把同专辑其它集的 `tries` 也清零，
+        对「555 集里只有 3 集卡住」的书是灾难——那 552 集要重下一遍。
+        `path`/`file_size` 一并清空：它们描述的是上一次的落地结果，留着
+        会让界面显示一个并不存在的文件。
+        """
+        cur = self._conn.execute(
+            "UPDATE track SET state='pending', tries=0, note='', "
+            "path=NULL, file_size=NULL, updated_at=? WHERE track_id=?",
+            (time.time(), str(track_id)))
+        self._conn.commit()
+        return cur.rowcount > 0
+
     # ---- 统计 ----
     def counts(self, album_id: str) -> dict[str, int]:
         rows = self._conn.execute(
@@ -326,7 +373,11 @@ class Store:
                "  (SELECT COUNT(*) FROM track t WHERE t.album_id=j.album_id "
                "      AND t.state='done') AS done_count, "
                "  (SELECT COUNT(*) FROM track t WHERE t.album_id=j.album_id "
-               "      AND t.state='forbidden') AS forbidden_count "
+               "      AND t.state='forbidden') AS forbidden_count, "
+               # 失败集数：任务卡上的「N 集失败」入口靠它。没有这一列，
+               # 用户只知道「这本书 98%」却不知道有 3 集已经放弃了。
+               "  (SELECT COUNT(*) FROM track t WHERE t.album_id=j.album_id "
+               "      AND t.state='failed') AS failed_count "
                "FROM job j LEFT JOIN album a ON a.album_id=j.album_id")
         args: list = []
         if states:

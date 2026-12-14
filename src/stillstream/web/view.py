@@ -19,6 +19,13 @@ from ..net import DEFAULT_API_TIMEOUT, resolve_api_timeout
 JOB_LABEL = {"pending": "排队", "running": "下载中", "paused": "已暂停",
              "done": "已完成", "failed": "待重试"}
 
+# 章节状态的人话。`forbidden` 不当成失败：那是会员专享，重试一万次也一样。
+TRACK_LABEL = {"pending": "待下载", "done": "已下载", "failed": "失败",
+               "forbidden": "无权限", "skipped": "已跳过"}
+
+# 抽屉里一屏能看多少条。失败集通常个位数，200 是给「整本筛选」留的余量。
+TRACK_PAGE = 200
+
 # 「库里写着 running、线程其实没在跑」时的标签。不改状态本身——自愈逻辑
 # 还要靠 running 认孤儿任务——只改给人看的那个词。
 INTERRUPTED_LABEL = "已中断"
@@ -123,6 +130,9 @@ def render_jobs(cfg, rows: list[dict], *, running: bool) -> list[dict]:
             "track_count": total,
             "done_count": done,
             "forbidden_count": r["forbidden_count"] or 0,
+            # 失败集数：任务卡上那个「N 集失败」入口的触发条件。
+            # 老库/老测试构造的行可能没这一列，按 0 处理。
+            "failed_count": r.get("failed_count") or 0,
             "left": left,
             "percent": round(done * 100 / total, 1) if total else 0,
             "eta_hours": round(left / rate, 1) if total else None,
@@ -131,6 +141,50 @@ def render_jobs(cfg, rows: list[dict], *, running: bool) -> list[dict]:
             "order_no": r["order_no"],
         })
     return out
+
+
+def render_tracks(rows, *, album_id: str, album_title: str = "",
+                  counts: dict[str, int] | None = None,
+                  matched: int = 0, limit: int = TRACK_PAGE,
+                  offset: int = 0, max_tries: int = 3,
+                  filter_state: str = "") -> dict:
+    """集级抽屉的数据：这本书每一集怎么了。
+
+    这里刻意**不做 IO**（不探 `.part` 在不在、不读文件大小之外的属性）：
+    抽屉每点一次「重试」就会重新拉一次，为了显示一个「有断点」的小圆点
+    去 stat 几百个文件，得不偿失。`file_size`/`qtype` 已经能说明问题。
+    """
+    out = []
+    for r in rows:
+        tries = int(r.tries or 0)
+        # 撞满上限的集，下一轮会被 `if row.tries >= MAX_TRIES: continue` 直接
+        # 跳过——用户看到的「重试了多次还是不下」就是这个状态，必须标出来，
+        # 否则他会一直点「重试任务」而每轮都白跑。
+        exhausted = bool(tries >= max_tries and r.state == "failed")
+        out.append({
+            "track_id": r.track_id,
+            "idx": r.idx,
+            "title": (r.title or "")[:80],
+            "state": r.state,
+            "label": TRACK_LABEL.get(r.state, r.state),
+            "tries": tries,
+            "max_tries": max_tries,
+            "exhausted": exhausted,
+            "note": (r.note or "")[:200],
+            "qtype": r.qtype or "",
+            "bitrate": r.bitrate or 0,
+            "file_size": r.file_size or 0,
+        })
+    return {
+        "album_id": album_id,
+        "title": album_title,
+        "filter": filter_state or "all",
+        "counts": {s: int((counts or {}).get(s, 0)) for s in TRACK_LABEL},
+        "matched": matched,
+        "limit": limit,
+        "offset": offset,
+        "tracks": out,
+    }
 
 
 def render_settings(cfg, *, config_path: str = "") -> dict:

@@ -728,6 +728,93 @@ code, kbd { font-family: var(--mono); }
   display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; flex-wrap: wrap;
 }
 
+/* ---------- 集级抽屉：这本书哪几集出事了 ----------
+   右侧滑出而不是居中弹窗：列表可能几十上百行，居中弹窗的高度有限，
+   而且要能一边看抽屉一边看任务卡。遮罩沿用 .mask 的 Esc 关闭逻辑。 */
+.fail-link {
+  display: inline-flex; align-items: center;
+  height: 20px; padding: 0 8px; border: 0; border-radius: 999px;
+  background: var(--danger-weak); color: var(--danger);
+  font: inherit; font-size: 11.5px; font-weight: 620; cursor: pointer;
+  white-space: nowrap;
+}
+/* 作者样式里的 inline-flex 会盖掉 [hidden] 的 UA 样式，必须显式写回来 */
+.fail-link[hidden] { display: none; }
+.fail-link:hover { background: color-mix(in srgb, var(--danger) 16%, var(--danger-weak)); }
+.fail-link:focus-visible { outline: 2px solid var(--danger); outline-offset: 1px; }
+
+.drawer-mask { justify-content: flex-end; align-items: stretch; padding: 0; }
+.drawer {
+  width: min(540px, 100%); height: 100%;
+  display: flex; flex-direction: column;
+  background: var(--bg-elev); border-left: 1px solid var(--border);
+  box-shadow: -20px 0 48px -30px rgba(9, 13, 20, .5);
+  animation: drawer-in .18s ease-out;
+}
+@keyframes drawer-in { from { transform: translateX(22px); opacity: .55; } }
+
+.drawer-head {
+  display: flex; align-items: flex-start; gap: 10px;
+  padding: 16px 16px 12px; border-bottom: 1px solid var(--border);
+}
+.drawer-titles { flex: 1; min-width: 0; }
+.drawer-head h3 {
+  margin: 0; font-size: 15px; font-weight: 680; letter-spacing: -.2px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.drawer-sub { margin: 3px 0 0; font-size: 12px; color: var(--text-3); }
+.drawer-x { flex: none; font-size: 17px; line-height: 1; }
+.drawer-tabs { margin: 12px 16px 6px; align-self: flex-start; }
+
+.drawer-list {
+  flex: 1; overflow: auto; padding: 4px 12px 14px;
+  display: flex; flex-direction: column; gap: 6px;
+  transition: opacity .15s;
+}
+.drawer-list.loading { opacity: .55; }
+.drawer-empty {
+  padding: 44px 12px; text-align: center;
+  color: var(--text-3); font-size: 13px;
+}
+.drawer-empty.err { color: var(--danger); }
+
+.trow {
+  display: grid; grid-template-columns: 54px minmax(0, 1fr) auto auto;
+  align-items: center; gap: 10px;
+  padding: 9px 10px; border-radius: 12px;
+  background: var(--bg-sub); border: 1px solid transparent;
+}
+/* 撞满重试上限的集：下一轮会被直接跳过，必须比「普通失败」更扎眼 */
+.trow.bad { border-color: color-mix(in srgb, var(--danger) 32%, transparent); }
+.trow-idx {
+  font-family: var(--mono); font-size: 12px; color: var(--text-3);
+  text-align: right; font-variant-numeric: tabular-nums;
+}
+.trow-main { min-width: 0; }
+.trow-title {
+  font-size: 13px; font-weight: 560;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.trow-note {
+  margin-top: 2px; font-size: 11.5px; color: var(--text-3);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.trow-meta { display: flex; align-items: center; gap: 6px; }
+.trow-tries {
+  font-family: var(--mono); font-size: 11.5px; color: var(--warn);
+  font-variant-numeric: tabular-nums;
+}
+.trow.bad .trow-tries { color: var(--danger); font-weight: 640; }
+.trow-act { display: flex; gap: 6px; }
+.chip.forbidden, .chip.skipped { background: var(--bg-sunken); color: var(--text-3); }
+
+.drawer-foot {
+  display: flex; align-items: center; gap: 8px;
+  padding: 10px 16px; border-top: 1px solid var(--border);
+  background: var(--bg-elev);
+}
+.drawer-hint { font-size: 12px; color: var(--text-3); }
+
 /* ---------- 中等宽度：指标 2×2，侧栏收窄 ---------- */
 @media (max-width: 1180px) {
   .sidebar { width: 212px; }
@@ -832,6 +919,13 @@ code, kbd { font-family: var(--mono); }
   .stat .k { font-size: 11.5px; }
   .stat b { font-size: 18px; }
   body { overflow-x: hidden; }
+}
+
+/* 窄屏抽屉：4 列挤不下，按钮换到下一行右对齐 */
+@media (max-width: 640px) {
+  .trow { grid-template-columns: 40px minmax(0, 1fr) auto; row-gap: 8px; }
+  .trow-act { grid-column: 1 / -1; justify-content: flex-end; }
+  .drawer-tabs { align-self: stretch; }
 }
 
 /* 原生控件（select 下拉、滚动条、日期框）跟随主题 */

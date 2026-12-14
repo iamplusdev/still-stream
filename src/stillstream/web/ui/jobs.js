@@ -6,6 +6,7 @@
 
 import { $, el, store, api, toast, setStatus, fmtHours, fmtWhen,
          mountModal } from "./core.js";
+import { openTracks } from "./tracks.js";
 
 let reload = () => {};
 
@@ -206,8 +207,17 @@ function buildJob(job) {
   const countText = el("span");
   const etaText = el("span");
   const pctText = el("span", "job-pct");
+  // 失败入口：「98%」这种进度最会骗人，剩下那几集已经放弃了也看不出来。
+  // 有失败集才出现，点开是集级抽屉（哪几集、什么原因、单独重试）。
+  const failBtn = el("button", "fail-link");
+  failBtn.type = "button";
+  failBtn.hidden = true;
+  failBtn.onclick = (ev) => {
+    ev.stopPropagation();
+    openTracks(card.dataset.id, title.textContent || "");
+  };
   const note = el("span", "job-note");
-  meta.append(id, countText, etaText, pctText, note);
+  meta.append(id, countText, etaText, pctText, failBtn, note);
 
   const bar = el("div", "bar");
   const fill = el("i");
@@ -221,7 +231,7 @@ function buildJob(job) {
   bindDrag(card, job);
 
   return { card, refs: { title, id, chip, credits, countText, etaText, pctText,
-                         note, bar, fill, side, cover, grip },
+                         failBtn, note, bar, fill, side, cover, grip },
            state: "" };
 }
 
@@ -249,8 +259,26 @@ function updateJob(node, job) {
       ? Math.round(Math.max(0, Math.min(100, job.percent || 0))) + "%"
       : "";
   }
-  refs.note.textContent = job.note ? "· " + job.note : "";
-  refs.note.title = job.note || "";
+  // 失败入口：只在真有失败集时出现。文案只报数——原因分很多种
+  // （断流 / 鉴权被拒 / 尺寸不符 / 撞满上限），一行写不下，交给抽屉。
+  const failed = job.failed_count || 0;
+  refs.failBtn.hidden = !failed;
+  if (failed) {
+    refs.failBtn.textContent = `${failed} 集失败`;
+    refs.failBtn.title = "点开看是哪几集、为什么失败，可单集重试";
+  }
+
+  // 入口已经把「N 集失败」说了：note 里若还写着同一件事（老库的「3 集失败」，
+  // 或者收尾写的「剩余 3 集待重试」），就别在同一行再说一遍。
+  let noteText = job.note || "";
+  if (failed && noteText) {
+    if (noteText === `${failed} 集失败`
+        || new RegExp(`^剩余\\s*${failed}\\s*集`).test(noteText)) {
+      noteText = "";
+    }
+  }
+  refs.note.textContent = noteText ? "· " + noteText : "";
+  refs.note.title = noteText || "";
   refs.fill.style.width = (job.percent || 0) + "%";
   refs.bar.className = "bar" + (job.state === "done" ? " ok" : "");
 

@@ -5,6 +5,7 @@
    模块分工（都在 ./ui/ 下，浏览器直接按路径取，无构建）：
      core.js      底座：DOM 小工具、全局状态、api()、提示、格式化、主题
      jobs.js      任务页：顶栏统计、队列卡片、识别入队、开始/暂停/停止
+     tracks.js    集级抽屉：哪几集失败、单集重试、删断点重下
      settings.js  设置页：表单读写、保存、推送测试、分区导航
      logs.js      日志页：追加、清屏
      board.js     轮询：/api/board + rev 条件请求、前后台切换
@@ -15,10 +16,12 @@
 import { $, store } from "./ui/core.js";
 import { refresh, startPolling } from "./ui/board.js";
 import { initJobs } from "./ui/jobs.js";
+import { initTracks } from "./ui/tracks.js";
 import { initSettings, loadSettings } from "./ui/settings.js";
 import { initLogs } from "./ui/logs.js";
 
 initJobs({ refresh });
+initTracks({ refresh });
 initSettings({ refresh });
 initLogs();
 
