@@ -6,7 +6,7 @@
 <title>使用说明 · 静流 Stillstream</title>
 <meta name="description" content="静流控制台怎么用（任务/设置/日志、全部开始暂停停止、单任务控制）、命令一览、归档命名规则，以及 1001 风控与签名通道的排查顺序。">
 <link rel="stylesheet" href="assets/site.css">
-<link rel="icon" href="assets/img/mark.svg" type="image/svg+xml">
+<link rel="icon" href="assets/img/favicon.ico" sizes="any">
 <script src="assets/site.js" defer></script>
 </head>
 <body>
@@ -16,7 +16,7 @@
   <div class="bar">
     <a class="logo" href="index.html">
       <span class="mark"><img src="assets/img/mark.svg" alt=""></span>
-      <b>静流</b><span class="ver">0.2.5</span>
+      <b>静流</b><span class="ver">0.2.12</span>
     </a>
     <button id="navBtn" type="button" aria-label="打开菜单">☰</button>
     <nav class="links">
@@ -35,6 +35,8 @@
     <ul>
       <li><a href="#console">控制台</a></li>
       <li><a href="#buttons">三个全局按钮</a></li>
+      <li><a href="#tracks">集级重试</a></li>
+      <li><a href="#disk">磁盘守卫</a></li>
       <li><a href="#cli">命令一览</a></li>
       <li><a href="#naming">命名与归档</a></li>
       <li><a href="#risk">风控与 1001</a></li>
@@ -56,12 +58,15 @@
       <h2 id="console">控制台</h2>
       <p>三个页面，顶栏钉在顶部——任务再多也不用滚回上边换页。</p>
       <div class="grid c3">
-        <div class="card"><b>任务</b><p>六格统计（任务数、已完成、待下载、本小时配额）+ 任务卡。每张卡两行：标题/编号/状态，进度/剩余时间，右边是它自己的按钮。</p></div>
-        <div class="card"><b>设置</b><p>Cookie、音质、节流、风控冷却、推送。保存条钉在窗口底边，改完随手保存，写完即生效（下一轮任务）。</p></div>
+        <div class="card"><b>任务</b><p>一个总进度环 + 四格统计（任务、已完成、待下载、本小时），下面是任务卡。列表按「进行中／已完成／全部」筛，默认进行中，计数标在胶囊上；排队中的卡能拖手柄改顺序，正在下的那一张不能拖。</p></div>
+        <div class="card"><b>设置</b><p>Cookie、音质、节流、风控冷却、剩余空间下限、推送。顶部一条只读概览写着当前生效的值，左栏按下载 / 运行 / 系统分组。保存条钉在窗口底边，写完即生效（下一轮任务）。</p></div>
         <div class="card"><b>日志</b><p>实时滚动。风控会原样打出平台那句 <code>ret=1001 系统繁忙，请稍后再试!</code>，并说明冷却多久。</p></div>
       </div>
-      <div class="shot">
-        <img src="assets/img/settings.png" alt="设置页：左侧分组导航，右侧表单卡片，底部固定一条保存栏" width="1440" height="690">
+      <div class="shot light">
+        <img src="assets/img/settings.png" alt="设置页：顶部一条只读概览（音质、每小时上限、曲间间隔、剩余空间下限），左侧分组导航（下载 / 运行 / 系统），右侧表单卡片，底部固定一条保存栏" width="1440" height="690">
+      </div>
+      <div class="shot dark">
+        <img src="assets/img/settings-dark.png" alt="同一个设置页的深色模式" width="1440" height="690">
       </div>
       <p class="sub">设置页。底部那条「保存设置」是固定的：滚到哪儿都能存，不用先滚回页尾。</p>
 
@@ -75,7 +80,9 @@
           <tr><td><b>全部停止</b></td><td>本集开始前退出，不再自动开下一轮。想彻底收工用这个</td></tr>
           <tr><td>卡上的<b>开始</b></td><td>线程空闲时：<b>只跑这一张</b>，别的暂停任务保持暂停。线程在忙时：把它<b>插到队首</b>，当前这集下完立刻轮到它</td></tr>
           <tr><td>卡上的<b>暂停</b></td><td>正在跑的那张点暂停＝整体暂停（下载线程只有一条，没法只停一张）</td></tr>
-          <tr><td>卡上的<b>重试</b></td><td>失败任务先把失败章节重排回待下载再跑；只改任务状态是跑不动的</td></tr>
+          <tr><td>卡上的<b>重试</b></td><td>整本：把失败的章节全部清零重试次数、放回待下载再跑，别的不动。整本的「重试」会连带其它已放弃的集一起重来，只想救一集请用集级抽屉</td></tr>
+          <tr><td>卡上的<b>N 集失败</b></td><td>打开集级抽屉：哪几集、什么原因、已试几次，可以单集重试或删断点重下（见 <a href="#tracks">集级重试</a>）</td></tr>
+          <tr><td>提示带的<b>全部重试并继续</b></td><td>只在「队列没在跑、又有失败集」时出现：把各本失败集的重试次数清零并立刻开跑</td></tr>
           <tr><td>卡上的<b>删除</b></td><td>二次确认，可选连文件一起删。红色是故意的</td></tr>
         </tbody>
       </table>
@@ -84,6 +91,50 @@
         <p>任务显示「下载中」但线程其实停了——进程被杀、容器重启、NAS 断电都会这样。
         启动时它会自动接回，卡上给的是「开始」而不是「暂停」：对着一个没在跑的任务点暂停只会更糊涂。</p>
       </div>
+
+      <h2 id="tracks">集级重试：只救卡住的那几集</h2>
+      <p>
+        卡上的<b>重试</b>是整本的（把这本书所有失败集一起清零重排）。555 集的书只卡 3 集时，
+        这么点等于把另外那些「已经放弃」的集也重新捶三遍——所以失败入口单独开了一个抽屉：
+        点卡片上的<b>「N 集失败」</b>，右侧滑出这一本的失败清单。
+      </p>
+      <div class="shot light zoom">
+        <img src="assets/img/tracks-crop.png" alt="集级抽屉：三段口径（失败 3 / 待下载 3 / 全部 555），每行一集，带失败原因、重试次数与重试、删断点重下按钮" width="540" height="350">
+      </div>
+      <div class="shot dark zoom">
+        <img src="assets/img/tracks-crop-dark.png" alt="同一个集级抽屉的深色模式" width="540" height="350">
+      </div>
+      <table>
+        <thead><tr><th>抽屉里的东西</th><th>含义</th></tr></thead>
+        <tbody>
+          <tr><td><b>失败 3 / 待下载 3 / 全部 555</b></td><td>三段口径分开数。已下载的集不在失败列表里，也就不会被重试碰到</td></tr>
+          <tr><td>一行里的<b>原因</b></td><td>抄库里原话：尺寸与接口不符、续传两次没多出字节、对端不认断点……比「失败了」有用</td></tr>
+          <tr><td><b>已试 3/3</b></td><td>重试次数撞满上限。这类集不会再自己好，整行标红</td></tr>
+          <tr><td><b>重试</b></td><td>只把这一集放回待下载、清零它的次数。整本任务停在「失败」的会一并接回队列</td></tr>
+          <tr><td><b>删断点重下</b></td><td>先删这一集的 <code>.part</code> 再重取地址。只认任务自己目录下的断点，别处的文件不碰</td></tr>
+        </tbody>
+      </table>
+      <p class="sub">命令行里对应 <code>stillstream resume &lt;albumId&gt; --requeue</code>：那是整本清零，粒度和卡片上的「重试」一样粗。</p>
+
+      <h2 id="disk">磁盘守卫：盘满就停在集边界</h2>
+      <p>
+        暂存盘写满时最糟的不是报错，是<b>每一轮都在原地撞一次</b>：下载失败的异常被当成网络错误，
+        退回 pending、等 300 秒、再撞一次，一整夜什么都没下成。静流在四个位置查余量，都不扣重试次数：
+      </p>
+      <ol>
+        <li>整队开跑前——一张专辑都不起，任务状态原样不动；</li>
+        <li>单本开跑前（<code>--dry-run</code> 之后）——计划集数直接归零，不留半截；</li>
+        <li>循环里每 20 集复查一次——停在集边界，不会断在一集中间；</li>
+        <li>落盘那一步单独兜底——<code>ENOSPC</code> / <code>EDQUOT</code> 和 SQLite 的 <code>database or disk is full</code> 都算盘满。</li>
+      </ol>
+      <div class="code"><pre data-code="toml"><code>[paths]
+min_free_gb = 2   # 余量低于它停手；0 = 不检查</code></pre></div>
+      <p>
+        也可以 <code>STILLSTREAM_MIN_FREE_GB=5</code> 覆盖。设置页「目录」那一段会实时显示当前分区的余量与已用百分比，
+        顶部概览里的「剩余空间下限」就是这条配置；<code>stillstream doctor</code> 也会打一行
+        <code>[OK] 暂存区空间 剩余 … / …（已用 …%），下限 2 GB</code>。
+      </p>
+      <p class="sub">盘满停下时任务是 <b>pending</b> 而不是 failed，也不会推「下载失败」——它没失败，只是没地方放。清完盘直接点「开始」就行，已下载的集不会重下。</p>
 
       <h2 id="cli">命令一览</h2>
       <p>容器里用 <code>docker compose exec still-stream …</code> 前缀，本地直接写 <code>stillstream</code>。</p>

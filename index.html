@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>静流 Stillstream · 把喜马拉雅专辑搬进自己的书库</title>
-<meta name="description" content="静流是一个自托管的喜马拉雅下载与归档工具：走 PC 桌面端通道，按码率挑最高音质，默认 300 集/小时慢慢下，撞到风控就停，下完整理成带标签和封面的媒体库。">
+<meta name="description" content="静流是一个自托管的喜马拉雅下载与归档工具：走 PC 桌面端通道，按码率挑最高音质，默认 300 集/小时慢慢下，撞到风控就停，暂存盘快满也会自己停手；没下来的那几集能在控制台单独重试，下完整理成带标签和封面的媒体库。">
 <link rel="stylesheet" href="assets/site.css">
-<link rel="icon" href="assets/img/mark.svg" type="image/svg+xml">
+<link rel="icon" href="assets/img/favicon.ico" sizes="any">
 <script src="assets/site.js" defer></script>
 </head>
 <body>
@@ -39,7 +39,8 @@
     <h1 class="display"><img src="assets/img/mark.svg" alt="" width="64" height="64">静流</h1>
     <p class="tagline">
       把一个喜马拉雅专辑，慢慢搬进你自己的书库。走 <b>PC 桌面端通道</b>逐集取地址、按码率挑最高音质，
-      默认每小时 300 集——撞到风控就整体停手，冷却后接着来，下完自动整理成
+      默认每小时 300 集——撞到风控就整体停手，冷却后接着来；<b>盘快满了也会自己停在集边界</b>。
+      哪几集没下来，点开抽屉单独重试，下完自动整理成
       「书名 - 作者 ／ 演播/0001 标题.m4a」，带标签、带封面。
     </p>
     <div class="cta">
@@ -55,12 +56,12 @@
 
   <section class="section">
     <div class="shot light">
-      <img src="assets/img/console.png" alt="静流控制台的任务页：左侧是任务、日志、设置导航与运行状态，上方是总进度环和任务、已完成、待下载、本小时四个指标，任务列表默认筛出进行中的三本，下面是每张任务带封面、作者、进度条与置顶、开始、删除按钮，失败的那本标着「3 集失败」可点开查看具体哪几集" width="1440" height="690">
+      <img src="assets/img/console.png" alt="静流控制台的任务页：左侧是任务、日志、设置导航与「空闲」状态，上方是一个总进度环加任务、已完成、待下载、本小时四格统计，下面是「进行中 3 / 已完成 1 / 全部 4」三段筛选胶囊；三张任务卡各带封面、作者与演播、进度条和置顶、开始、删除按钮，排队中的卡可以直接拖手柄排序；失败的那张标着「3 集失败」可点开看具体哪几集，列表顶部还有一条琥珀色的「全部重试并继续」提示带" width="1440" height="690">
     </div>
     <div class="shot dark">
       <img src="assets/img/console-dark.png" alt="静流控制台任务页的深色模式：同一套布局，深蓝底色与浅色文字" width="1440" height="690">
     </div>
-    <p class="sub">控制台是唯一的操作面：任务、设置、日志三页，顶栏钉在顶部，滚到哪都能点「全部开始」。</p>
+    <p class="sub">控制台是唯一的操作面：任务、设置、日志三页，顶栏钉在顶部，滚到哪都能点「全部开始」。截图里的「本小时 0 / 300」是<b>最近一小时</b>实际放行的集数，不是进程启动以来的累计值。</p>
   </section>
 
   <section class="section">
@@ -109,13 +110,16 @@
       <p>一个页面管完：顶栏三个全局按钮，每张任务卡自己也有开始/暂停/删除。</p>
     </div>
     <div class="mocks">
-      <div class="phone">
-        <img src="assets/img/mobile.png" alt="手机浏览器上的静流控制台：顶栏折成两行，任务卡纵排" width="390" height="616">
+      <div class="phone light-only">
+        <img src="assets/img/mobile.png" alt="手机浏览器上的静流控制台：顶栏折成一行图标，总进度环独占一行，四格统计压成 2×2，重试提示带按钮铺满，任务卡纵排" width="390" height="720">
+      </div>
+      <div class="phone dark-only">
+        <img src="assets/img/mobile-dark.png" alt="同一个手机界面的深色模式" width="390" height="720">
       </div>
       <div>
         <div class="grid c2">
-          <div class="card"><b>任务</b><p>六格统计横带（任务数、已完成、待下载、本小时配额），下面是任务卡。每张卡一行标题一行进度，右边是它自己的按钮。</p></div>
-          <div class="card"><b>设置</b><p>Cookie、首选音质、每小时上限、集间隔、风控冷却、推送，都在这一页；保存条钉在窗口底边，改完随手保存。</p></div>
+          <div class="card"><b>任务</b><p>一个总进度环 + 四格统计（任务、已完成、待下载、本小时），下面按「进行中／已完成／全部」筛，计数直接标在胶囊上。卡片的拖拽手柄只出现在排队中的任务上。</p></div>
+          <div class="card"><b>设置</b><p>Cookie、首选音质、每小时上限、集间隔、风控冷却、剩余空间下限、推送，都在这一页；顶部一条只读概览说明「现在按什么在跑」，左栏按下载 / 运行 / 系统分组。保存条钉在窗口底边。</p></div>
           <div class="card"><b>日志</b><p>实时滚动，每行带时间。风控会原样打出平台的话（<code>ret=1001 系统繁忙</code>），不是「失败了」三个字。</p></div>
           <div class="card"><b>顶栏</b><p>全部开始 / 全部暂停 / 全部停止。暂停是「当前这集下完再停」，停止是「本集开始前退出」——不留半截文件。</p></div>
         </div>
@@ -129,6 +133,25 @@
     </div>
   </section>
 
+  <section class="section" id="tracks">
+    <div class="head">
+      <h2>卡住的那几集，点开就能动手</h2>
+      <p>整本重试＝把这本所有失败集的重试次数清零。555 集的书只卡 3 集时，没人敢按那个按钮——所以失败入口单独开了一个抽屉。</p>
+    </div>
+    <div class="shot light zoom">
+      <img src="assets/img/tracks-crop.png" alt="集级抽屉：标题「从红月开始」，副标题「549 / 555 集已下载 · 3 集失败 · 3 集待下载」，三段口径为失败 3、待下载 3、全部 555；三行分别是第 553、554、555 集，每行带失败原因、已试 0/3 或 3/3 的重试次数与重试、删断点重下两个按钮，撞满上限的第 554 集用暖红描边标出" width="540" height="350">
+    </div>
+    <div class="shot dark zoom">
+      <img src="assets/img/tracks-crop-dark.png" alt="同一个集级抽屉的深色模式" width="540" height="350">
+    </div>
+    <div class="grid c3">
+      <div class="card"><b>哪几集、为什么</b><p>一行一集：集号、标题、库里的原话（尺寸与接口不符 / 续传两次没多出字节 / 对端不认断点）、已试几次。撞满上限的整行标红，一眼看出「这几集不会再自己好了」。</p></div>
+      <div class="card"><b>只重跑这一集</b><p>点「重试」把这一集放回待下载、清零它自己的重试次数，别的集一概不动。整本任务已经停在「失败」的，会一并接回队列，不用再去点「全部开始」。</p></div>
+      <div class="card"><b>删断点重下</b><p>对端不认断点时，留着那半截 <code>.part</code> 只会每次都断在同一个地方。这个按钮先删断点再重取地址；只认任务自己目录下的 <code>*.part</code>，别处的文件不会碰。</p></div>
+    </div>
+    <p class="sub">三段口径分开数：失败 3 / 待下载 3 / 全部 555。已下载的 549 集不在失败列表里，也就不会被「重试」重新下一遍。</p>
+  </section>
+
   <section class="section">
     <div class="head">
       <h2>先跑起来</h2>
@@ -140,12 +163,13 @@
   -v ~/still-stream/config:/config \
   -v ~/still-stream/data:/data \
   -v ~/still-stream/library:/library \
-  iamplusdev/still-stream:0.2.5</code></pre></div>
+  iamplusdev/still-stream:0.2.12</code></pre></div>
     <div class="keys">
       <div><b>300 集/小时</b><span>默认节流上限，可在设置页改</span></div>
       <div><b>9～16 秒</b><span>集间隔随机抖动，不是固定节奏</span></div>
       <div><b>3 个挂载</b><span>配置 / 任务库 / 媒体库各归各位</span></div>
       <div><b>0 个第三方</b><span>下载直连平台，没有中转服务</span></div>
+      <div><b>2 GB</b><span>暂存盘余量下限，低于它停在集边界、不扣重试次数</span></div>
     </div>
     <p>第一次用只需要做一件事：在设置页填 Cookie。取法与填法见 <a href="install.html#cookie">安装 · Cookie</a>；命令、归档命名与常见报错见 <a href="usage.html">使用说明</a>。</p>
   </section>
@@ -175,14 +199,14 @@
     <div class="repo-grid">
       <div class="repo-card">
         <span class="top"><b>GitHub</b><span class="host">源码 · 主仓</span></span>
-        <p>提交历史、Issue、CI 都在这里。打 <code>v0.2.6</code> 这样的标签会自动构建 amd64 + arm64 镜像并推送，官网也会跟着发。</p>
+        <p>提交历史、Issue、CI 都在这里。打 <code>v0.2.12</code> 这样的标签会自动构建 amd64 + arm64 镜像并推送，官网也会跟着发。</p>
         <code class="cmd">git clone https://github.com/iamplusdev/still-stream.git</code>
         <a class="go" href="https://github.com/iamplusdev/still-stream">github.com/iamplusdev/still-stream ↗</a>
       </div>
       <div class="repo-card">
         <span class="top"><b>Docker Hub</b><span class="host">镜像</span></span>
-        <p><code>latest</code> 跟最新发布，另有 <code>0.2.5</code> 与 <code>0.2</code> 两个版本标签，三者同 digest。钉版本号的人今天和下周拉到的是同一份。</p>
-        <code class="cmd">docker pull iamplusdev/still-stream:0.2.5</code>
+        <p><code>latest</code> 跟最新发布，另有 <code>0.2.12</code> 与 <code>0.2</code> 两个版本标签，三者同 digest。钉版本号的人今天和下周拉到的是同一份。</p>
+        <code class="cmd">docker pull iamplusdev/still-stream:0.2.12</code>
         <a class="go" href="https://hub.docker.com/r/iamplusdev/still-stream">hub.docker.com/r/iamplusdev/still-stream ↗</a>
       </div>
     </div>
