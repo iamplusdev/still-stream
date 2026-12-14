@@ -86,8 +86,30 @@ export async function loadSettings() {
     $("#f-on-paused").checked = !!n.on_paused;
     $("#f-on-start").checked = !!n.on_start;
 
+    // 概览条：当前生效的那几个值。只用已经拿到的数据，不再多打一次接口。
+    const QUALITY_LABEL = {
+      high: "高 · M4A_128 优先", standard: "标准", low: "省流量",
+    };
+    $("#sumQuality").textContent =
+      QUALITY_LABEL[s.quality.prefer] || s.quality.prefer || "–";
+    $("#sumCap").textContent = `${s.rate.per_hour} 集/小时`;
+    $("#sumGap").textContent = (s.rate.gap_min || s.rate.gap_max)
+      ? `${s.rate.gap_min}–${s.rate.gap_max} 秒`
+      : "不额外等";
+    const floor = s.paths.min_free_gb ?? 2;
+    $("#sumFloor").textContent = floor ? `${floor} GB` : "不检查";
+    setDirty(false);
+
     $("#cfgPath").textContent = s.config_path || "config.toml";
   } catch (e) { toast(e.message, "err"); }
+}
+
+/* 「有未保存的修改」原来只写在保存条的一行小字里：视线在表单里的时候
+   根本注意不到，一刷新就白改了。整条变个色才看得见。 */
+function setDirty(on) {
+  store.settingsDirty = !!on;
+  const bar = document.querySelector(".save-bar");
+  if (bar) bar.classList.toggle("dirty", !!on);
 }
 
 async function saveSettings() {
@@ -156,7 +178,7 @@ async function saveSettings() {
     $("#saveHint").textContent = r.restart_needed ? "端口/监听地址已变，重启服务后生效" : "已保存";
     $("#f-cookie").value = "";
     $("#f-token").value = "";
-    store.settingsDirty = false;
+    setDirty(false);
     await loadSettings();
     reload();
   } catch (e) {
@@ -237,7 +259,7 @@ export function initSettings({ refresh }) {
   /* 设置页任何一次输入都算「改为保存」；保存成功后清掉。
      不监听 change：勾选框、下拉也要算。 */
   $("#tab-settings").addEventListener("input", () => {
-    store.settingsDirty = true;
+    setDirty(true);
     $("#saveHint").textContent = "有未保存的修改";
   });
 

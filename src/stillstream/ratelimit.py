@@ -207,8 +207,17 @@ class RateLimiter:
         return self._clock() < max(self._trip_until, self._cooldown_until)
 
     def stats(self) -> dict:
+        # 「本小时用了多少」必须现数窗口里的时间戳，不能拿 `served`：
+        # `served` 是进程启动以来的累计值，挂在 NAS 上跑两天就是一万多集，
+        # 界面上「本小时 4823 / 300」直接把人吓一跳（而且条永远是满的）。
+        # 这里不裁剪 `_stamps`：只在 acquire() 里 pop 是刻意的（省一次遍历），
+        # 统计时按时间过滤即可，反正长度不超过 per_hour。
+        now = self._clock()
+        used = sum(1 for t in self._stamps if now - t < WINDOW)
         return {
             "served": self.served,
+            "window_used": used,
+            "window_sec": int(WINDOW),
             "waited_sec": round(self.waited, 1),
             "per_hour": self.per_hour,
             "gap": self.gap,

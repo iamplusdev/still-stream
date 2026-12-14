@@ -848,6 +848,92 @@ def test_retry_unknown_job(server):
     assert status == 404
 
 
+def test_retry_all_clears_counts_and_starts(server, monkeypatch):
+    """「全部重试并继续」：撞满上限的集要清零，然后立刻开跑。
+
+    这条路由存在的理由：`heal_jobs` 重排失败集时**故意**不清零 `tries`，
+    于是撞满上限的集永远停在 failed，任务被接回 pending 也一集都下不了——
+    队列安静地停在「没有待下载的任务」，用户只看到点开始没反应。
+    """
+    client, tmp_path, _cfg, api = server
+    db = tmp_path / "data" / "tasks.db"
+    store = Store(db)
+    store.sync_tracks("1001", [AlbumTrack(track_id=f"8{i}", title=f"第{i}集",
+                                          index=i) for i in (1, 2)])
+    for tid in ("81", "82"):
+        for _ in range(3):
+            store.mark(tid, "failed", bump_tries=True)
+    store.set_job_state("1001", "failed", note="剩余 2 集待重试")
+    store.close()
+
+    calls = []
+    monkeypatch.setattr(api.worker, "start",
+                        lambda *a, **k: (calls.append((a, k)) or (True, "开始下载队列")))
+
+    status, body = client.request("POST", "/api/jobs/retry-all", {})
+    assert status == 200, body
+    assert body["jobs"] == 1 and body["tracks"] == 2
+    assert calls and calls[0][1]["reset_risk"] is True   # 人工动作，顺手清风控闸门
+
+    store = Store(db)
+    assert store.job("1001")["state"] == "pending"
+    assert store.counts("1001")["pending"] == 2
+    assert all(t.tries == 0 for t in store.all_tracks("1001"))
+    store.close()
+
+
+def test_retry_all_without_failures_is_409(server):
+    """没有任何失败集时别假装成功：那会让「点了没反应」换个马甲回来。"""
+    client, _tmp, _cfg, api = server
+    called = []
+    api.worker.start = lambda *a, **k: called.append(1) or (True, "")
+    status, body = client.request("POST", "/api/jobs/retry-all", {})
+    assert status == 409
+    assert "没有待重试" in body["message"]
+    assert not called
+
+
+def test_album_brief_only_trusts_http_covers(tmp_path):
+    """「正在下载」那条上的封面只认 http(s)。
+
+    老库里存过相对路径，塞进 `<img src>` 只会得到一个破图标——不如不给，
+    前端退回按书名首字的色块。
+    """
+    cfg = _config(tmp_path)
+    worker = Worker(config_path=cfg, default_autopilot=False)  # noqa: F841
+    store = Store(tmp_path / "data" / "tasks.db")
+    store.upsert_album("6001", title="沙丘 | 第一部",
+                       cover_url="https://imagev2.xmcdn.com/a.jpg")
+    store.add_job("6001", title="沙丘 | 第一部")
+    store.upsert_album("6002", title="红月", cover_url="/cover/local.png")
+    store.add_job("6002", title="红月")
+    title, cover = worker_mod._album_brief(store, "6001")
+    assert title == "沙丘"                  # 竖线后的运营说明去掉了
+    assert cover.startswith("https://")
+    _title, cover2 = worker_mod._album_brief(store, "6002")
+    assert cover2 == ""                    # 相对路径不给前端
+    store.close()
+
+
+def test_start_points_at_retry_when_only_exhausted_tracks_left(tmp_path):
+    """只剩撞满上限的失败集时，「开始」要指一条能走的路，而不是静默起线程。"""
+    cfg = _config(tmp_path)
+    worker = Worker(config_path=cfg, default_autopilot=False)
+    store = Store(tmp_path / "data" / "tasks.db")
+    store.add_job("5001", title="卡住的")
+    store.sync_tracks("5001", [AlbumTrack(track_id="71", title="第1集", index=1)])
+    for _ in range(3):
+        store.mark("71", "failed", bump_tries=True)
+    store.set_job_state("5001", "failed", note="剩余 1 集待重试")
+    store.close()
+
+    assert worker._has_pending() is False
+    ok, message = worker.start(None, None)
+    assert ok is False
+    assert "全部重试" in message and "1" in message
+    assert worker.running is False        # 一个线程都别起
+
+
 def test_worker_skips_rounds_while_risk_gate_is_closed(tmp_path):
     """闸门落着时连 HttpClient 都不建：这一轮一个请求都不发。"""
     cfg = _config(tmp_path)

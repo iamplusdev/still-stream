@@ -189,6 +189,10 @@ class Api:
             return self.add_album(body.get("album_id") or "")
         if path in ("/api/jobs/order", "/api/jobs/order/"):
             return self.reorder_jobs(body)
+        # 必须排在下面那条 `/api/jobs/<id>/<动作>` 之前：rest 里只有一个
+        # 路径段时会被当成「按 ID 加专辑」，retry-all 会变成一个专辑 ID。
+        if path in ("/api/jobs/retry-all", "/api/jobs/retry-all/"):
+            return self.retry_all()
         if path.startswith("/api/tracks/"):
             rest = path[len("/api/tracks/"):].strip("/")
             parts = rest.split("/")
@@ -565,6 +569,37 @@ class Api:
         return 200, {"ok": True, "album_id": album_id,
                      "message": (f"已重排 {n} 集，点「开始下载」继续"
                                  if n else "已放回队列")}
+
+    def retry_all(self) -> tuple[int, object]:
+        """一键「全部重试并继续」：所有待重试的任务清零次数，然后立刻开跑。
+
+        为什么要一条单独的路由，而不是让「全部开始」顺手做掉：`heal_jobs`
+        重排失败集时**故意不清零** `tries`（否则每点一次开始就把死链重锤三遍）。
+        于是撞满上限的集永远停在 failed，任务被接回 pending 也下不了一集——
+        队列安静地停在「没有待下载的任务」，用户只看到按钮点了没反应。
+        清零是一次明确的人工决定，需要单独一个动作。
+        """
+        store = self.store()
+        jobs = tracks = 0
+        try:
+            for row in store.jobs():
+                if row["state"] not in ("failed", "pending", "paused", "running"):
+                    continue
+                if not (row.get("failed_count") or 0):
+                    continue
+                n = store.requeue(row["album_id"], reset_tries=True)
+                store.set_job_state(row["album_id"], "pending", note="")
+                jobs += 1
+                tracks += n
+        finally:
+            store.close()
+        if not jobs:
+            return 409, {"ok": False, "message": "没有待重试的集"}
+        ok, message = self.worker.start(None, None, reset_risk=True)
+        head = f"已重试 {jobs} 个任务、{tracks} 集"
+        return (200 if ok else 409), {
+            "ok": ok, "jobs": jobs, "tracks": tracks,
+            "message": head if ok else f"{head}，但没能开跑：{message}"}
 
     # ---- 集级（任务卡的抽屉） ----
     # 之前只有「整本重排」：555 集的书里卡住 3 集，点一次「重试」会把 552 集

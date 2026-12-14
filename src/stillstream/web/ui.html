@@ -179,7 +179,10 @@
       <!-- 正在下载：Ting 的「最近播放」那条。以前这里是一整张大卡 + 顶栏
            迷你播报两套，现在就这一条——封面块 + 标题 + 第几集 + 细进度条。 -->
       <div class="card now" id="ticker" hidden>
-        <div class="now-art" aria-hidden="true">
+        <!-- 封面由 jobs.js 塞进来（有 cover_url 就显示图），这里留的是
+             没有封面时的波形兜底：换掉 innerHTML 会把它一起抹掉，
+             所以空封面时前端还原的是这串图标。 -->
+        <div class="now-art" id="nowArt" aria-hidden="true">
           <svg viewBox="0 0 24 24" width="20" height="20" fill="none"
                stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
             <path d="M4 12v0M7.5 8.5v7M11 5.5v13M14.5 8v8M18 10.5v3M21 12v0"/>
@@ -191,6 +194,25 @@
           <div class="ticker-meta" id="tickerMeta"></div>
           <div class="ticker-bar"><i id="tickerBar"></i></div>
         </div>
+      </div>
+
+      <!-- 队列停了但还有待重试的集：这是「点开始没反应」最常见的现场。
+           失败集撞满重试上限后既不会自己再试，界面上也只是一张写着
+           「待重试」的卡。给它一条能点的出路，别让人自己去猜。 -->
+      <div class="card resume" id="resumeBar" hidden>
+        <span class="resume-icon" aria-hidden="true">
+          <svg viewBox="0 0 20 20" width="17" height="17" fill="none"
+               stroke="currentColor" stroke-width="1.7" stroke-linecap="round"
+               stroke-linejoin="round">
+            <path d="M16 10a6 6 0 1 1-1.9-4.4"/>
+            <path d="M16 4v3.4h-3.4"/>
+          </svg>
+        </span>
+        <div class="resume-text">
+          <b id="resumeTitle">队列停了</b>
+          <span id="resumeSub"></span>
+        </div>
+        <button class="btn primary sm" id="btnRetryAll">全部重试并继续</button>
       </div>
 
       <div class="section-head">
@@ -238,17 +260,87 @@
 
       <div class="set-layout">
         <nav class="set-nav" id="setNav" aria-label="设置分区">
-          <div class="set-nav-title">设置项</div>
-          <button class="set-nav-item" data-set="quality">音质</button>
-          <button class="set-nav-item" data-set="pace">下载节奏</button>
-          <button class="set-nav-item" data-set="risk">风控保护</button>
-          <button class="set-nav-item" data-set="paths">目录</button>
-          <button class="set-nav-item" data-set="schedule">自动调度</button>
-          <button class="set-nav-item" data-set="notify">消息推送</button>
-          <button class="set-nav-item" data-set="account">账号与网络</button>
+          <div class="set-nav-title">下载</div>
+          <button class="set-nav-item" data-set="quality">
+            <svg viewBox="0 0 20 20" width="15" height="15" fill="none"
+                 stroke="currentColor" stroke-width="1.6" stroke-linecap="round"
+                 stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 12V8M8 14.5V5.5M12 12.5V7.5M16 11V9"/>
+            </svg><span>音质</span>
+          </button>
+          <button class="set-nav-item" data-set="pace">
+            <svg viewBox="0 0 20 20" width="15" height="15" fill="none"
+                 stroke="currentColor" stroke-width="1.6" stroke-linecap="round"
+                 stroke-linejoin="round" aria-hidden="true">
+              <circle cx="10" cy="10" r="7"/><path d="M10 6v4l2.6 1.8"/>
+            </svg><span>下载节奏</span>
+          </button>
+          <button class="set-nav-item" data-set="risk">
+            <svg viewBox="0 0 20 20" width="15" height="15" fill="none"
+                 stroke="currentColor" stroke-width="1.6" stroke-linecap="round"
+                 stroke-linejoin="round" aria-hidden="true">
+              <path d="M10 3l6 2.4v4.2c0 3.4-2.4 6.2-6 7.4-3.6-1.2-6-4-6-7.4V5.4z"/>
+              <path d="M7.6 10.2l1.8 1.8 3.2-3.4"/>
+            </svg><span>风控保护</span>
+          </button>
+
+          <div class="set-nav-title">运行</div>
+          <button class="set-nav-item" data-set="paths">
+            <svg viewBox="0 0 20 20" width="15" height="15" fill="none"
+                 stroke="currentColor" stroke-width="1.6" stroke-linecap="round"
+                 stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h3l1.5 2h6.5A1.5 1.5 0 0 1 17 8.5v6A1.5 1.5 0 0 1 15.5 16h-11A1.5 1.5 0 0 1 3 14.5z"/>
+            </svg><span>目录</span>
+          </button>
+          <button class="set-nav-item" data-set="schedule">
+            <svg viewBox="0 0 20 20" width="15" height="15" fill="none"
+                 stroke="currentColor" stroke-width="1.6" stroke-linecap="round"
+                 stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="4.5" width="14" height="12" rx="2"/>
+              <path d="M3 8.5h14M7 3v3M13 3v3"/>
+            </svg><span>自动调度</span>
+          </button>
+          <button class="set-nav-item" data-set="notify">
+            <svg viewBox="0 0 20 20" width="15" height="15" fill="none"
+                 stroke="currentColor" stroke-width="1.6" stroke-linecap="round"
+                 stroke-linejoin="round" aria-hidden="true">
+              <path d="M15.5 13H4.5l1.2-2V8a4.3 4.3 0 0 1 8.6 0v3z"/>
+              <path d="M8.2 15.5a2 2 0 0 0 3.6 0"/>
+            </svg><span>消息推送</span>
+          </button>
+
+          <div class="set-nav-title">系统</div>
+          <button class="set-nav-item" data-set="account">
+            <svg viewBox="0 0 20 20" width="15" height="15" fill="none"
+                 stroke="currentColor" stroke-width="1.6" stroke-linecap="round"
+                 stroke-linejoin="round" aria-hidden="true">
+              <circle cx="10" cy="7" r="3.2"/>
+              <path d="M4.2 16.2c.6-2.6 3-4.2 5.8-4.2s5.2 1.6 5.8 4.2"/>
+            </svg><span>账号与网络</span>
+          </button>
         </nav>
 
         <div class="set-body">
+          <!-- 概览：把「现在到底是按什么在跑」摊在最上面。设置页全是表单，
+               想确认当前策略得滚遍五张卡自己拼，不如先给一行摘要。 -->
+          <div class="card set-summary" id="setSummary">
+            <div class="sum-lead">当前生效</div>
+            <div class="sum-grid">
+              <div class="sum-cell">
+                <span class="k">音质</span><b id="sumQuality">–</b>
+              </div>
+              <div class="sum-cell">
+                <span class="k">每小时上限</span><b id="sumCap">–</b>
+              </div>
+              <div class="sum-cell">
+                <span class="k">曲间间隔</span><b id="sumGap">–</b>
+              </div>
+              <div class="sum-cell">
+                <span class="k">剩余空间下限</span><b id="sumFloor">–</b>
+              </div>
+            </div>
+          </div>
+
           <section class="set-block" id="set-quality">
             <div class="card form-card">
               <div class="hd">

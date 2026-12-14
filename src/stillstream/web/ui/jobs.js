@@ -53,7 +53,10 @@ export function renderState(s) {
   $("#sJobs").textContent = q.jobs ?? "–";
   $("#sDone").textContent = q.done ?? "–";
   $("#sLeft").textContent = q.pending ?? "–";
-  const used = quota.served ?? 0;
+  // 「本小时」只数最近一小时窗口里放行的集。原先读的是 `served`——那是进程
+  // 启动以来的累计值，挂着跑两天就成了一万多集，界面上「4823 / 300」既不可能
+  // 也没法用（条永远是满的）。
+  const used = quota.window_used ?? 0;
   const cap = quota.per_hour ?? ((s.settings_brief && s.settings_brief.per_hour) || 300);
   $("#sQuota").textContent = used;
   $("#sQuotaCap").textContent = " / " + cap;
@@ -103,9 +106,36 @@ export function renderState(s) {
       : `第 ${c.index} 集`;
     $("#tickerBar").style.width =
       (c.total ? Math.min(100, (c.pos / c.total) * 100) : 0) + "%";
+    paintNowCover(c.cover || "");
   } else {
     tick.hidden = true;
   }
+}
+
+/* 「正在下载」那条左边的方块：有封面就铺一张图，没有就还是波形图标。
+   按 URL 缓存，别每次轮询都重建 `<img>`——每两秒重设一次 src 会让封面
+   一直闪，甚至重新发一遍请求。 */
+const NOW_ICON = `<svg viewBox="0 0 24 24" width="20" height="20" fill="none"
+  stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+  <path d="M4 12v0M7.5 8.5v7M11 5.5v13M14.5 8v8M18 10.5v3M21 12v0"/></svg>`;
+
+function paintNowCover(url) {
+  const box = $("#nowArt");
+  if (!box || store.nowCover === url) return;
+  store.nowCover = url;
+  box.textContent = "";
+  box.classList.toggle("has-img", !!url);
+  if (!url) {
+    box.innerHTML = NOW_ICON;
+    return;
+  }
+  const img = el("img");
+  img.alt = "";
+  // 喜马拉雅图床会看 Referer，带本站地址过去会被判盗链、静默 403
+  img.referrerPolicy = "no-referrer";
+  img.onerror = () => { img.remove(); box.classList.remove("has-img"); };
+  img.src = url;
+  box.appendChild(img);
 }
 
 /* ---------------- 任务列表：按 album_id 复用节点 ----------------
@@ -442,11 +472,34 @@ function filteredEmpty() {
   return box;
 }
 
+/* 队列停了、但还有待重试的集：这是「点了开始什么也没反应」最常见的现场。
+   失败集撞满重试次数上限后，`heal_jobs` 也**故意**不替它清零（否则每点一次
+   开始就把死链重锤三遍），于是队列安静地停在「没有待下载的任务」，界面上
+   只留下一张写着「待重试」的卡。给它一条明确能点的出路。 */
+function renderResume() {
+  const bar = $("#resumeBar");
+  if (!bar) return;
+  const w = (store.state || {}).worker || {};
+  const waiting = (store.jobs || []).filter(
+    (j) => !isDone(j) && (j.state === "failed" || (j.failed_count || 0) > 0));
+  // 线程在跑就不必提示：这会儿点「全部重试」等于把正在下的那本也重排一遍
+  const show = !w.running && waiting.length > 0;
+  bar.hidden = !show;
+  if (!show) return;
+  const tracks = waiting.reduce((n, j) => n + (j.failed_count || 0), 0);
+  $("#resumeTitle").textContent =
+    `队列已停，还有 ${waiting.length} 个任务待重试`;
+  $("#resumeSub").textContent = tracks
+    ? `共 ${tracks} 集失败；清零重试次数后接着往下下，已下载的集不会重下`
+    : "把这些任务接回队列并继续下载";
+}
+
 export function renderJobs(list) {
   // 正在拖的时候别重排：轮询每两秒回来一次，会把拖到一半的卡片抽走
   if (store.dragging) return;
   store.jobs = list;
   paintJobs();
+  renderResume();
 }
 
 function paintJobs(reset = false) {
@@ -773,6 +826,20 @@ function bindRunControls() {
     toggle.setAttribute("aria-expanded", String(open));
     toggle.textContent = open ? "收起" : "＋ 新增专辑";
     if (open) $("#albumInput").focus();
+  };
+  // 全部重试：清零失败集的重试次数并立刻开跑。和「全部开始」的区别只有
+  // 一条——它会动 `tries`，所以必须是一次明确的人工动作。
+  const retryAll = $("#btnRetryAll");
+  if (retryAll) retryAll.onclick = async () => {
+    retryAll.disabled = true;
+    const label = retryAll.textContent;
+    retryAll.textContent = "重试中…";
+    try {
+      const r = await api("/api/jobs/retry-all", { method: "POST", body: {} });
+      toast(r.message || "已重试", "ok");
+      reload({ force: true });
+    } catch (e) { toast(e.message, "err"); }
+    finally { retryAll.disabled = false; retryAll.textContent = label; }
   };
 }
 

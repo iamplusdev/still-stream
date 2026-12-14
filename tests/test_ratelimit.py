@@ -147,3 +147,25 @@ def test_stats_expose_the_gate_for_the_console():
     assert stats["tripped"] is True
     assert stats["trip_left_sec"] > 0
     assert stats["trip_count"] == 1
+
+
+def test_window_used_counts_only_this_hour():
+    """「本小时」要数窗口内的，不是数进程启动以来的。
+
+    界面上原来读 `served`（累计值）：挂着跑两天就是一万多集，
+    「本小时 4823 / 300」既不可能也不可用——条永远是满的。
+    """
+    limiter, ft = make(per_hour=1000, gap=(0.0, 0.0))
+    for _ in range(3):
+        limiter.acquire()
+    assert limiter.stats()["window_used"] == 3
+
+    # 时间往前走 40 分钟：还在窗口里
+    ft.t += 2400
+    assert limiter.stats()["window_used"] == 3
+
+    # 再走 20 分钟（共 61 分钟）：三条都滑出去了，但累计值不该跟着归零
+    ft.t += 1260
+    stats = limiter.stats()
+    assert stats["window_used"] == 0
+    assert stats["served"] == 3

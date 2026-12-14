@@ -272,9 +272,14 @@ code, kbd { font-family: var(--mono); }
   fill: none; stroke: var(--accent); stroke-linecap: round;
   transition: stroke-dashoffset .6s cubic-bezier(.4, 0, .2, 1);
 }
+/* 数字与 % 要落在环的正中间。上一版是 `display:flex; align-items:baseline`：
+   baseline 只保证两者基线对齐，整行仍然贴着盒子的上沿，于是「92%」看起来
+   是压在环顶上的。grid + place-content:center 才能既居中又保住基线对齐。 */
 .hero-num {
-  position: absolute; inset: 0; display: flex; align-items: baseline;
-  justify-content: center; gap: 1px;
+  position: absolute; inset: 0;
+  display: grid; place-content: center;
+  grid-auto-flow: column; align-items: baseline; justify-items: center;
+  gap: 1px;
 }
 .hero-num b {
   font-size: 17px; font-weight: 700; letter-spacing: -.7px;
@@ -325,9 +330,16 @@ code, kbd { font-family: var(--mono); }
 .now[hidden] { display: none; }
 .now-art {
   display: grid; place-items: center; width: 46px; height: 46px; flex: none;
-  border-radius: 13px; color: var(--accent-strong);
+  border-radius: 13px; color: var(--accent-strong); overflow: hidden;
   background: linear-gradient(145deg, var(--accent-weak), var(--bg-sub));
 }
+/* 有封面就别再露出一块渐变底：图片本身铺满方块，圆角由父级裁掉。
+   封面是外链（喜马拉雅图床），不设 no-referrer 会被判盗链 403，那个
+   属性在 jobs.js 里设。 */
+.now-art > img {
+  display: block; width: 100%; height: 100%; object-fit: cover;
+}
+.now-art.has-img { background: var(--bg-sub); }
 .now-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .now-kicker { font-size: 11px; color: var(--text-3); letter-spacing: .4px; }
 .ticker-title {
@@ -344,6 +356,28 @@ code, kbd { font-family: var(--mono); }
 .ticker-bar > i {
   display: block; height: 100%; width: 0; background: var(--accent);
   border-radius: 999px; transition: width .4s ease;
+}
+
+/* ---------- 队列停了但还有待重试 ---------- */
+.resume {
+  display: flex; align-items: center; gap: 12px;
+  padding: 12px 16px; margin-bottom: 22px;
+  border-color: color-mix(in srgb, var(--warn) 38%, var(--border));
+  background:
+    linear-gradient(90deg,
+      color-mix(in srgb, var(--warn-weak) 70%, transparent), transparent 55%),
+    var(--bg-elev);
+}
+.resume[hidden] { display: none; }
+.resume-icon {
+  display: grid; place-items: center; width: 32px; height: 32px; flex: none;
+  border-radius: 10px; color: var(--warn); background: var(--warn-weak);
+}
+.resume-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.resume-text b { font-size: 13.5px; font-weight: 640; }
+.resume-text span {
+  font-size: 12px; color: var(--text-3);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 
 /* ---------- 区块标题行 ---------- */
@@ -576,22 +610,28 @@ code, kbd { font-family: var(--mono); }
   font-size: 11px; color: var(--text-3); letter-spacing: .8px;
   padding: 2px 12px 8px; font-weight: 600;
 }
+/* 分组之间留一口气：三个标题都顶在各自的组上面，组内才是连续的条目 */
+.set-nav-title + .set-nav-title,
+.set-nav-item + .set-nav-title { padding-top: 14px; }
 .set-nav-item {
+  position: relative;
   display: flex; align-items: center; gap: 9px;
   padding: 9px 12px; border: 0; border-radius: 10px;
   background: none; color: var(--text-2); font-size: 13px; font-weight: 550;
   cursor: pointer; text-align: left; white-space: nowrap;
   transition: background .15s, color .15s;
 }
+.set-nav-item > svg { flex: none; opacity: .72; }
 .set-nav-item:hover { background: var(--bg-sub); color: var(--text); }
 .set-nav-item.on {
   background: var(--accent-weak); color: var(--accent-strong); font-weight: 640;
 }
+.set-nav-item.on > svg { opacity: 1; }
 .set-block { scroll-margin-top: 12px; }
 .set-block + .set-block { margin-top: 16px; }
 
 .form-card { overflow: hidden; }
-.form-card .hd { padding: 20px 24px 15px; }
+.form-card .hd { padding: 18px 22px 12px; }
 .form-card .hd h3 {
   margin: 0; font-size: 15px; font-weight: 680;
   display: flex; align-items: center; gap: 8px; letter-spacing: -.2px;
@@ -600,8 +640,8 @@ code, kbd { font-family: var(--mono); }
   margin: 6px 0 0; color: var(--text-3); font-size: 12.5px; line-height: 1.6;
   max-width: 62em;
 }
-.form-card .bd { padding: 4px 24px 24px; }
-.fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px 22px; }
+.form-card .bd { padding: 2px 22px 20px; }
+.fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 20px; }
 .field { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
 .field.full { grid-column: 1 / -1; }
 .field > label { font-size: 12.5px; color: var(--text-2); font-weight: 580; }
@@ -626,6 +666,30 @@ code, kbd { font-family: var(--mono); }
 .range-2 { display: flex; align-items: center; gap: 8px; }
 .range-2 .dash { color: var(--text-3); flex: none; }
 .set-body { padding-bottom: 4px; }
+
+/* 概览条：把「现在按什么在跑」压成一行。设置页通篇是表单，想确认当前
+   策略得滚遍五张卡自己拼——先给一行摘要，再往下才是要改的地方。 */
+.set-summary { padding: 12px 6px 14px; margin-bottom: 16px; }
+.sum-lead {
+  font-size: 11px; color: var(--text-3); letter-spacing: .8px;
+  font-weight: 600; padding: 0 16px 8px;
+}
+.sum-grid {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 2px 0;
+}
+.sum-cell {
+  display: flex; flex-direction: column; gap: 2px; min-width: 0;
+  padding: 0 16px;
+  border-left: 1px solid var(--border);
+}
+.sum-cell:first-child { border-left: 0; }
+.sum-cell .k { font-size: 11.5px; color: var(--text-3); }
+.sum-cell b {
+  font-size: 14px; font-weight: 660; letter-spacing: -.2px;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 .checks { display: flex; flex-wrap: wrap; gap: 8px 16px; }
 .checks label {
   display: inline-flex; align-items: center; gap: 6px;
@@ -651,6 +715,14 @@ code, kbd { font-family: var(--mono); }
   box-shadow: 0 -16px 28px -26px rgba(15, 23, 42, .5);
 }
 .save-bar .hint { color: var(--text-3); font-size: 12.5px; }
+/* 有未保存的修改时给整条一点颜色：只在文字上写「有未保存的修改」，
+   视线在表单里的时候根本注意不到，一刷新就白改了。 */
+.save-bar.dirty {
+  border-color: color-mix(in srgb, var(--warn) 34%, var(--border));
+  box-shadow: 0 -16px 28px -26px rgba(15, 23, 42, .5),
+              inset 0 2px 0 color-mix(in srgb, var(--warn) 55%, transparent);
+}
+.save-bar.dirty .hint { color: var(--warn); font-weight: 550; }
 
 .switch { display: inline-flex; align-items: center; gap: 9px; cursor: pointer; user-select: none; }
 .switch span { font-size: 12.5px; color: var(--text-2); }
@@ -860,6 +932,13 @@ code, kbd { font-family: var(--mono); }
   .page-actions, .runbar { margin-left: 0; width: 100%; }
   .runbar .btn { flex: 1 1 auto; padding: 0 10px; }
   .stats { gap: 10px; }
+  /* 窄屏把按钮换到下一行并铺满：和文字抢同一行的话，标题会被挤成三行。
+     图标这时会孤零零占一整行，索性不显示——真正要看的是一句话和一个按钮。 */
+  .resume { flex-wrap: wrap; gap: 10px; }
+  .resume-icon { display: none; }
+  .resume-text { flex: 1 1 100%; }
+  .resume-text span { white-space: normal; }
+  .resume .btn { flex: 1 1 100%; }
   .stat, .stat-hero { min-height: 78px; padding: 12px 13px; gap: 10px; }
   .stat b { font-size: 19px; }
   .stat-icon { width: 32px; height: 32px; border-radius: 10px; }
@@ -877,6 +956,14 @@ code, kbd { font-family: var(--mono); }
   .probe .job-cover { width: 46px; height: 46px; }
 
   .set-layout { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .set-summary {
+    padding: 12px 4px;
+    margin-bottom: 12px;
+  }
+  .sum-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 0; }
+  .sum-lead { padding: 0 12px 8px; }
+  .sum-cell { padding: 0 12px; }
+  .sum-cell:nth-child(odd) { border-left: 0; }
   .set-nav {
     position: sticky; top: 55px; z-index: 12;
     flex-direction: row; gap: 6px; overflow-x: auto;
@@ -891,6 +978,7 @@ code, kbd { font-family: var(--mono); }
     flex: none; padding: 6px 13px; border-radius: 999px;
     border: 1px solid var(--border); font-size: 12.5px;
   }
+  .set-nav-item > svg { display: none; }
   .set-nav-item.on {
     background: var(--accent); color: var(--on-accent); border-color: transparent;
   }

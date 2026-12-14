@@ -56,7 +56,7 @@ class Worker:
         self._total_started = 0.0
         self._tally = {"done": 0, "skipped": 0, "failed": 0, "forbidden": 0}
         self._current = {"album_id": "", "album_title": "", "index": 0,
-                         "track_title": "", "pos": 0, "total": 0}
+                         "track_title": "", "pos": 0, "total": 0, "cover": ""}
         self._limiter: RateLimiter | None = None
         self._limiter_key: tuple | None = None
         self._trip_logged = 0.0          # 上一次为哪个闸门打过日志（防刷屏）
@@ -145,6 +145,12 @@ class Worker:
         # 队列是空的就别起线程：起了也是 0.2 秒后自己结束，
         # 界面上看起来就是「点了开始什么也没发生」。
         if not album_id and not self._has_pending():
+            stuck_jobs, stuck_tracks = self._stuck_summary()
+            if stuck_jobs:
+                # 这是「点了开始还是没反应」最常见的来源：失败集撞满重试
+                # 上限后既不会自己再试，也说不清为什么不动。给一条能点的出路。
+                return False, (f"队列里只剩 {stuck_jobs} 个任务的 {stuck_tracks} 集"
+                               "待重试（都已撞满重试上限），点「全部重试」清零后再跑")
             return False, "队列里没有待下载的任务，先在上面识别并加入专辑"
         cfg = load_config(self.config_path)
         if reset_risk:
@@ -168,7 +174,8 @@ class Worker:
         with self._lock:
             self._tally = {"done": 0, "skipped": 0, "failed": 0, "forbidden": 0}
             self._current = {"album_id": album_id or "", "album_title": "",
-                             "index": 0, "track_title": "", "pos": 0, "total": 0}
+                             "index": 0, "track_title": "", "pos": 0,
+                             "total": 0, "cover": ""}
         self._thread = threading.Thread(
             target=self._run, args=(album_id, limit), name="stillstream-worker",
             daemon=True)
@@ -204,12 +211,41 @@ class Worker:
         return healed.stale, healed.resumed, healed.retried, healed.recovered
 
     def _has_pending(self) -> bool:
+        """队列里还有「真能下」的集吗。
+
+        只看 `job.state='pending'` 是不够的：失败集撞满重试上限后，任务被
+        接回 pending 也一集都下不了，线程起来 0.2 秒就结束——用户看到的就是
+        「点了开始，什么也没发生」。
+
+        「没有待下的集、但也没有失败集」仍算有活：那种任务停在「音频都下完了
+        还没归档」的中间态，跑一轮能把它收尾成 done。
+        """
         try:
             cfg = load_config(self.config_path)
             with Store(cfg.data_dir / "tasks.db") as store:
-                return bool(store.jobs(("pending",)))
+                for job in store.jobs(("pending",)):
+                    counts = store.counts(job["album_id"])
+                    if counts.get("pending") or not counts.get("failed"):
+                        return True
+                return False
         except Exception:       # noqa: BLE001
             return True         # 查不出来就别拦着用户
+
+    def _stuck_summary(self) -> tuple[int, int]:
+        """(只剩待重试的任务数, 其中的集数)：给「点了没反应」一句人话。"""
+        jobs = tracks = 0
+        try:
+            cfg = load_config(self.config_path)
+            with Store(cfg.data_dir / "tasks.db") as store:
+                for state in ("pending", "failed"):
+                    for job in store.jobs((state,)):
+                        counts = store.counts(job["album_id"])
+                        if counts.get("failed") and not counts.get("pending"):
+                            jobs += 1
+                            tracks += counts["failed"]
+        except Exception:       # noqa: BLE001
+            return 0, 0
+        return jobs, tracks
 
     # ---- 运行状态（落库，重启后要知道上次是谁喊停的） ----
     RUN_STATE_KEY = "run_state"
@@ -458,11 +494,25 @@ class Worker:
             self._http = HttpClient(cfg.impersonate, cfg.timeout, cfg.api_timeout)
             self._warn_if_degraded_tls()
 
+            # 一本书的标题 + 封面在一轮里不会变，查一次就够。
+            brief_cache: dict[str, tuple[str, str]] = {}
+
+            def brief_for(album_id: str) -> tuple[str, str]:
+                hit = brief_cache.get(album_id)
+                if hit is None:
+                    hit = brief_cache[album_id] = _album_brief(store, album_id)
+                return hit
+
             def on_track(row, pos, total):
+                # 封面在「正在下载」那条上：一张封面比「第 554 集」更快让人
+                # 确认「现在下的是哪本」。按专辑缓存，别每集都查一遍库。
+                title, cover = brief_for(row.album_id)
                 with self._lock:
                     self._current.update({
                         "album_id": row.album_id, "index": row.idx,
-                        "track_title": row.title, "pos": pos, "total": total})
+                        "album_title": title or self._current.get("album_title", ""),
+                        "cover": cover, "track_title": row.title,
+                        "pos": pos, "total": total})
 
             with PcSource(cfg, http=self._http) as src:
                 outcome = run_targets(
@@ -475,8 +525,7 @@ class Worker:
                     staging=cfg.staging_dir or (cfg.data_dir / "staging"),
                     library=cfg.library_dir,
                     on_track=on_track,
-                    on_album=lambda aid: self._enter_album(
-                        aid, _job_title(store, aid)),
+                    on_album=lambda aid: self._enter_album(aid, *brief_for(aid)),
                     should_stop=self._stop_evt.is_set,
                     notify=notify, log=self.log)
             self._accumulate(outcome)
@@ -531,11 +580,13 @@ class Worker:
             self._limiter_key = key
             return fresh
 
-    def _enter_album(self, album_id: str, title: str = "") -> None:
+    def _enter_album(self, album_id: str, title: str = "",
+                     cover: str = "") -> None:
         """队列切到下一张专辑时记下来：暂停要知道该把谁标成 paused。"""
         with self._lock:
             self._album_id = album_id
             self._current.update({"album_id": album_id, "album_title": title,
+                                  "cover": cover,
                                   "index": 0, "track_title": "",
                                   "pos": 0, "total": 0})
 
@@ -572,11 +623,20 @@ class Worker:
         self.log(f"[stop] {message}")
 
 
-def _job_title(store, album_id: str) -> str:
-    """任务库里的书名（已去掉竖线后的运营说明）。"""
+def _album_brief(store, album_id: str) -> tuple[str, str]:
+    """(书名, 封面地址)：任务库里的标题（去掉竖线后的运营说明）+ 封面。
+
+    封面只认 http(s)：老库里可能存着相对路径或空串，前端把它塞进 `<img src>`
+    只会得到一个破图标，不如干脆不给，退回按书名的首字块。
+    """
     job = store.job(album_id) or {}
-    return safe_name(job.get("title"), drop_after_pipe=True, maxlen=60,
-                     default="")
+    album = store.album(album_id) or {}
+    title = safe_name(job.get("title") or album.get("title"),
+                      drop_after_pipe=True, maxlen=60, default="")
+    cover = str(album.get("cover_url") or "").strip()
+    if cover and not cover.lower().startswith(("http://", "https://")):
+        cover = ""
+    return title, cover
 
 
 def _with_extra(base: str, stale: int, resumed: int, retried: int,
