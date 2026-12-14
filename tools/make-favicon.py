@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""把官网的 mark.svg 渲染成 favicon.ico（多尺寸 PNG 打包）。
+"""控制台左上角那枚 logo → favicon.ico（多尺寸 PNG 打包）。
+
+图形抄自 `web/ui.html` 的侧栏品牌块：天蓝渐变（145deg，#38bdf8 → #0284c7）圆角方块
+里三道白色波浪线（21px 的 SVG 摆在 34px 的方块里，笔画 1.9/24，第三道 45% 透明）。
+下面 `LOGO_FULL` 是按同一组比例坐标换算到 64 视窗的复刻，34px 下与原图并排看基本
+看不出差别。
 
 为什么不用现成库：项目只依赖标准库，本机 .venv 里既没有 Pillow 也没有 cairosvg。
 浏览器本来就能把 SVG 栅格化，headless Chromium 截一张透明底 PNG 就行，剩下的
@@ -10,10 +15,14 @@ ICO 容器格式只有 6 字节头 + 每条 16 字节目录项，用 struct 拼�
 48（桌面快捷方式）、64、256（Win10 大图标）。ICO 里每个条目都直接内嵌 PNG
 （Vista 起支持），所以不需要 BMP 的拾色板那套。
 
+16px 用单独的简化字形（`LOGO_SMALL`）：原图三道波浪缩到 16px 笔画只剩 0.78px，
+三道线糊成一片灰。简化版改成两道、加粗到约 1.7px、间距拉大——放大看能认出两道
+波浪，32px 及以上仍用原图（三道都分得开）。
+
 用法：
 
-    python tools/make-favicon.py            # 默认写 src/stillstream/web/favicon.ico
-    python tools/make-favicon.py --out x.ico --svg some.svg
+    python tools/make-favicon.py            # 同时写控制台与官网两份 favicon.ico
+    python tools/make-favicon.py --out x.ico
 
 依赖 playwright（仅开发机，不进包依赖）。
 """
@@ -25,22 +34,49 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_SVG = ROOT / "site" / "assets" / "img" / "mark.svg"
 DEFAULT_OUT = ROOT / "src" / "stillstream" / "web" / "favicon.ico"
 DEFAULT_SITE_OUT = ROOT / "site" / "assets" / "img" / "favicon.ico"
 SIZES = (16, 32, 48, 64, 256)
 
-# 16px 专用简化字形：原 logo 的笔画只有 4.4/64，缩到 16px 是 1.1px，
-# 小尾线与圆点会跟主弧线糊成一团（实测 16px 放大 8 倍就是一团灰）。
-# 这里只留主弧线、笔画加到 7、去掉尾线、圆点放大到 r=4.6——牺牲细节换辨识度。
-# 32px 及以上仍用原 mark.svg，笔画够清楚。
-SMALL_SVG = (
+# ---- 图形 ----
+# 64 视窗里的圆角方块：圆角 11/34 → 20.7，渐变方向按 CSS 145deg 换算到 userSpaceOnUse。
+_SHELL = (
+    '<defs><linearGradient id="g" gradientUnits="userSpaceOnUse" '
+    'x1="6.4" y1="-4.5" x2="57.6" y2="68.5">'
+    '<stop offset="0" stop-color="#38bdf8"/><stop offset="1" stop-color="#0284c7"/>'
+    '</linearGradient></defs>'
+    '<rect width="64" height="64" rx="20.7" fill="url(#g)"/>'
+)
+
+# 原图：三道平行波浪（x 4→21，y 9 / 14 / 19，第三道 45%），
+# 21px SVG 居中放进 34px 方块 → 64 视窗里 translate 12.24、缩放 1.647。
+LOGO_FULL = (
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="静流">'
-    '<rect width="64" height="64" rx="14" fill="#12545c"/>'
-    '<g fill="none" stroke="#eaf4f5" stroke-width="7" stroke-linecap="round">'
-    '<path d="M13.5 24h21c6.2 0 10 3.4 10 8s-3.8 8-10 8h-20"/>'
-    '</g>'
-    '<circle cx="47" cy="47.5" r="4.6" fill="#8fd3dc"/></svg>'
+    + _SHELL +
+    '<g transform="translate(12.24 12.24) scale(1.647)" fill="none" stroke="#fff" '
+    'stroke-width="1.9" stroke-linecap="round">'
+    '<path d="M4 9c2.2-2.4 4.4-2.4 6.6 0S15 11.4 17.2 9 21 6.6 21 6.6"/>'
+    '<path d="M4 14c2.2-2.4 4.4-2.4 6.6 0S15 16.4 17.2 14 21 11.6 21 11.6"/>'
+    '<path d="M4 19c2.2-2.4 4.4-2.4 6.6 0S15 21.4 17.2 19 21 16.6 21 16.6" opacity=".45"/>'
+    '</g></svg>'
+)
+
+
+def _wave(y: float, a: float) -> str:
+    """同一条波浪形状，按幅度 a（对应原图的 2.4）生成路径。"""
+    return (f"M4 {y}c{a * 0.92:.2f}-{a:.2f} {a * 1.83:.2f}-{a:.2f} {a * 2.75:.2f} 0"
+            f"S15 {y + a:.2f} 17.2 {y} 21 {y - a:.2f} 21 {y - a:.2f}")
+
+
+# 16px 专用：两道、加粗、拉开间距、放大占位（同一形状语言，不是另一个标）。
+LOGO_SMALL = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="静流">'
+    + _SHELL +
+    '<g transform="translate(2 -1.6) scale(2.4)" fill="none" stroke="#fff" '
+    'stroke-width="2.9" stroke-linecap="round">'
+    f'<path d="{_wave(9.6, 2.9)}"/>'
+    f'<path d="{_wave(17.2, 2.9)}"/>'
+    '</g></svg>'
 )
 SMALL_MAX = 16
 
@@ -87,8 +123,7 @@ def pack_ico(entries: list[tuple[int, bytes]]) -> bytes:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="mark.svg → favicon.ico")
-    ap.add_argument("--svg", type=Path, default=DEFAULT_SVG)
+    ap = argparse.ArgumentParser(description="控制台 logo → favicon.ico")
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
     # 控制台与官网共用同一份图标：默认顺手复制一份到官网，免得两边漂移。
     ap.add_argument("--site-out", type=Path, default=DEFAULT_SITE_OUT,
@@ -97,9 +132,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="逗号分隔的尺寸列表（默认 16,32,48,64,256）")
     args = ap.parse_args(argv)
 
-    svg = args.svg.read_text(encoding="utf-8")
     sizes = [int(s) for s in args.sizes.split(",") if s.strip()]
-    entries = [(s, render_png(SMALL_SVG if s <= SMALL_MAX else svg, s))
+    entries = [(s, render_png(LOGO_SMALL if s <= SMALL_MAX else LOGO_FULL, s))
                for s in sizes]
 
     # 冒烟校验：每张都必须是合法 PNG 签名，别把空图或错误页写进 ICO。
