@@ -65,6 +65,10 @@ export async function loadSettings() {
       ? "已保存：" + s.cookie.masked + "（留空表示不改）"
       : "粘贴 Cookie 整串（VIP 集需要）";
     $("#cookieState").textContent = s.cookie.has_cookie ? "已配置" : "未配置，VIP 集可能拿不到地址";
+    // 读本机客户端库只对跑在 Windows 本机的控制台有意义：容器/NAS 上
+    // 没有那个文件，按钮直接藏掉，别让人点出一个「找不到」。
+    const cookieWrap = $("#cookieFromClientWrap");
+    if (cookieWrap) cookieWrap.hidden = !(s.client_cookie && s.client_cookie.available);
 
     /* 两档超时：表单里存的是显式值（取地址 0 = 自动）。生效值另给一行，
        否则填 0 的人看不出到底在等几秒。 */
@@ -257,6 +261,35 @@ export function initSettings({ refresh }) {
     $("#notifyTestHint").textContent = "已填入示例，记得把 secret 换成自己的";
   };
   $("#btnNotifyTest").onclick = testNotify;
+  // 从本机 PC 客户端库读 Cookie：服务端直接写配置，只回掩码，不把
+  // 明文 Cookie 回传浏览器。读到后不用重新 loadSettings——那会把用户
+  // 正在改的其他字段冲掉，只更新 Cookie 这一格。
+  const cookieBtn = $("#btnCookieFromClient");
+  if (cookieBtn) {
+    cookieBtn.onclick = async () => {
+      const hint = $("#cookieClientHint");
+      cookieBtn.disabled = true;
+      if (hint) hint.textContent = "读取中…";
+      try {
+        const r = await api("/api/cookie/from-client", { method: "POST", body: {} });
+        const masked = (r.cookie && r.cookie.masked) || "";
+        if (hint) hint.textContent = r.message || "已读取并保存";
+        const field = $("#f-cookie");
+        if (field) {
+          field.value = "";
+          field.placeholder = masked ? `已保存：${masked}（留空表示不改）` : "已读取并保存";
+        }
+        $("#cookieState").textContent = "已配置";
+        toast(r.message || "已从本机客户端读取 Cookie", "ok");
+        reload({ force: true });
+      } catch (e) {
+        if (hint) hint.textContent = e.message;
+        toast(e.message, "err");
+      } finally {
+        cookieBtn.disabled = false;
+      }
+    };
+  }
   // 口令框默认是 password：局域网里有人站在旁边时，口令不该明文摊在屏幕上
   const token = $("#f-token");
   const eye = $("#btnTokenEye");

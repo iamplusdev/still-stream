@@ -139,6 +139,8 @@ stillstream doctor                    # 自检：Cookie、登录态、传输指�
         <p>浏览器票据和桌面端票据不是同一份。如果抓的是浏览器会话，而同一个账号又在官方 PC 客户端登录过，
         服务端会把浏览器那一份判成失效——症状是<b>换专辑也回 <code>1001 系统繁忙</code></b>，但手机 App 能正常播。
         优先从 PC 客户端的请求里取 Cookie，里面通常带 <code>1&amp;_device=win32&amp;…</code> 这一段。</p>
+        <p>本机（Windows）装了官方 PC 客户端并已登录时，不用抓包：控制台设置页有
+        「从本机 PC 客户端读取」，直接读客户端自己的会话库（<code>xima.db</code>）导入并保存。</p>
       </div>
       <p>填完先探一集，再跑队：</p>
       <div class="code"><pre data-code="bash"><code>stillstream probe 836788992                  # 标定音质：这集到底能给到哪一档

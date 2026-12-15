@@ -16,6 +16,8 @@ import zlib
 from pathlib import Path
 
 from ..adapters.catalog import fetch_album_meta
+from ..adapters.client_cookie import (ClientCookieError, cookie_from_db,
+                                      find_client_db)
 from ..config import config_write_path, load_config, patch_config
 from ..disk import check as disk_check
 from ..domain.models import parse_album_id
@@ -25,7 +27,7 @@ from ..notify import DEFAULT_BODY as DEFAULT_NOTIFY_BODY, Notifier, NotifyError
 from ..notify import validate as validate_notify
 from ..runner import MAX_TRIES
 from ..store import STATES, Store
-from .view import (JOB_LABEL, TRACK_PAGE, eff_rate, render_jobs,
+from .view import (JOB_LABEL, TRACK_PAGE, eff_rate, mask, render_jobs,
                    render_settings, render_state, render_tracks)
 
 # 允许前端改的项。白名单而不是黑名单：漏写一个字段最多是「改不了」，
@@ -255,6 +257,8 @@ class Api:
             return self.save_settings(body)
         if path in ("/api/notify/test", "/api/notify/test/"):
             return self.notify_test(body)
+        if path in ("/api/cookie/from-client", "/api/cookie/from-client/"):
+            return self.cookie_from_client()
         return 404, {"error": "not found"}
 
     def delete(self, path: str, query: dict) -> tuple[int, object]:
@@ -368,6 +372,9 @@ class Api:
         # 直接看到「现在就剩多少」，否则「至少留 2 GB」是句没有参照的话。
         data["paths"]["min_free_gb"] = cfg.min_free_gb
         data["paths"]["disk"] = _disk_snapshot(cfg)
+        # 设置页据此决定显不显示「从本机 PC 客户端读取」按钮；容器/NAS
+        # 部署的机器上没有客户端库，按钮直接不出现，免得点了以为坏了。
+        data["client_cookie"] = {"available": find_client_db() is not None}
         return data
 
     # ---- 识别（只读，不入队） ----
@@ -923,6 +930,39 @@ class Api:
             "message": ("已保存。端口/监听地址改动需要重启服务生效"
                         if restart else "已保存，下一轮下载生效"),
             "ts": time.time(),
+        }
+
+    def cookie_from_client(self) -> tuple[int, object]:
+        """从本机 PC 客户端的 xima.db 读登录 Cookie 并直接写进配置。
+
+        不把整串 Cookie 回传给浏览器：设置页本来就只显示掩码，这个口子
+        要是把明文吐回响应，能打开控制台的人就能顺手导出账号票据。
+        Windows 上客户端把 `1&_token` 等明文存在 `%APPDATA%\\Ximalaya
+        SetUp\\db\\xima.db` 的 Cookie 表，比抓包简单得多。
+        """
+        db = find_client_db()
+        if db is None:
+            return 400, {"error": "这台机器上没找到喜马拉雅 PC 客户端的数据"
+                                  "（%APPDATA%\\Ximalaya SetUp\\db\\xima.db）。"
+                                  "控制台跑在 Docker/NAS 时读不到客户端，"
+                                  "请从设置页粘贴 Cookie 整串。"}
+        try:
+            cookie = cookie_from_db(db)
+        except ClientCookieError as e:
+            return 400, {"error": str(e)}
+        path = Path(self.config_path)
+        try:
+            patch_config(path, {"cookie": {"value": cookie}})
+        except OSError as e:
+            return 409, {"error": f"配置文件不可写：{path}（{e.strerror or e}）。"
+                                  "容器里 /config 若是只读挂载，"
+                                  "请在宿主机改，或去掉 compose 里的 :ro"}
+        self.worker.log("[cookie] 已从本机 PC 客户端读取并保存 Cookie"
+                        "（设置 → 账号与网络）")
+        return 200, {
+            "ok": True,
+            "cookie": {"has_cookie": True, "masked": mask(cookie)},
+            "message": "已从本机 PC 客户端读取并保存 Cookie，下一轮下载生效",
         }
 
     def notify_test(self, body: dict) -> tuple[int, object]:

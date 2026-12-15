@@ -723,6 +723,9 @@ code, kbd { font-family: var(--mono); }
 .field textarea.code { height: 150px; line-height: 1.55; }
 .inline-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .inline-actions .hint { font-size: 11.5px; color: var(--text-3); }
+/* .inline-actions 自己设了 display:flex，会把 hidden 属性的 display:none 盖掉，
+   显式补一条，没有客户端库的机器上这个按钮才真的不显示。 */
+.inline-actions[hidden] { display: none; }
 
 /* 保存条：与上面那些卡同宽、贴住窗口底边，做成「卡尾」的样子。
    不要再拉超出分区宽度——负外边距在 1440 这种宽度下会探出内容区十几像素，

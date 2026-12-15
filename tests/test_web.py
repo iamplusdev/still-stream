@@ -1730,3 +1730,61 @@ def test_start_single_job_while_tripped_is_not_treated_as_busy(server, monkeypat
     store = Store(tmp_path / "data" / "tasks.db")
     assert [j["album_id"] for j in store.jobs()][0] == "1001"  # 没被挪队首
     store.close()
+
+
+def _fake_client_db(tmp_path: Path, token: str) -> Path:
+    """造一个与 PC 客户端同结构的 xima.db（只有 Cookie 表）。"""
+    import sqlite3
+    db = tmp_path / "appdata" / "Ximalaya SetUp" / "db" / "xima.db"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(db))
+    con.execute("CREATE TABLE Cookie(name Text unique,value Text,path Text,domain Text)")
+    con.executemany("INSERT INTO Cookie VALUES (?,?,?,?)", [
+        ("1&remember_me", "y", "/", "ximalaya.com"),
+        ("1&_token", token, "/", "ximalaya.com"),
+    ])
+    con.commit()
+    con.close()
+    return db
+
+
+def test_cookie_from_local_client_saves_without_echoing_secret(server, monkeypatch):
+    """本机 PC 客户端的 Cookie 直接导入：写进配置，但响应里不能带明文。"""
+    from stillstream.config import load_config
+
+    client, tmp_path, cfg, _api = server
+    secret = "190894694&" + "S" * 80
+    _fake_client_db(tmp_path, secret)
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+
+    status, body = client.request("POST", "/api/cookie/from-client")
+    assert status == 200, body
+    assert body["ok"] is True
+    assert body["cookie"]["has_cookie"] is True
+    assert secret not in json.dumps(body)
+
+    loaded = load_config(cfg)
+    assert f"1&_token={secret}" in loaded.cookie
+    assert "1&remember_me=y" in loaded.cookie
+
+    _, st = client.request("GET", "/api/settings")
+    assert st["client_cookie"]["available"] is True
+    assert st["cookie"]["has_cookie"] is True
+    assert secret not in json.dumps(st)
+
+
+def test_cookie_from_local_client_reports_missing_client(server, monkeypatch):
+    """没有客户端库（Docker/NAS/没装客户端）时给出明确错误，不改配置。"""
+    from stillstream.config import load_config
+
+    client, tmp_path, cfg, _api = server
+    monkeypatch.setenv("APPDATA", str(tmp_path / "empty-appdata"))
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+
+    _, st = client.request("GET", "/api/settings")
+    assert st["client_cookie"]["available"] is False
+    status, body = client.request("POST", "/api/cookie/from-client")
+    assert status == 400
+    assert "PC 客户端" in body["error"]
+    assert load_config(cfg).cookie == ""

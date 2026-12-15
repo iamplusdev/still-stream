@@ -118,6 +118,7 @@ stillstream doctor                    # 自检：Cookie、登录态、传输指�
 | 方式 | 怎么做 |
 |---|---|
 | 网页（推荐） | 设置 → 账号与网络 → 粘进 Cookie → 保存 |
+| 本机 PC 客户端 | Windows 上官方客户端已登录时，设置页点「从本机 PC 客户端读取」直接导入（免抓包） |
 | 配置文件 | `config.toml` 里 `[cookie] value = "…"` |
 | 环境变量 | `STILLSTREAM_COOKIE='…'`（容器里用 `-e`） |
 

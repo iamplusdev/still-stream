@@ -547,6 +547,10 @@
                     <label>Cookie<span id="cookieState"></span></label>
                     <textarea id="f-cookie" spellcheck="false"
                       placeholder="粘贴浏览器 F12 → Network → 任意请求里的 Cookie 整串"></textarea>
+                    <div class="inline-actions" id="cookieFromClientWrap">
+                      <button type="button" class="btn sm" id="btnCookieFromClient">从本机 PC 客户端读取</button>
+                      <span class="hint" id="cookieClientHint">客户端已登录时可直接导入，不用抓包</span>
+                    </div>
                     <span class="hint">留空表示不改，填了完整串才会覆盖（这里只显示掩码）。形如
                       <code>1&amp;_token=…; web_login=…</code>，不要带 <code>Cookie:</code> 前缀</span>
                   </div>
