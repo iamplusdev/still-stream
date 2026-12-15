@@ -105,6 +105,12 @@ class Worker:
         """线程还活着但停在暂停分支。单任务「开始」要据此判断是不是「忙」。"""
         return self._paused
 
+    @property
+    def tripped(self) -> bool:
+        """限速器闸门还落着（自动模式下线程活着但两轮之间不干活）。"""
+        limiter = self._limiter
+        return bool(limiter is not None and limiter.tripped)
+
     def status(self) -> dict:
         with self._lock:
             limiter = self._limiter
@@ -144,34 +150,70 @@ class Worker:
         """
         if self.running:
             if not self._paused:
+                # 熔断时自动模式的线程还活着，只是停在两轮之间的等待里；
+                # 界面这时把「开始下载」留成可点（用来手动清闸门）。原先
+                # 走到这里只会回「已经在跑了」，按钮等于白给。
+                if (reset_risk and self._limiter is not None
+                        and self._limiter.tripped):
+                    with self._lock:
+                        if album_id:
+                            self._mode = "single"
+                            self._album_id = album_id
+                            self._run_album = album_id
+                            if autopilot is None:
+                                autopilot = False
+                            self._current.update({
+                                "album_id": album_id, "album_title": "",
+                                "index": 0, "track_title": "", "pos": 0,
+                                "total": 0, "cover": "",
+                                "phase": "downloading"})
+                        else:
+                            self._mode = "queue"
+                            self._album_id = ""
+                            self._run_album = None
+                        self._run_limit = limit
+                        self._budget = TrackBudget(limit)
+                        if autopilot is not None:
+                            self._autopilot = bool(autopilot)
+                    self._clear_risk_gate()
+                    self._write_run_state("running")
+                    self._wake.set()
+                    return True, "已清掉风控闸门，继续下载"
                 return False, "已经在跑了"
             # 自动模式（容器）下线程还活着，只是停在暂停分支：唤醒它继续。
-            # 必须先整理队列再放线程，否则它可能被 5 秒轮询先叫醒、捡到旧状态。
+            # 必须先整理队列、把下一轮目标 / 预算 / phase 全配好，最后才清
+            # `_paused` 并 set `_wake`——否则线程 5 秒轮询正好醒来，会读到
+            # 旧的 `_run_album=None`，把用户只想跑的那一张变成整条队列。
             stale, resumed, retried, fixed = self._prepare_queue(resume_others)
-            self._paused = False
-            self._stop_evt.clear()
-            if album_id:
-                # 暂停中点单任务「开始」：只跑这一张，不把整条队列放出来
-                # （旧实现只清 _paused，传进来的 album_id / limit / autopilot
-                # 全被忽略，自动模式机器上会顺手把整个队列跑完）。
-                self._mode = "single"
-                self._album_id = album_id
-                self._run_album = album_id
-                self._run_limit = limit
-                if autopilot is None:
-                    autopilot = False
-                if limit is not None:
-                    self._budget = TrackBudget(limit)
-                with self._lock:
+            if reset_risk:
+                self._clear_risk_gate()
+            with self._lock:
+                if album_id:
+                    # 暂停中点单任务「开始」：只跑这一张，不把整条队列放出来
+                    # （旧实现只清 _paused，传进来的 album_id / limit /
+                    # autopilot 全被忽略，自动模式机器上会顺手跑完整个队列）。
+                    self._mode = "single"
+                    self._album_id = album_id
+                    self._run_album = album_id
+                    if autopilot is None:
+                        autopilot = False
                     self._current.update({
                         "album_id": album_id, "album_title": "",
                         "index": 0, "track_title": "", "pos": 0, "total": 0,
                         "cover": "", "phase": "downloading"})
-            elif limit is not None:
+                else:
+                    self._mode = "queue"
+                    self._album_id = ""
                 self._run_limit = limit
+                # 和全新启动同口径：这次点「开始」带的 limit 就是本次预算；
+                # 旧实现只有 limit 非空才重建，暂停时留着的旧余额（可能已经
+                # 用完）会把新点的单任务「开始」直接拦下。
                 self._budget = TrackBudget(limit)
-            if autopilot is not None:
-                self._autopilot = bool(autopilot)
+                if autopilot is not None:
+                    self._autopilot = bool(autopilot)
+                self._stop_evt.clear()
+                self._paused = False
+            self._write_run_state("running")
             self._wake.set()
             self.log("[pause] 已继续。")
             return True, _with_extra("已继续", stale, resumed, retried, fixed)
@@ -621,15 +663,18 @@ class Worker:
             return fresh
 
     def _on_limiter_phase(self, phase: str) -> None:
-        """限速器要睡长觉（风控冷却 / 配额窗口满了）时别让界面继续报「下载中」。
+        """限速器要睡长觉时别让界面继续报「下载中」。
 
+        cooling = 风控冷却（有 cooldown_left_sec），quota = 小时配额窗口满了
+        （等最早那笔滑出去，有 quota_wait_sec）。两者剩余时间来源不同，不能
+        合并成一个阶段——否则配额等待会被显示成「冷却中 · 还有 0 分钟」。
         进入等待前清掉 track_title：下一集其实一个字节都还没发。
         """
         with self._lock:
             cur = self._current
-            if phase == "cooling":
-                if cur.get("phase") != "cooling" or cur.get("track_title"):
-                    cur["phase"] = "cooling"
+            if phase in ("cooling", "quota"):
+                if cur.get("phase") != phase or cur.get("track_title"):
+                    cur["phase"] = phase
                     cur["track_title"] = ""
             elif phase == "downloading":
                 if cur.get("phase") != "downloading":

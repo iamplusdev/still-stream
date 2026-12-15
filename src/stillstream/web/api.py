@@ -325,11 +325,16 @@ class Api:
         cur = st.get("current") or {}
         quota = st.get("quota") or {}
         budget = st.get("budget") or {}
-        # 时间类数字（熔断倒计时、「本小时」滑动窗口）不会写库也不写日志：
-        # 只要窗口里有时间戳或闸门还落着，就把 30 秒一格的时钟放进取指纹，
-        # 倒计时与配额归零最多晚半分钟自己刷新。空闲且没有这些数字时不带
-        # 时间，保持「没变就是没变」。
-        time_driven = bool(quota.get("tripped") or quota.get("window_used"))
+        # 时间类数字（熔断 / 冷却倒计时、配额等待、「本小时」滑动窗口）不会
+        # 写库也不写日志：只要窗口里有时间戳或闸门还落着，就把 30 秒一格
+        # 的时钟放进取指纹，倒计时与配额归零最多晚半分钟自己刷新。空闲且
+        # 没有这些数字时不带时间，保持「没变就是没变」。
+        # 冷却最长 75 分钟、窗口只有 60 分钟：窗口滑空后 cooldown_left_sec
+        # 还在走，必须单列出来，不然冷却最后 15 分钟倒计时会冻住。
+        time_driven = bool(quota.get("tripped") or quota.get("in_cooldown")
+                           or quota.get("cooldown_left_sec")
+                           or quota.get("quota_wait_sec")
+                           or quota.get("window_used"))
         stamp = (
             self.worker.log_seq,
             bool(st.get("running")), bool(st.get("paused")),
@@ -527,7 +532,13 @@ class Api:
                 store.requeue(album_id, reset_tries=True)
             if job["state"] in ("paused", "failed"):
                 store.set_job_state(album_id, "pending", note="")
-            busy = self.worker.running and not self.worker.paused
+            # 熔断时自动模式的线程虽然活着，但只是在等闸门——不算「正忙」，
+            # 点单任务「开始」应该直接清闸门并跑这一张，而不是把卡片挪到队首
+            # 然后回到「当前这张下完后开始它」。
+            tripped = (self.worker.running and not self.worker.paused
+                       and self.worker.tripped)
+            busy = (self.worker.running and not self.worker.paused
+                    and not tripped)
             if busy and self.worker.current_album() != album_id:
                 store.move_job_front(album_id)
                 return 200, {"ok": True, "album_id": album_id,

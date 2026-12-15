@@ -16,7 +16,7 @@ export function renderState(s) {
   const q = s.queue || {};
   const quota = w.quota || {};
   const cur = w.current || {};
-  // phase 由后端给：downloading / cooling（等风控冷却或小时配额）/
+  // phase 由后端给：downloading / cooling（风控冷却）/ quota（小时配额满）/
   // tripped（熔断闸门落着）。只看 track_title 的话，冷却期间那 60~75 分钟
   // 界面一直挂着绿色「下载中」，实际一个请求都没发。
   const phase = cur.phase || "downloading";
@@ -39,8 +39,8 @@ export function renderState(s) {
     $("#btnAllStart").disabled = false;
     $("#btnAllPause").disabled = true;
     $("#btnAllStop").disabled = false;
-  } else if (phase === "cooling") {
-    setStatus("cooling", "冷却中");
+  } else if (phase === "cooling" || phase === "quota") {
+    setStatus("cooling", phase === "quota" ? "配额等待" : "冷却中");
     $("#btnAllStart").disabled = true;
     $("#btnAllPause").disabled = false;
     $("#btnAllStop").disabled = false;
@@ -106,7 +106,7 @@ export function renderState(s) {
 
   // 顶栏的迷你播报：原来那张「正在下载」大卡占掉半屏，信息量其实就这一行
   const tick = $("#ticker");
-  const waitingPhase = tripped || phase === "cooling";
+  const waitingPhase = tripped || phase === "cooling" || phase === "quota";
   if (w.running && (cur.track_title || waitingPhase)) {
     const c = cur;
     const kicker = $("#nowKicker");
@@ -120,6 +120,13 @@ export function renderState(s) {
       if (kicker) kicker.textContent = "冷却中";
       titleText = c.album_title || c.album_id || "等待冷却";
       meta = `冷却中 · 还有 ${fmtHours((quota.cooldown_left_sec || 0) / 3600)}`;
+    } else if (phase === "quota") {
+      if (kicker) kicker.textContent = "配额等待";
+      titleText = c.album_title || c.album_id || "等待配额";
+      const wait = quota.quota_wait_sec || 0;
+      meta = wait > 0
+        ? `本小时配额已用完 · 约 ${fmtHours(wait / 3600)}后继续`
+        : "本小时配额已用完 · 等待释放";
     } else if (kicker) {
       kicker.textContent = "正在下载";
     }
@@ -164,6 +171,9 @@ function paintNowCover(url) {
   // 喜马拉雅图床会看 Referer，带本站地址过去会被判盗链、静默 403
   img.referrerPolicy = "no-referrer";
   img.onerror = () => {
+    // 旧封面被新封面替换后，它的 error 事件可能才迟到：这时 box 里已经
+    // 是下一张图了，直接清空会把好图擦成兜底图标。
+    if (img.parentNode !== box) return;
     store.nowCoverFailed.add(url);
     if (store.nowCover === url) store.nowCover = "";
     box.textContent = "";

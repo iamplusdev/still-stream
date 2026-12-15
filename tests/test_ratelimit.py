@@ -169,3 +169,29 @@ def test_window_used_counts_only_this_hour():
     stats = limiter.stats()
     assert stats["window_used"] == 0
     assert stats["served"] == 3
+
+
+def test_phase_callback_reports_quota_wait_separately():
+    """小时配额满和风控冷却是两件事：一个看 quota_wait_sec，一个看 cooldown_left_sec。"""
+    limiter, _ft = make(per_hour=2, gap=(0.0, 0.0))
+    seen = []
+    limiter.on_phase = seen.append
+    limiter.acquire()
+    limiter.acquire()
+    assert seen == ["downloading", "downloading"]
+    st = limiter.stats()
+    assert st["window_used"] == 2
+    assert st["quota_wait_sec"] > 0              # 窗口满着，最早那笔还要多久滑出
+    limiter.acquire()
+    assert "quota" in seen and seen[-1] == "downloading"
+    assert limiter.stats()["quota_wait_sec"] == 0.0
+
+
+def test_phase_callback_reports_risk_cooldown():
+    limiter, _ft = make(per_hour=100, gap=(0.0, 0.0), cooldown_min=(10.0, 10.0))
+    seen = []
+    limiter.on_phase = seen.append
+    limiter.penalize("risk")
+    assert limiter.stats()["cooldown_left_sec"] > 0
+    limiter.acquire()
+    assert seen == ["cooling", "downloading"]

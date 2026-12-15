@@ -101,8 +101,10 @@ class RateLimiter:
                 self._stamps.popleft()
             if len(self._stamps) < self.per_hour:
                 break
-            # 睡到最早那笔请求滑出窗口，再多给 1s 抖动避免整点齐发
-            self._emit_phase("cooling")
+            # 睡到最早那笔请求滑出窗口，再多给 1s 抖动避免整点齐发。
+            # 和风控冷却分开报：配额等待没有 cooldown_left_sec，界面上要是
+            # 也写「冷却中 · 还有 0 分钟」，等于换了个姿势骗人。
+            self._emit_phase("quota")
             need = WINDOW - (now - self._stamps[0]) + 1.0
             slept += self._nap(max(need, 1.0))
 
@@ -219,11 +221,17 @@ class RateLimiter:
         # 这里不裁剪 `_stamps`：只在 acquire() 里 pop 是刻意的（省一次遍历），
         # 统计时按时间过滤即可，反正长度不超过 per_hour。
         now = self._clock()
-        used = sum(1 for t in self._stamps if now - t < WINDOW)
+        in_window = [t for t in self._stamps if now - t < WINDOW]
+        used = len(in_window)
+        # 小时配额满时，窗口里最早那笔滑出去还要多久。前端拿它显示
+        # 「配额等待 · 约 X 后继续」；没满就是 0。
+        quota_wait = (max(0.0, WINDOW - (now - in_window[0]))
+                      if used >= self.per_hour and in_window else 0.0)
         return {
             "served": self.served,
             "window_used": used,
             "window_sec": int(WINDOW),
+            "quota_wait_sec": round(quota_wait, 1),
             "waited_sec": round(self.waited, 1),
             "per_hour": self.per_hour,
             "gap": self.gap,

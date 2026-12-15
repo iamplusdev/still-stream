@@ -1572,6 +1572,12 @@ def test_start_while_paused_only_runs_the_named_album(tmp_path):
     assert worker._run_limit == 5
     assert worker._autopilot is False
     assert worker._budget.limit == 5
+    # 暂停写进库的是 paused；恢复必须改回 running，否则容器重启后会被
+    # autostart_if_needed 当成「用户主动暂停」而不再自动开跑。
+    assert worker.run_state() == "running"
+    # 暂停写进库的是 paused；恢复必须改回 running，否则容器重启后会被
+    # autostart_if_needed 当成「用户主动暂停」而不再自动开跑。
+    assert worker.run_state() == "running"
 
 
 def test_forbidden_tracks_excluded_from_progress(tmp_path):
@@ -1610,3 +1616,117 @@ def test_worker_log_buffer_matches_page_limit(tmp_path):
     lines, _last = worker.logs_since(0)
     assert len(lines) == 800
     assert lines[0]["text"] == "line 5"
+
+
+def test_resume_from_pause_resets_stale_budget_and_limit(tmp_path):
+    """暂停时残留的已用尽预算，不能把恢复后的新一轮直接拦下。"""
+    from stillstream.runner import TrackBudget
+
+    cfg = _config(tmp_path)
+    worker = Worker(config_path=cfg, default_autopilot=True)
+
+    class Alive:
+        def is_alive(self):
+            return True
+
+    worker._thread = Alive()
+    worker._paused = True
+    worker._run_limit = 10
+    worker._budget = TrackBudget(10)
+    worker._budget.consume(10)                 # 上一轮刚好用完
+    worker._prepare_queue = lambda resume_others=True: (0, 0, 0, 0)
+
+    ok, _msg = worker.start(None, None, reset_risk=True)
+    assert ok
+    assert worker.run_state() == "running"
+    assert worker._run_limit is None
+    assert worker._budget.limit is None and worker._budget.used == 0
+    assert worker._budget.exhausted is False
+
+
+def test_start_while_tripped_auto_thread_clears_gate(tmp_path):
+    """熔断时自动模式的线程还活着，点「开始」必须真的清闸门，而不是回「已经在跑了」。"""
+    cfg = _config(tmp_path)
+    worker = Worker(config_path=cfg, default_autopilot=True)
+
+    class Alive:
+        def is_alive(self):
+            return True
+
+    worker._thread = Alive()
+    worker._paused = False
+    limiter = RateLimiter(per_hour=100, gap=(0.0, 0.0))
+    limiter.trip()
+    worker._limiter = limiter
+
+    ok, _msg = worker.start(None, None, reset_risk=False)
+    assert not ok and limiter.tripped
+
+    ok, msg = worker.start(None, None, reset_risk=True)
+    assert ok and "风控" in msg
+    assert limiter.tripped is False
+    assert worker._wake.is_set()
+    assert worker.run_state() == "running"
+
+
+def test_quota_wait_phase_clears_track_title(tmp_path):
+    """配额等待不是「冷却中 · 还有 0 分钟」：阶段要独立，且不能挂着下一集标题。"""
+    worker = Worker(config_path=_config(tmp_path), default_autopilot=False)
+    worker._current.update({"track_title": "第 8 集", "phase": "downloading"})
+    worker._on_limiter_phase("quota")
+    cur = worker.status()["current"]
+    assert cur["phase"] == "quota"
+    assert cur["track_title"] == ""
+
+
+def test_rev_ticks_during_cooldown_when_window_is_empty(tmp_path, monkeypatch):
+    """冷却最长 75 分钟、窗口只有 60 分钟：窗口滑空后倒计时不能冻住。"""
+    from stillstream.config import load_config
+    from stillstream.web import api as api_mod
+    from stillstream.web.api import Api
+    from stillstream.web.worker import Worker
+
+    cfg = _config(tmp_path)
+    made = load_config(cfg)
+    api = Api(Worker(config_path=cfg, default_autopilot=False), config_path=cfg)
+    st = {
+        "running": True, "paused": False, "current": {}, "budget": None,
+        "quota": {"in_cooldown": True, "cooldown_left_sec": 1800.0,
+                  "window_used": 0, "served": 1, "tripped": False},
+    }
+    seen = iter((1000.0, 1040.0))
+    monkeypatch.setattr(api_mod.time, "time", lambda: next(seen))
+    first = api._rev(made, [], st)
+    second = api._rev(made, [], st)
+    assert second != first
+
+
+def test_start_single_job_while_tripped_is_not_treated_as_busy(server, monkeypatch):
+    """熔断等待不算正忙：点卡片「开始」要走启动并清闸门，不是挪队首后干等。"""
+    client, tmp_path, _cfg, api = server
+    store = Store(tmp_path / "data" / "tasks.db")
+    store.add_job("2002", title="沙丘")
+    store.close()
+
+    class Alive:
+        def is_alive(self):
+            return True
+
+    limiter = RateLimiter(per_hour=100, gap=(0.0, 0.0))
+    limiter.trip()
+    monkeypatch.setattr(api.worker, "_thread", Alive())
+    monkeypatch.setattr(api.worker, "_paused", False)
+    monkeypatch.setattr(api.worker, "_album_id", "1001")
+    monkeypatch.setattr(api.worker, "_limiter", limiter)
+    record: dict = {}
+    monkeypatch.setattr(api.worker, "start", _fake_start(record))
+
+    status, body = client.request("POST", "/api/jobs/2002/start")
+    assert status == 200, body
+    assert record["album_id"] == "2002"
+    assert record["reset_risk"] is True
+    assert body["message"] == "已开始"
+
+    store = Store(tmp_path / "data" / "tasks.db")
+    assert [j["album_id"] for j in store.jobs()][0] == "1001"  # 没被挪队首
+    store.close()
