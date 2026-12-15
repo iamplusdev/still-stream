@@ -73,7 +73,10 @@ def render_state(cfg, rows: list[dict], *,
                       - (r["forbidden_count"] or 0))
                   for r in rows if r["state"] != "done")
     done = sum(r["done_count"] or 0 for r in rows)
-    total = sum(r["track_count"] or 0 for r in rows)
+    # 总进度分母同样扣掉会员专享（永远下不动的那些集）：否则 100 集里
+    # 3 集是会员专享，总环最高只能走到 97%，任务卡却写着 100%。
+    total = sum(max(0, (r["track_count"] or 0) - (r["forbidden_count"] or 0))
+                for r in rows)
     jobs_done = sum(1 for r in rows if r["state"] == "done")
     rate = eff_rate(cfg)
     return {
@@ -105,8 +108,10 @@ def render_jobs(cfg, rows: list[dict], *, running: bool) -> list[dict]:
     for r in rows:
         total = r["track_count"] or 0
         done = r["done_count"] or 0
-        # left 与首页「待下载」同口径：扣掉会员专享、下不动的那些集
-        left = max(0, total - done - (r["forbidden_count"] or 0))
+        # left / percent 与首页「待下载」同口径：扣掉会员专享、下不动的那些集
+        forbidden = r["forbidden_count"] or 0
+        denom = max(0, total - forbidden)
+        left = max(0, denom - done)
         # 库里写着「下载中」、线程其实没在跑（进程被杀 / 容器重启过），
         # 这张卡就是假的：顶栏明明「空闲」，卡片却说在下载。别改状态，
         # 只换标签——点「继续」还能把它接回来，改状态反而会让自愈逻辑
@@ -134,8 +139,9 @@ def render_jobs(cfg, rows: list[dict], *, running: bool) -> list[dict]:
             # 老库/老测试构造的行可能没这一列，按 0 处理。
             "failed_count": r.get("failed_count") or 0,
             "left": left,
-            "percent": round(done * 100 / total, 1) if total else 0,
-            "eta_hours": round(left / rate, 1) if total else None,
+            "percent": (round(done * 100 / denom, 1) if denom
+                        else (100 if total else 0)),
+            "eta_hours": round(left / rate, 1) if denom else None,
             "finished_at": r.get("finished_at"),
             "note": r["note"] or "",
             "order_no": r["order_no"],

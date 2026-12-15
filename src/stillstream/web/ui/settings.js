@@ -180,7 +180,9 @@ async function saveSettings() {
     $("#f-token").value = "";
     setDirty(false);
     await loadSettings();
-    reload();
+    // 改了每小时上限 / 曲间间隔，首页的 ETA 与集速要立刻重算；不能靠
+    // 默认的 rev 条件请求，刚保存时指纹可能还没来得及反映新配置。
+    reload({ force: true });
   } catch (e) {
     toast(e.message, "err");
   } finally {
@@ -255,6 +257,17 @@ export function initSettings({ refresh }) {
     $("#notifyTestHint").textContent = "已填入示例，记得把 secret 换成自己的";
   };
   $("#btnNotifyTest").onclick = testNotify;
+  // 口令框默认是 password：局域网里有人站在旁边时，口令不该明文摊在屏幕上
+  const token = $("#f-token");
+  const eye = $("#btnTokenEye");
+  if (token && eye) {
+    eye.onclick = () => {
+      const show = token.type === "password";
+      token.type = show ? "text" : "password";
+      eye.setAttribute("aria-label", show ? "隐藏口令" : "显示口令");
+      eye.title = show ? "隐藏口令" : "显示口令";
+    };
+  }
 
   /* 设置页任何一次输入都算「改为保存」；保存成功后清掉。
      不监听 change：勾选框、下拉也要算。 */

@@ -21,12 +21,19 @@ export async function refresh({ force = false } = {}) {
     renderJobs(r.jobs || []);
     if (r.logs && r.logs.lines && r.logs.lines.length) appendLogs(r.logs.lines);
   } catch (e) {
-    if (e.message !== "unauthorized") setStatus("", "连接断开");
+    if (e.message === "unauthorized") {
+      // 口令不对再轮询也是 401：停掉轮询，把常驻状态改成「需要访问口令」，
+      // 等用户带 ?token= 重新打开页面。
+      stopPolling();
+      setStatus("risk", "需要访问口令");
+      return;
+    }
+    setStatus("", "连接断开");
   }
 }
 
 export function startPolling() {
-  if (store.timer) return;
+  if (store.timer || store.authBlocked) return;
   store.timer = setInterval(() => refresh(), 2000);
 }
 

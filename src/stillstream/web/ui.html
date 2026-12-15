@@ -190,7 +190,7 @@
           </svg>
         </div>
         <div class="now-body">
-          <div class="now-kicker">正在下载</div>
+          <div class="now-kicker" id="nowKicker">正在下载</div>
           <div class="ticker-title" id="tickerTitle"></div>
           <div class="ticker-meta" id="tickerMeta"></div>
           <div class="ticker-bar"><i id="tickerBar"></i></div>
@@ -569,7 +569,19 @@
                   </div>
                   <div class="field full">
                     <label>访问口令<span>留空则不校验</span></label>
-                    <input type="text" id="f-token" placeholder="局域网暴露时强烈建议设置">
+                    <div class="secret">
+                      <input type="password" id="f-token" autocomplete="new-password"
+                             placeholder="局域网暴露时强烈建议设置">
+                      <button type="button" class="btn icon ghost secret-eye" id="btnTokenEye"
+                              aria-label="显示口令" title="显示口令">
+                        <svg viewBox="0 0 20 20" width="16" height="16" fill="none"
+                             stroke="currentColor" stroke-width="1.6" stroke-linecap="round"
+                             stroke-linejoin="round" aria-hidden="true">
+                          <path d="M2.2 10s2.9-5 7.8-5 7.8 5 7.8 5-2.9 5-7.8 5-7.8-5-7.8-5Z"/>
+                          <circle cx="10" cy="10" r="2.3"/>
+                        </svg>
+                      </button>
+                    </div>
                     <span class="hint" id="tokenState"></span>
                   </div>
                   <div class="field">

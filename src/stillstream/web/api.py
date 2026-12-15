@@ -138,6 +138,19 @@ def _db_stamp(path: Path) -> int:
     return out
 
 
+def _config_stamp(path: str | Path) -> int:
+    """配置文件指纹：改了每小时上限 / 音质后，rev 必须变一次。
+
+    原先 rev 只看库与日志，设置页保存后 `reload()` 拿到 `unchanged: true`，
+    首页的 ETA、集速、本小时上限整段不刷新，直到下一次下载动作才更新。
+    """
+    try:
+        st = Path(path).stat()
+    except OSError:
+        return 0
+    return hash((int(st.st_mtime_ns), int(st.st_size))) & 0x7FFFFFFF
+
+
 class Api:
     # 识别结果的复用时间：识别完想一会儿再点「加入队列」是常态，
     # 五分钟足够，过期就重新查，免得拿隔夜的集数。
@@ -278,7 +291,10 @@ class Api:
         重建 DOM 的那些开销，也避免每两秒把任务列表整块重画导致的闪烁。
         """
         cfg, rows = self._snapshot()
-        rev = self._rev(cfg, rows)
+        # 只取一次线程状态：rev 与 payload 必须基于同一份快照，否则两次读取
+        # 之间线程状态变化时，前端可能拿到「rev 是新的、内容是旧的」。
+        st = self.worker.status()
+        rev = self._rev(cfg, rows, st)
         try:
             client_rev = int(query.get("rev", "-1") or -1)
         except ValueError:
@@ -286,7 +302,6 @@ class Api:
         if client_rev == rev:
             return 200, {"rev": rev, "unchanged": True}
 
-        st = self.worker.status()
         payload = {
             "rev": rev,
             "state": render_state(cfg, rows, worker_status=st,
@@ -304,19 +319,27 @@ class Api:
             payload["logs"] = {"lines": lines, "last": last}
         return 200, payload
 
-    def _rev(self, cfg, rows: list[dict]) -> int:
-        st = self.worker.status()
+    def _rev(self, cfg, rows: list[dict], st: dict | None = None) -> int:
+        if st is None:
+            st = self.worker.status()
         cur = st.get("current") or {}
         quota = st.get("quota") or {}
         budget = st.get("budget") or {}
+        # 时间类数字（熔断倒计时、「本小时」滑动窗口）不会写库也不写日志：
+        # 只要窗口里有时间戳或闸门还落着，就把 30 秒一格的时钟放进取指纹，
+        # 倒计时与配额归零最多晚半分钟自己刷新。空闲且没有这些数字时不带
+        # 时间，保持「没变就是没变」。
+        time_driven = bool(quota.get("tripped") or quota.get("window_used"))
         stamp = (
             self.worker.log_seq,
             bool(st.get("running")), bool(st.get("paused")),
             cur.get("album_id") or "", cur.get("index"), cur.get("pos"),
-            cur.get("track_title") or "",
+            cur.get("track_title") or "", cur.get("phase") or "",
             quota.get("served"), budget.get("used"),
             len(rows),
             _db_stamp(Path(cfg.data_dir) / "tasks.db"),
+            _config_stamp(self.config_path),
+            int(time.time() // 30) if time_driven else 0,
         )
         # 同一进程里两侧算的是同一个值，但**不能**用内置 hash()：stamp 里有
         # 字符串，CPython 的 str 哈希带 PYTHONHASHSEED 随机化，进程一重启
@@ -511,8 +534,10 @@ class Api:
                              "message": "当前这张下完后开始它"}
         finally:
             store.close()
-        ok, message = self.worker.start(album_id, None, reset_risk=True,
-                                        resume_others=False)
+        # 单任务「开始」只跑这一张：autopilot 必须显式关掉，不然在
+        # auto_start=true 的机器上，这本下完线程会继续把整个队列跑完。
+        ok, message = self.worker.start(album_id, None, autopilot=False,
+                                        reset_risk=True, resume_others=False)
         return (200 if ok else 409), {"ok": ok, "album_id": album_id,
                                       "message": message}
 

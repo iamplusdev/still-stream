@@ -25,6 +25,10 @@ export const store = {
   // 正在拖的那张任务卡。轮询回来时看到它非空就跳过重排——否则拖到一半
   // 的卡片会被服务端的新顺序抽走，手一松就落到别处。
   dragging: null,
+  // 401 后停轮询，只提示一次；否则每 2 秒弹一条 4 秒才消失的错误 toast。
+  authBlocked: false,
+  nowCover: "",
+  nowCoverFailed: new Set(),
 };
 
 /* token：URL 带一次就存起来并清掉地址栏，避免分享链接时泄露 */
@@ -54,9 +58,15 @@ export async function api(path, { method = "GET", body = null } = {}) {
   let data = null;
   try { data = await res.json(); } catch (_) { /* 空响应 */ }
   if (res.status === 401) {
-    toast("需要访问口令：请在地址后加 ?token=你的口令", "err");
-    throw new Error("unauthorized");
+    if (!store.authBlocked) {
+      store.authBlocked = true;
+      toast("需要访问口令：请在地址后加 ?token=你的口令", "err");
+    }
+    const err = new Error("unauthorized");
+    err.status = 401;
+    throw err;
   }
+  store.authBlocked = false;
   if (!res.ok && data && data.error) throw new Error(data.error);
   if (!res.ok && !data) throw new Error("HTTP " + res.status);
   return data || {};
@@ -101,15 +111,44 @@ export function mountModal(mask, modal, label) {
   modal.setAttribute("role", "dialog");
   modal.setAttribute("aria-modal", "true");
   modal.setAttribute("aria-label", label);
+  const opener = document.activeElement;
   $("#modalRoot").appendChild(mask);
   const first = modal.querySelector("button");
   if (first) first.focus();
+  // 弹窗无论怎么关（按钮 / 点遮罩 / Esc / 被二层替换），焦点都要还给打开它
+  // 的那个元素；否则键盘用户关掉确认框后会掉回 body 顶部。
+  const obs = new MutationObserver(() => {
+    if (mask.isConnected) return;
+    obs.disconnect();
+    if (opener && opener !== document.body && document.contains(opener)
+        && typeof opener.focus === "function") {
+      opener.focus();
+    }
+  });
+  obs.observe($("#modalRoot"), { childList: true });
 }
 
 document.addEventListener("keydown", (ev) => {
-  if (ev.key !== "Escape") return;
   const masks = document.querySelectorAll(".mask");
-  if (masks.length) masks[masks.length - 1].remove();   // 只关最上面那层
+  if (!masks.length) return;
+  const top = masks[masks.length - 1];
+  if (ev.key === "Escape") {
+    top.remove();                                  // 只关最上面那层
+    return;
+  }
+  if (ev.key !== "Tab") return;                    // 焦点圈在弹窗里，别跑到背景
+  const items = [...top.querySelectorAll(
+    'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])')]
+    .filter((n) => !n.disabled && !n.hidden && n.offsetParent !== null);
+  if (!items.length) return;
+  const first = items[0], last = items[items.length - 1];
+  const inside = top.contains(document.activeElement);
+  if (!inside) { ev.preventDefault(); first.focus(); return; }
+  if (ev.shiftKey && document.activeElement === first) {
+    ev.preventDefault(); last.focus();
+  } else if (!ev.shiftKey && document.activeElement === last) {
+    ev.preventDefault(); first.focus();
+  }
 });
 
 /* 布局换成「侧栏 + 单一滚动容器」之后，不再需要把顶栏高度写进 CSS 变量：

@@ -74,6 +74,9 @@ class RateLimiter:
         self._risk_streak = 0
         self.served = 0          # 已放行的请求数
         self.waited = 0.0        # 累计等待秒数
+        # 进入/离开「冷却 / 配额等待」时的通知（Web 用来把状态条从「下载中」
+        # 改成「冷却中」，而不是让界面停在某一集上一直骗人）。
+        self.on_phase = None
 
     # ---- 主路径 ----
     def acquire(self) -> float:
@@ -83,6 +86,7 @@ class RateLimiter:
         # 1) 风控冷却期：整批停住，不要「慢慢试」
         now = self._clock()
         if now < self._cooldown_until:
+            self._emit_phase("cooling")
             slept += self._nap(self._cooldown_until - now)
 
         # 2) 曲间抖动：固定间隔的流量特征太明显
@@ -98,12 +102,14 @@ class RateLimiter:
             if len(self._stamps) < self.per_hour:
                 break
             # 睡到最早那笔请求滑出窗口，再多给 1s 抖动避免整点齐发
+            self._emit_phase("cooling")
             need = WINDOW - (now - self._stamps[0]) + 1.0
             slept += self._nap(max(need, 1.0))
 
         self._stamps.append(self._clock())
         self.served += 1
         self.waited += slept
+        self._emit_phase("downloading")
 
         # 单次等待超过 5 分钟视为跨窗口，值得打一行日志让用户知道在等什么
         return slept
@@ -229,6 +235,15 @@ class RateLimiter:
             "trip_left_sec": round(self.trip_left, 1),
             "trip_count": self._trip_count,
         }
+
+    def _emit_phase(self, phase: str) -> None:
+        cb = self.on_phase
+        if cb is None:
+            return
+        try:
+            cb(phase)
+        except Exception:       # noqa: BLE001 - 界面提示失败不该打断下载
+            pass
 
     def _nap(self, seconds: float) -> float:
         if seconds <= 0:

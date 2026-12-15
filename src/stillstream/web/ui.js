@@ -52,11 +52,26 @@ function activateTab(hash) {
   if (name === "logs") refresh({ force: true });
 }
 
-document.querySelectorAll(".tab").forEach((tab) => {
-  tab.onclick = () => {
-    history.replaceState(null, "", "#" + tab.dataset.tab);
-    activateTab(tab.dataset.tab);
-  };
+const tabList = [...document.querySelectorAll(".tab")];
+const selectTab = (tab) => {
+  history.replaceState(null, "", "#" + tab.dataset.tab);
+  activateTab(tab.dataset.tab);
+};
+tabList.forEach((tab) => {
+  tab.onclick = () => selectTab(tab);
+  // role=tablist 的标准键盘操作：左右方向键切页，Home / End 跳首尾
+  tab.addEventListener("keydown", (ev) => {
+    const i = tabList.indexOf(tab);
+    let to = -1;
+    if (ev.key === "ArrowRight" || ev.key === "ArrowDown") to = (i + 1) % tabList.length;
+    else if (ev.key === "ArrowLeft" || ev.key === "ArrowUp") to = (i - 1 + tabList.length) % tabList.length;
+    else if (ev.key === "Home") to = 0;
+    else if (ev.key === "End") to = tabList.length - 1;
+    if (to < 0) return;
+    ev.preventDefault();
+    tabList[to].focus();
+    selectTab(tabList[to]);
+  });
 });
 
 /* ---------------- 启动 ---------------- */

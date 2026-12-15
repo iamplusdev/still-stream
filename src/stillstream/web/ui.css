@@ -193,6 +193,8 @@ code, kbd { font-family: var(--mono); }
 .status.paused .dot { background: var(--warn); }
 .status.risk { background: var(--danger-weak); color: var(--danger); }
 .status.risk .dot { background: var(--danger); }
+.status.cooling { background: var(--warn-weak); color: var(--warn); }
+.status.cooling .dot { background: var(--warn); animation: pulse 2.4s infinite; }
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
 
 /* ---------- 页头 ---------- */
@@ -542,6 +544,21 @@ code, kbd { font-family: var(--mono); }
 .bar.warn > i { background: var(--warn); }
 
 .job-side { display: flex; align-items: center; gap: 6px; }
+/* 卡片溢出菜单：触屏没有拖拽手柄，靠它做上移 / 下移 / 置底 */
+.job-more { position: relative; display: inline-flex; }
+.job-menu {
+  position: absolute; right: 0; top: calc(100% + 4px); z-index: 15;
+  display: flex; flex-direction: column; min-width: 92px; padding: 4px;
+  border-radius: 10px; background: var(--bg-elev);
+  border: 1px solid var(--border);
+  box-shadow: 0 10px 28px -12px rgba(0, 0, 0, .35);
+}
+.job-menu[hidden] { display: none; }
+.job-menu button {
+  border: 0; background: transparent; color: var(--text); cursor: pointer;
+  text-align: left; padding: 7px 10px; border-radius: 7px; font-size: 12.5px;
+}
+.job-menu button:hover { background: var(--bg-sub); }
 
 /* 状态标签 */
 .chip {
@@ -657,6 +674,13 @@ code, kbd { font-family: var(--mono); }
   background: var(--bg-elev);
 }
 .field input:disabled { color: var(--text-3); background: var(--bg-sub); }
+/* 口令框 + 小眼睛：默认 password，点一下切换明文 */
+.secret { position: relative; display: flex; align-items: center; }
+.secret input { padding-right: 44px; }
+.secret-eye {
+  position: absolute; right: 4px; top: 50%; transform: translateY(-50%);
+  width: 32px !important; height: 32px !important; border: 0 !important;
+}
 .field textarea {
   height: 100px; padding: 10px 12px; resize: vertical;
   font-family: var(--mono); font-size: 12.5px;
@@ -771,8 +795,10 @@ code, kbd { font-family: var(--mono); }
   display: flex; flex-direction: column; gap: 8px; z-index: 60; align-items: center;
 }
 .toast {
-  background: #0f172a; color: #fff; padding: 10px 16px; border-radius: 12px;
-  font-size: 13px; box-shadow: 0 10px 34px rgba(0, 0, 0, .28);
+  /* 反色而不是写死深蓝：深色模式下 #0f172a 和 --bg 几乎同色，只靠阴影分层 */
+  background: var(--text); color: var(--bg); padding: 10px 16px; border-radius: 12px;
+  font-size: 13px; border: 1px solid transparent;
+  box-shadow: 0 10px 34px rgba(0, 0, 0, .28);
   animation: rise .18s ease; max-width: 88vw;
 }
 .toast.err { background: var(--danger); }
@@ -943,7 +969,8 @@ code, kbd { font-family: var(--mono); }
   .stat b { font-size: 19px; }
   .stat-icon { width: 32px; height: 32px; border-radius: 10px; }
   .section-head { gap: 8px; }
-  .section-head .inline-num { display: none; }
+  /* 「本次最多 N 集」是核心节制开关，窄屏不能整条消失：换到下一行占满 */
+  .section-head .inline-num { display: flex; order: 9; flex: 1 1 100%; }
   .job {
     grid-template-columns: 46px minmax(0, 1fr);
     padding: 12px; gap: 10px;

@@ -327,7 +327,9 @@ def run_album(cfg, album_id: str, *,
                          revisit=_revisit, notify=notify, log=log):
             retry = _revisit_album()
             report.done += retry.done
+            report.skipped += retry.skipped
             report.failed += retry.failed
+            report.forbidden += retry.forbidden
             report.planned += retry.planned
             report.stopped = retry.stopped
             report.failures.extend(retry.failures)

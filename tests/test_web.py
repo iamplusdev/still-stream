@@ -1042,7 +1042,7 @@ def _fake_start(record):
     def start(album_id=None, limit=None, *, autopilot=None,
               reset_risk=False, resume_others=True):
         record.update(album_id=album_id, reset_risk=reset_risk,
-                      resume_others=resume_others)
+                      resume_others=resume_others, autopilot=autopilot)
         return True, "已开始"
     return start
 
@@ -1062,6 +1062,8 @@ def test_start_single_job_only_resumes_that_one(server, monkeypatch):
     assert record["resume_others"] is False
     # 手动点开始才清风控闸门；自动调度不能清
     assert record["reset_risk"] is True
+    # 单任务开始不能把整个队列交给自动调度（auto_start=true 的机器会一路跑完）
+    assert record["autopilot"] is False
 
     store = Store(tmp_path / "data" / "tasks.db")
     assert store.job("1001")["state"] == "pending"
@@ -1530,3 +1532,81 @@ def test_restart_hint_only_when_endpoint_really_changed(tmp_path):
     _, body = api.save_settings({"web": {**same, "port": 8899}})
     assert body["restart_needed"] is True
     assert "重启" in body["message"]
+
+
+def test_board_rev_changes_after_settings_save(server):
+    """设置保存后 rev 必须变：否则首页 ETA / 集速 / 本小时上限整段不刷新。"""
+    client, _tmp, _cfg, _api = server
+    _, first = client.request("GET", "/api/board")
+    status, body = client.request("PUT", "/api/settings",
+                                  {"rate": {"per_hour": 120}})
+    assert status == 200 and body["ok"] is True
+    _, second = client.request("GET", f"/api/board?rev={first['rev']}")
+    assert second.get("unchanged") is not True
+    assert second["state"]["queue"]["rate"] == 120.0
+
+
+def test_start_while_paused_only_runs_the_named_album(tmp_path):
+    """暂停中点单任务「开始」：只跑这一张，不能顺手把整条队列放出来。"""
+    cfg = _config(tmp_path)
+    worker = Worker(config_path=cfg, default_autopilot=True)
+
+    class Alive:
+        def is_alive(self):
+            return True
+
+    worker._thread = Alive()
+    worker._paused = True
+    worker._autopilot = True
+    calls = []
+    worker._prepare_queue = lambda resume_others=True: (
+        calls.append(resume_others) or (0, 0, 0, 0))
+
+    ok, _msg = worker.start("1001", 5, autopilot=False, resume_others=False)
+    assert ok
+    assert calls == [False]
+    assert worker._paused is False
+    assert worker._mode == "single"
+    assert worker._album_id == "1001"
+    assert worker._run_album == "1001"
+    assert worker._run_limit == 5
+    assert worker._autopilot is False
+    assert worker._budget.limit == 5
+
+
+def test_forbidden_tracks_excluded_from_progress(tmp_path):
+    """会员专享集不该拉低进度：100 集里 3 集无权限，进度分母是 97。"""
+    from stillstream.config import load_config
+    from stillstream.store import Store
+    from stillstream.web.view import render_jobs, render_state
+
+    cfg = _config(tmp_path)
+    made = load_config(cfg)
+    store = Store(tmp_path / "data" / "tasks.db")
+    store.add_job("1001", title="三体", total=10)
+    store.sync_tracks("1001", [AlbumTrack(f"t{i}", f"第{i}集", i)
+                               for i in range(1, 11)])
+    for i in range(1, 8):
+        store.mark(f"t{i}", "done", path=f"/x/{i}.m4a")
+    for i in range(8, 11):
+        store.mark(f"t{i}", "forbidden", note="会员专享")
+    rows = store.jobs()
+    store.close()
+
+    job = render_jobs(made, rows, running=False)[0]
+    assert job["forbidden_count"] == 3
+    assert job["left"] == 0
+    assert job["percent"] == 100.0
+    state = render_state(made, rows, worker_status={})
+    assert state["queue"]["total"] == 7
+    assert state["queue"]["done"] == 7
+
+
+def test_worker_log_buffer_matches_page_limit(tmp_path):
+    """页面写「最多留 800 行」，服务端缓冲也得是 800。"""
+    worker = Worker(config_path=_config(tmp_path), default_autopilot=False)
+    for i in range(805):
+        worker.log(f"line {i}")
+    lines, _last = worker.logs_since(0)
+    assert len(lines) == 800
+    assert lines[0]["text"] == "line 5"

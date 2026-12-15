@@ -15,9 +15,14 @@ export function renderState(s) {
   const w = s.worker || {};
   const q = s.queue || {};
   const quota = w.quota || {};
+  const cur = w.current || {};
+  // phase 由后端给：downloading / cooling（等风控冷却或小时配额）/
+  // tripped（熔断闸门落着）。只看 track_title 的话，冷却期间那 60~75 分钟
+  // 界面一直挂着绿色「下载中」，实际一个请求都没发。
+  const phase = cur.phase || "downloading";
   // 熔断中：线程还活着，但一个请求都不发，等闸门到期。状态标签要说实话，
   // 否则界面写「运行中」、日志写「停手 4 小时」，用户只会更困惑。
-  const tripped = !!quota.tripped;
+  const tripped = !!quota.tripped || phase === "tripped";
 
   if (!w.running) {
     setStatus("", "空闲");
@@ -34,7 +39,12 @@ export function renderState(s) {
     $("#btnAllStart").disabled = false;
     $("#btnAllPause").disabled = true;
     $("#btnAllStop").disabled = false;
-  } else if (w.current && w.current.track_title) {
+  } else if (phase === "cooling") {
+    setStatus("cooling", "冷却中");
+    $("#btnAllStart").disabled = true;
+    $("#btnAllPause").disabled = false;
+    $("#btnAllStop").disabled = false;
+  } else if (cur.track_title) {
     setStatus("running", "下载中");
     $("#btnAllStart").disabled = true;
     $("#btnAllPause").disabled = false;
@@ -96,16 +106,31 @@ export function renderState(s) {
 
   // 顶栏的迷你播报：原来那张「正在下载」大卡占掉半屏，信息量其实就这一行
   const tick = $("#ticker");
-  if (w.running && w.current && w.current.track_title) {
-    const c = w.current;
+  const waitingPhase = tripped || phase === "cooling";
+  if (w.running && (cur.track_title || waitingPhase)) {
+    const c = cur;
+    const kicker = $("#nowKicker");
     tick.hidden = false;
-    $("#tickerTitle").textContent = c.album_title || c.album_id || "正在下载";
-    $("#tickerTitle").title = `${c.album_title || ""} · 第 ${c.index} 集 ${c.track_title || ""}`;
-    $("#tickerMeta").textContent = c.total
-      ? `第 ${c.index} 集 · ${c.pos}/${c.total}`
-      : `第 ${c.index} 集`;
-    $("#tickerBar").style.width =
-      (c.total ? Math.min(100, (c.pos / c.total) * 100) : 0) + "%";
+    let meta = c.total ? `第 ${c.index} 集 · ${c.pos}/${c.total}` : `第 ${c.index} 集`;
+    let titleText = c.album_title || c.album_id || "正在下载";
+    if (tripped) {
+      if (kicker) kicker.textContent = "风控停手";
+      meta = `约 ${fmtHours((quota.trip_left_sec || 0) / 3600)}后可重试`;
+    } else if (phase === "cooling") {
+      if (kicker) kicker.textContent = "冷却中";
+      titleText = c.album_title || c.album_id || "等待冷却";
+      meta = `冷却中 · 还有 ${fmtHours((quota.cooldown_left_sec || 0) / 3600)}`;
+    } else if (kicker) {
+      kicker.textContent = "正在下载";
+    }
+    $("#tickerTitle").textContent = titleText;
+    $("#tickerTitle").title = waitingPhase
+      ? titleText
+      : `${c.album_title || ""} · 第 ${c.index} 集 ${c.track_title || ""}`;
+    $("#tickerMeta").textContent = meta;
+    $("#tickerBar").style.width = (!waitingPhase && c.total)
+      ? Math.min(100, (c.pos / c.total) * 100) + "%"
+      : "0%";
     paintNowCover(c.cover || "");
   } else {
     tick.hidden = true;
@@ -121,11 +146,16 @@ const NOW_ICON = `<svg viewBox="0 0 24 24" width="20" height="20" fill="none"
 
 function paintNowCover(url) {
   const box = $("#nowArt");
-  if (!box || store.nowCover === url) return;
-  store.nowCover = url;
+  if (!box) return;
+  // 加载失败过的 URL 记下来：否则每两秒轮询都会重新建一张 <img> 再 403，
+  // 而封面块会先变空白再被清掉，反复闪。
+  const dead = !url || store.nowCoverFailed.has(url);
+  const key = dead ? "" : url;
+  if (store.nowCover === key) return;
+  store.nowCover = key;
   box.textContent = "";
-  box.classList.toggle("has-img", !!url);
-  if (!url) {
+  box.classList.toggle("has-img", !dead);
+  if (dead) {
     box.innerHTML = NOW_ICON;
     return;
   }
@@ -133,7 +163,13 @@ function paintNowCover(url) {
   img.alt = "";
   // 喜马拉雅图床会看 Referer，带本站地址过去会被判盗链、静默 403
   img.referrerPolicy = "no-referrer";
-  img.onerror = () => { img.remove(); box.classList.remove("has-img"); };
+  img.onerror = () => {
+    store.nowCoverFailed.add(url);
+    if (store.nowCover === url) store.nowCover = "";
+    box.textContent = "";
+    box.classList.remove("has-img");
+    box.innerHTML = NOW_ICON;          // 还原波形兜底，别留一块空白
+  };
   img.src = url;
   box.appendChild(img);
 }
@@ -175,6 +211,7 @@ function coverTile(job) {
 const ICON_UP = `<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M8 3.5 12 8H4z" fill="currentColor"/><path d="M4 11.5h8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>`;
 const ICON_TRASH = `<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.2h5.8l.6-8.2"/></svg>`;
 const ICON_GRIP = `<svg viewBox="0 0 10 16" width="10" height="16" aria-hidden="true"><g fill="currentColor"><circle cx="3" cy="4" r="1.2"/><circle cx="7" cy="4" r="1.2"/><circle cx="3" cy="8" r="1.2"/><circle cx="7" cy="8" r="1.2"/><circle cx="3" cy="12" r="1.2"/><circle cx="7" cy="12" r="1.2"/></g></svg>`;
+const ICON_MORE = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><g fill="currentColor"><circle cx="3.5" cy="8" r="1.3"/><circle cx="8" cy="8" r="1.3"/><circle cx="12.5" cy="8" r="1.3"/></g></svg>`;
 
 /* 每张任务自己的按钮。语义刻意和网盘一致：
    - 能跑就显示「开始」（待下 / 已暂停 / 中途断了 / 失败重试前）
@@ -193,6 +230,33 @@ function actionButtons(job) {
   };
   mk(ICON_UP, "icon-only", () => jobAction(job.album_id, "move", { to: "top" }),
      "置顶：下一本就先下它");
+  // 触屏没有拖拽手柄：溢出菜单补齐上移 / 下移 / 置底，桌面端也能用。
+  const moreWrap = el("span", "job-more");
+  const moreBtn = el("button", "btn sm icon-only", ICON_MORE);
+  moreBtn.type = "button";
+  moreBtn.draggable = false;
+  moreBtn.title = "更多排序操作";
+  moreBtn.setAttribute("aria-label", moreBtn.title);
+  const menu = el("div", "job-menu");
+  menu.hidden = true;
+  for (const [label, to] of [["上移", "up"], ["下移", "down"], ["置底", "bottom"]]) {
+    const item = el("button", "", label);
+    item.type = "button";
+    item.onclick = (ev) => {
+      ev.stopPropagation();
+      menu.hidden = true;
+      jobAction(job.album_id, "move", { to });
+    };
+    menu.appendChild(item);
+  }
+  moreBtn.onclick = (ev) => {
+    ev.stopPropagation();
+    const open = menu.hidden;
+    document.querySelectorAll(".job-menu").forEach((m) => { m.hidden = true; });
+    menu.hidden = !open;
+  };
+  moreWrap.append(moreBtn, menu);
+  wrap.appendChild(moreWrap);
   if (job.state === "failed") {
     // 失败任务必须先把 failed 的章节重排回 pending，只改任务状态是跑不动的
     mk("重试", "", () => jobAction(job.album_id, "retry"));
@@ -276,8 +340,11 @@ function updateJob(node, job) {
     ? `${job.author} · ${job.narrator} 演播`
     : who.join(" · ");
 
+  const forbidden = job.forbidden_count || 0;
+  const denom = Math.max(0, (job.track_count || 0) - forbidden);
   refs.countText.textContent = job.track_count
-    ? `${job.done_count} / ${job.track_count} 集`
+    ? `${job.done_count} / ${denom} 集`
+      + (forbidden ? `（另有 ${forbidden} 集会员专享）` : "")
     : "未同步章节";
   // 下完的任务「预计剩余」已经没有意义，那块位置改成说清什么时候下完的
   if (job.state === "done" && job.finished_at) {
@@ -763,13 +830,30 @@ async function probeAlbums() {
   box.innerHTML = "";
   const done = [];
   try {
-    for (const id of ids) {
-      try {
-        const r = await api("/api/probe", { method: "POST", body: { album_id: id } });
-        done.push(r);
-        box.appendChild(probeCard(r));
-      } catch (e) {
-        box.appendChild(probeError(id, e.message));
+    // 服务端是 ThreadingHTTPServer，批量识别并发 4 条，别让 10 个专辑
+    // 串行等 10 次网络往返；结果按输入顺序落卡片，不按返回先后乱跳。
+    const results = new Array(ids.length);
+    let next = 0;
+    const lane = async () => {
+      while (next < ids.length) {
+        const i = next++;
+        const id = ids[i];
+        try {
+          results[i] = { ok: true, value: await api("/api/probe",
+            { method: "POST", body: { album_id: id } }) };
+        } catch (e) {
+          results[i] = { ok: false, id, error: e };
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, ids.length) }, lane));
+    for (const r of results) {
+      if (!r) continue;
+      if (r.ok) {
+        done.push(r.value);
+        box.appendChild(probeCard(r.value));
+      } else {
+        box.appendChild(probeError(r.id, r.error.message));
       }
     }
   } finally {
@@ -856,4 +940,8 @@ export function initJobs({ refresh }) {
   });
   syncFilterButtons();          // 上次停在哪个口径，这次就还是它
   bindRunControls();
+  // 点页面任意处收起任务卡的排序菜单
+  document.addEventListener("click", () => {
+    document.querySelectorAll(".job-menu").forEach((m) => { m.hidden = true; });
+  });
 }

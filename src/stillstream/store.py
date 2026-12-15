@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -92,16 +93,33 @@ class TrackRow:
     updated_at: float = 0.0
 
 
+# 建表 / 迁移每个库文件在进程内只做一次。Web 每两秒轮询一次，每个请求都
+# 新开一个 Store；原先每次连接都跑 PRAGMA journal_mode + executescript +
+# 迁移，纯白耗，还跟下载线程的写入抢 schema 锁。路径 + 文件状态（不存在 /
+# 0 字节 / 被删后重建）变了才重新初始化，测试里删库重来也不会误判。
+_SCHEMA_READY: set[str] = set()
+_SCHEMA_LOCK = threading.Lock()
+
+
 class Store:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        key = str(self.path.resolve())
+        try:
+            fresh = not self.path.exists() or self.path.stat().st_size == 0
+        except OSError:
+            fresh = True
+        need_init = fresh or key not in _SCHEMA_READY
         self._conn = sqlite3.connect(str(self.path), timeout=15)
         self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.executescript(SCHEMA)
-        self._migrate()
-        self._conn.commit()
+        if need_init:
+            with _SCHEMA_LOCK:
+                self._conn.execute("PRAGMA journal_mode=WAL")
+                self._conn.executescript(SCHEMA)
+                self._migrate()
+                self._conn.commit()
+                _SCHEMA_READY.add(key)
 
     def _migrate(self) -> None:
         """老库补列。`CREATE TABLE IF NOT EXISTS` 不会给已存在的表加字段，

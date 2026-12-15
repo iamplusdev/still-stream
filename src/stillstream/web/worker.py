@@ -36,7 +36,7 @@ class Worker:
     """后台下载线程 + 可读状态。整个进程只实例化一个。"""
 
     def __init__(self, config_path: str | Path | None = None,
-                 log_limit: int = 600,
+                 log_limit: int = 800,
                  default_autopilot: bool | None = None):
         self.config_path = (str(config_path) if config_path
                             else str(config_write_path()))
@@ -52,11 +52,16 @@ class Worker:
         self._autopilot = False
         self._mode = "single"                # single | queue
         self._album_id = ""
+        # 线程每轮读这两个字段：暂停中再次 start(album_id) 改的是「下一轮跑谁」，
+        # 不能只改 self._album_id（旧实现里传进来的参数被整段忽略）。
+        self._run_album: str | None = None
+        self._run_limit: int | None = None
         self._started_at = 0.0
         self._total_started = 0.0
         self._tally = {"done": 0, "skipped": 0, "failed": 0, "forbidden": 0}
         self._current = {"album_id": "", "album_title": "", "index": 0,
-                         "track_title": "", "pos": 0, "total": 0, "cover": ""}
+                         "track_title": "", "pos": 0, "total": 0, "cover": "",
+                         "phase": "downloading"}
         self._limiter: RateLimiter | None = None
         self._limiter_key: tuple | None = None
         self._trip_logged = 0.0          # 上一次为哪个闸门打过日志（防刷屏）
@@ -104,12 +109,17 @@ class Worker:
         with self._lock:
             limiter = self._limiter
             budget = self._budget
+            current = dict(self._current)
+            if limiter is not None and limiter.tripped:
+                # 熔断时线程可能在自动模式的等待里，_current 还停在上一集：
+                # 不改 phase 的话界面会一直挂着绿色「下载中」。
+                current["phase"] = "tripped"
             snapshot = {
                 "running": self.running,
                 "paused": self._paused,
                 "autopilot": self._autopilot,
                 "mode": self._mode,
-                "current": dict(self._current),
+                "current": current,
                 "tally": dict(self._tally),
                 "started_at": self._started_at,
                 "last": self._last,
@@ -135,10 +145,34 @@ class Worker:
         if self.running:
             if not self._paused:
                 return False, "已经在跑了"
-            # 自动模式（容器）下线程还活着，只是停在暂停分支：唤醒它继续
-            self._paused = False
-            self._wake.set()
+            # 自动模式（容器）下线程还活着，只是停在暂停分支：唤醒它继续。
+            # 必须先整理队列再放线程，否则它可能被 5 秒轮询先叫醒、捡到旧状态。
             stale, resumed, retried, fixed = self._prepare_queue(resume_others)
+            self._paused = False
+            self._stop_evt.clear()
+            if album_id:
+                # 暂停中点单任务「开始」：只跑这一张，不把整条队列放出来
+                # （旧实现只清 _paused，传进来的 album_id / limit / autopilot
+                # 全被忽略，自动模式机器上会顺手把整个队列跑完）。
+                self._mode = "single"
+                self._album_id = album_id
+                self._run_album = album_id
+                self._run_limit = limit
+                if autopilot is None:
+                    autopilot = False
+                if limit is not None:
+                    self._budget = TrackBudget(limit)
+                with self._lock:
+                    self._current.update({
+                        "album_id": album_id, "album_title": "",
+                        "index": 0, "track_title": "", "pos": 0, "total": 0,
+                        "cover": "", "phase": "downloading"})
+            elif limit is not None:
+                self._run_limit = limit
+                self._budget = TrackBudget(limit)
+            if autopilot is not None:
+                self._autopilot = bool(autopilot)
+            self._wake.set()
             self.log("[pause] 已继续。")
             return True, _with_extra("已继续", stale, resumed, retried, fixed)
         stale, resumed, retried, fixed = self._prepare_queue(resume_others)
@@ -166,6 +200,8 @@ class Worker:
         self._autopilot = bool(autopilot)
         self._mode = "single" if album_id else "queue"
         self._album_id = album_id or ""
+        self._run_album = album_id
+        self._run_limit = limit
         # 「本次上限」是整轮运行的余额，跨专辑、跨自动调度的每一轮共享。
         # 每轮 autopilot 重新给满额的话，用户填的 1 会变成每 30 分钟 1 集。
         self._budget = TrackBudget(limit)
@@ -175,10 +211,9 @@ class Worker:
             self._tally = {"done": 0, "skipped": 0, "failed": 0, "forbidden": 0}
             self._current = {"album_id": album_id or "", "album_title": "",
                              "index": 0, "track_title": "", "pos": 0,
-                             "total": 0, "cover": ""}
+                             "total": 0, "cover": "", "phase": "downloading"}
         self._thread = threading.Thread(
-            target=self._run, args=(album_id, limit), name="stillstream-worker",
-            daemon=True)
+            target=self._run, name="stillstream-worker", daemon=True)
         self._write_run_state("running")
         self._thread.start()
         base = ("开始下载队列" if not album_id else f"开始下载 {album_id}")
@@ -367,7 +402,7 @@ class Worker:
         return not self.running
 
     # ---- 线程主体 ----
-    def _run(self, album_id: str | None, limit: int | None) -> None:
+    def _run(self) -> None:
         try:
             while True:
                 if self._stop_evt.is_set():
@@ -377,8 +412,10 @@ class Worker:
                     self._wake.wait(5)
                     self._wake.clear()
                     continue
+                with self._lock:
+                    album_id, limit = self._run_album, self._run_limit
                 worked = self._run_once(album_id, limit)
-                album_id = None          # 指定专辑只跑第一轮
+                self._run_album = None   # 指定专辑只跑第一轮
                 if not self._autopilot:
                     break
                 if self._budget is not None and self._budget.exhausted:
@@ -402,7 +439,8 @@ class Worker:
                 # 限速器**不**清空：小时配额是滑动窗口，线程结束后再点开始
                 # 应该接着算这一小时用掉多少，而不是从头给满额。
                 self._current.update({"index": 0, "track_title": "",
-                                      "pos": 0, "total": 0})
+                                      "pos": 0, "total": 0,
+                                      "phase": "downloading"})
             self._thread = None
             if not self._stop_evt.is_set():
                 self._write_run_state("idle")
@@ -512,7 +550,8 @@ class Worker:
                         "album_id": row.album_id, "index": row.idx,
                         "album_title": title or self._current.get("album_title", ""),
                         "cover": cover, "track_title": row.title,
-                        "pos": pos, "total": total})
+                        "pos": pos, "total": total,
+                        "phase": "downloading"})
 
             with PcSource(cfg, http=self._http) as src:
                 outcome = run_targets(
@@ -571,6 +610,7 @@ class Worker:
                 cooldown_min=(cfg.cooldown_min, cfg.cooldown_max),
                 max_risk_streak=cfg.max_risk_streak,
                 trip_cooldown_min=cfg.trip_cooldown_min)
+            fresh.on_phase = self._on_limiter_phase
             if self._limiter is not None:
                 # 配额按「已放行集数」展示；换了参数就从这一轮重新计数，
                 # 但别让界面上的数字突然掉回 0 像是丢了任务。
@@ -580,6 +620,21 @@ class Worker:
             self._limiter_key = key
             return fresh
 
+    def _on_limiter_phase(self, phase: str) -> None:
+        """限速器要睡长觉（风控冷却 / 配额窗口满了）时别让界面继续报「下载中」。
+
+        进入等待前清掉 track_title：下一集其实一个字节都还没发。
+        """
+        with self._lock:
+            cur = self._current
+            if phase == "cooling":
+                if cur.get("phase") != "cooling" or cur.get("track_title"):
+                    cur["phase"] = "cooling"
+                    cur["track_title"] = ""
+            elif phase == "downloading":
+                if cur.get("phase") != "downloading":
+                    cur["phase"] = "downloading"
+
     def _enter_album(self, album_id: str, title: str = "",
                      cover: str = "") -> None:
         """队列切到下一张专辑时记下来：暂停要知道该把谁标成 paused。"""
@@ -588,7 +643,8 @@ class Worker:
             self._current.update({"album_id": album_id, "album_title": title,
                                   "cover": cover,
                                   "index": 0, "track_title": "",
-                                  "pos": 0, "total": 0})
+                                  "pos": 0, "total": 0,
+                                  "phase": "downloading"})
 
     def _accumulate(self, outcome: RunOutcome) -> None:
         """把一轮的结果累加进计数并打日志；单专辑和队列同一个形状。"""
