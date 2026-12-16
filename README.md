@@ -130,8 +130,10 @@ PC 上也有这套工具时最省事：在 PC 执行 `stillstream cookie`，整�
 执行这一条（官网部署后可用；只用 Windows 自带的 `winsqlite3.dll`，不装 Python、不抓包）：
 
 ```powershell
-& ([scriptblock]::Create((irm https://iamplusdev.github.io/still-stream/get-cookie.ps1 -UseBasicParsing)))
+& ([scriptblock]::Create([Text.Encoding]::UTF8.GetString((iwr https://iamplusdev.github.io/still-stream/get-cookie.ps1 -UseBasicParsing).RawContentStream.ToArray()).TrimStart([char]0xFEFF)))
 ```
+
+（官网把 `.ps1` 当二进制下发，`irm` 拿到的是 `byte[]`，命令里按 UTF-8 解码并去掉 BOM。）
 
 不联网就把仓库里的 [`tools/get-cookie.ps1`](tools/get-cookie.ps1) 整段贴进 PowerShell 回车
 （`-NoCopy` 只打印不写剪贴板）。脚本读 `%APPDATA%\Ximalaya SetUp\db\xima.db`（客户端开着就
