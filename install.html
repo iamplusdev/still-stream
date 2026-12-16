@@ -146,7 +146,7 @@ stillstream doctor                    # 自检：Cookie、登录态、传输指�
         PC 上装了这套工具时也可以直接执行 <code>stillstream cookie</code>：整串 Cookie 会自动进剪贴板，再到控制台 Cookie 框粘贴保存。</p>
         <p>电脑上<b>只装了官方 PC 客户端、没装这套工具</b>时，不用抓包也不用装 Python：把
         <a href="get-cookie.ps1"><code>get-cookie.ps1</code></a> 整段贴进 PowerShell 回车，或执行
-        <code>&amp; ([scriptblock]::Create((irm https://iamplusdev.github.io/still-stream/get-cookie.ps1 -UseBasicParsing)))</code>，
+        <code>&amp; ([scriptblock]::Create([Text.Encoding]::UTF8.GetString((iwr https://iamplusdev.github.io/still-stream/get-cookie.ps1 -UseBasicParsing).RawContentStream.ToArray()).TrimStart([char]0xFEFF)))</code>，
         Cookie 会复制到剪贴板，再到控制台 Cookie 框粘贴保存。</p>
       </div>
       <p>填完先探一集，再跑队：</p>
