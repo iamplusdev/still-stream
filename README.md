@@ -122,6 +122,10 @@ stillstream doctor                    # 自检：Cookie、登录态、传输指�
 | 配置文件 | `config.toml` 里 `[cookie] value = "…"` |
 | 环境变量 | `STILLSTREAM_COOKIE='…'`（容器里用 `-e`） |
 
+PC 上也有这套工具时最省事：在 PC 执行 `stillstream cookie`，整串 Cookie 直接进剪贴板，
+到 NAS 控制台的 设置 → 账号与网络 → Cookie 粘贴保存即可
+（`--no-copy` 只打印不碰剪贴板，`--db` 指定库文件位置）。
+
 填完跑一次 `stillstream doctor`，四项都打勾就可以入队了。
 
 ```bash
@@ -295,6 +299,7 @@ Profile、也不需要 Node sidecar。整个项目只用标准库 + `requests` /
 | 命令 | 作用 |
 |---|---|
 | `doctor` | 自检配置与链路（`--sign` 顺带测一次签名上报） |
+| `cookie` | PC 上执行：读本机官方 PC 客户端的会话 Cookie，打印并复制到剪贴板（`--no-copy` / `--db`） |
 | `probe <trackId>` | 列出某集全部可用音质档位（`--levels 0,1,2,3` 标定付费档位） |
 | `fetch <trackId>` | 下载单集，验证音质/链路（`--dry-run` 只列地址） |
 | `album <albumId>` | 列出专辑章节与元信息 |
@@ -568,7 +573,7 @@ stillstream gaps 1912 --repair # 「标记完成但文件不在」的集退回�
 ```
 still-stream/
 ├── src/stillstream/
-│   ├── cli.py           命令行入口（14 个子命令）
+│   ├── cli.py           命令行入口（16 个子命令）
 │   ├── config.py        配置加载 + 环境变量兼容层
 │   ├── pipeline.py      CLI / Web 共用的编排（heal_jobs / run_targets / finish_job）
 │   ├── runner.py        专辑循环、限速、风控熔断、TrackBudget（只下集，不写任务状态）

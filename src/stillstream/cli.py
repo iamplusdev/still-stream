@@ -18,12 +18,16 @@ M2 命令：
 M3 命令：
   archive   把已下载的文件搬进媒体库、改正后缀、写标签、嵌封面
   renumber  按当前命名规则重排编号（只改名，不重下）
+
+其他：
+  cookie    从本机 PC 客户端读登录 Cookie 并复制到剪贴板（给 NAS 控制台粘贴）
 """
 from __future__ import annotations
 
 import argparse
 import json
 import shutil
+import subprocess
 import sys
 import unicodedata
 from pathlib import Path
@@ -1170,6 +1174,63 @@ def cmd_doctor(args) -> int:
     return 0 if ok else 1
 
 
+def _copy_to_clipboard(text: str) -> bool:
+    """尽量把整串文本放进系统剪贴板；没有可用的工具或失败就返回 False。"""
+    if sys.platform == "win32":
+        cmds = [["clip"]]
+    elif sys.platform == "darwin":
+        cmds = [["pbcopy"]]
+    else:
+        cmds = [["wl-copy"], ["xclip", "-selection", "clipboard"],
+                ["xsel", "--clipboard", "--input"]]
+    for cmd in cmds:
+        if shutil.which(cmd[0]) is None:
+            continue
+        try:
+            done = subprocess.run(cmd, input=text, text=True, timeout=5,
+                                  check=False)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if done.returncode == 0:
+            return True
+    return False
+
+
+def cmd_cookie(args) -> int:
+    """从本机 PC 客户端读登录 Cookie 并复制到剪贴板。
+
+    给「控制台跑在 NAS、浏览器在 PC 上」的场景用：PC 上执行一条命令，
+    到 NAS 控制台的 设置 → 账号与网络 → Cookie 框粘贴保存即可，不用抓包，
+    也不用上传文件。
+    """
+    from .adapters.client_cookie import (ClientCookieError, cookie_from_db,
+                                        find_client_db)
+
+    db = Path(args.db) if args.db else find_client_db()
+    if db is None:
+        raise XmdError(
+            "这台电脑上没找到喜马拉雅 PC 客户端的数据"
+            "（%APPDATA%\\Ximalaya SetUp\\db\\xima.db）。"
+            "确认已安装并登录官方 PC 客户端；装在别处可以用 --db 指定库文件。")
+    try:
+        cookie = cookie_from_db(db)
+    except ClientCookieError as e:
+        raise XmdError(str(e)) from e
+
+    print(f"已从 PC 客户端读取 Cookie：{len(cookie)} 字符")
+    print()
+    print(cookie)
+    print()
+    tip = "到 NAS 控制台的 设置 → 账号与网络 → Cookie 粘贴整串后点保存"
+    if args.no_copy:
+        print(f"请手动选中上面那一整行复制，{tip}。")
+    elif _copy_to_clipboard(cookie):
+        print(f"已复制到剪贴板，{tip}。")
+    else:
+        print(f"没能自动复制，请手动选中上面那一整行复制，{tip}。")
+    return 0
+
+
 # ---------- 解析 ----------
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -1319,6 +1380,15 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--no-autostart", action="store_true",
                    help="不自动开跑，只等按钮（默认读 [web] auto_start）")
     w.set_defaults(func=cmd_web)
+
+    ck = sub.add_parser(
+        "cookie",
+        help="PC 上执行：读本机 PC 客户端 Cookie 并复制到剪贴板（给 NAS 控制台粘贴用）")
+    ck.add_argument("--db", default=None,
+                    help="指定客户端 xima.db 路径（默认自动找 %%APPDATA%% 下的）")
+    ck.add_argument("--no-copy", action="store_true",
+                    help="只打印，不写系统剪贴板（脚本/远程终端用）")
+    ck.set_defaults(func=cmd_cookie)
     return parser
 
 

@@ -1,9 +1,11 @@
 @echo off
 rem Stillstream launcher for cmd.exe
-rem Uses the Python interpreter that the package was installed into,
-rem so it works even when its Scripts directory is not on PATH.
+rem Prefer the project's .venv (pip install -e . installs the package there),
+rem then the interpreter recorded at install time, so it works even when its
+rem Scripts directory is not on PATH.
 setlocal
-set "STILLSTREAM_PY=C:\Users\XuJiaHao\.workbuddy\binaries\python\versions\3.13.12\python.exe"
+set "STILLSTREAM_PY=%~dp0.venv\Scripts\python.exe"
+if not exist "%STILLSTREAM_PY%" set "STILLSTREAM_PY=C:\Users\XuJiaHao\.workbuddy\binaries\python\versions\3.13.12\python.exe"
 
 if not exist "%STILLSTREAM_PY%" goto :nopython
 
