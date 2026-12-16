@@ -26,6 +26,7 @@ from ..errors import AuthError, XmdError
 from ..net import HttpClient
 from ..pipeline import RunOutcome, heal_jobs, run_targets
 from ..ratelimit import RateLimiter, fmt_span
+from ..schedule import normalize_window, window_status
 from ..naming import safe_name
 from ..notify import Notifier, warn_if_silent
 from ..runner import MAX_TRIES, TrackBudget
@@ -70,6 +71,11 @@ class Worker:
         self._budget: TrackBudget | None = None
         self._http: HttpClient | None = None
         self._last = ""
+        # 登录态失效（AuthError）时记下原因：任务页据此给一条带「去更新
+        # Cookie」按钮的提示条；换好 Cookie 或下一轮真的下成功就清掉。
+        self._auth_error = ""
+        # 下载时段状态：{window, allowed, next_change}
+        self._window_state = {"window": "", "allowed": True, "next_change": 0.0}
 
     # ---- 日志 ----
     def log(self, message: str) -> None:
@@ -111,6 +117,11 @@ class Worker:
         limiter = self._limiter
         return bool(limiter is not None and limiter.tripped)
 
+    def clear_auth_error(self) -> None:
+        """换过 Cookie / 重新登录后调用：把旧的「登录态失效」提示清掉。"""
+        with self._lock:
+            self._auth_error = ""
+
     def status(self) -> dict:
         with self._lock:
             limiter = self._limiter
@@ -130,6 +141,8 @@ class Worker:
                 "started_at": self._started_at,
                 "last": self._last,
                 "http_calls": getattr(self._http, "request_count", 0),
+                "auth_error": self._auth_error,
+                "schedule": dict(self._window_state),
             }
         stats = limiter.stats() if limiter else None
         snapshot["quota"] = stats
@@ -464,6 +477,16 @@ class Worker:
                     self.log(f"[stop] 本次上限 {self._budget.limit} 集已用完。")
                     break
                 if not worked:
+                    # 非下载时段：睡到窗口打开（最多 30 分钟醒一次，方便改设置
+                    # 或手动开始时及时响应），别把「时段外停手」说成「队列空」。
+                    if self._current.get("phase") == "offhours":
+                        nxt = self._window_state.get("next_change") or 0
+                        wait = max(30.0, min(1800.0, nxt - time.time()))
+                        if self._wake.wait(wait):
+                            self._wake.clear()
+                            if self._stop_evt.is_set():
+                                break
+                        continue
                     left = self._trip_left()
                     if left > 0:
                         self._log_trip(left)
@@ -563,6 +586,25 @@ class Worker:
             if not album_id and not store.jobs(("pending",)):
                 return False
 
+            # 下载时段：窗口外一个请求都不发，线程按自动调度节拍等窗口打开。
+            allowed, next_change = window_status(cfg.download_window)
+            self._window_state = {"window": cfg.download_window,
+                                  "allowed": allowed,
+                                  "next_change": next_change}
+            if not allowed:
+                when = (time.strftime("%H:%M", time.localtime(next_change))
+                        if next_change else "")
+                with self._lock:
+                    self._current.update({"phase": "offhours",
+                                          "track_title": ""})
+                self._log_stop(
+                    f"非下载时段（允许 {normalize_window(cfg.download_window)}），"
+                    f"{when} 再继续" if when else "非下载时段，等待窗口打开")
+                return False
+            with self._lock:
+                if self._current.get("phase") == "offhours":
+                    self._current["phase"] = "downloading"
+
             limiter = self._limiter_for(cfg)
             self._limiter = limiter
             # 闸门还落着就别开这一轮：连 HttpClient 都不用建。真去跑的话
@@ -612,6 +654,8 @@ class Worker:
             self._accumulate(outcome)
             return True
         except AuthError as e:
+            with self._lock:
+                self._auth_error = str(e)[:200]
             self.log(f"[error] 登录态失效：{e}")
             self._heal_running_jobs(store)
             return True
@@ -698,6 +742,9 @@ class Worker:
             self._tally["skipped"] += outcome.skipped
             self._tally["failed"] += outcome.failed
             self._tally["forbidden"] += outcome.forbidden
+            # 真下成功过就说明当前登录态是好的，把之前的失效提示清掉
+            if outcome.done > 0:
+                self._auth_error = ""
         head = "本轮" if len(outcome.reports) > 1 else ""
         self.log(f"{head}完成 {outcome.done} 集，跳过 {outcome.skipped}，"
                  f"失败 {outcome.failed}，无权限 {outcome.forbidden}")

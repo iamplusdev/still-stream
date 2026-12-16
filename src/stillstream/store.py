@@ -395,7 +395,15 @@ class Store:
                # 失败集数：任务卡上的「N 集失败」入口靠它。没有这一列，
                # 用户只知道「这本书 98%」却不知道有 3 集已经放弃了。
                "  (SELECT COUNT(*) FROM track t WHERE t.album_id=j.album_id "
-               "      AND t.state='failed') AS failed_count "
+               "      AND t.state='failed') AS failed_count, "
+               # 已落地体积 / 平均每集体积：任务卡显示「剩余约 x GB」、
+               # 总览估算还要下多久都靠它，避免前端自己循环查几百次库。
+               "  (SELECT COALESCE(SUM(t.file_size),0) FROM track t "
+               "      WHERE t.album_id=j.album_id AND t.state='done') "
+               "      AS done_size, "
+               "  (SELECT COALESCE(AVG(t.file_size),0) FROM track t "
+               "      WHERE t.album_id=j.album_id AND t.state='done' "
+               "        AND t.file_size>0) AS avg_size "
                "FROM job j LEFT JOIN album a ON a.album_id=j.album_id")
         args: list = []
         if states:

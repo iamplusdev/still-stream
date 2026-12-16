@@ -69,9 +69,90 @@ export function openTracks(albumId, title = "") {
   const hint = el("span", "drawer-hint", "");
   const refreshBtn = el("button", "btn sm", "刷新");
   refreshBtn.onclick = () => load();
+  const retryFailedBtn = el("button", "btn sm", "重试失败集");
+  retryFailedBtn.title = "把这本书所有失败的集清零重试次数并放回队列，已完成的集不会重下";
+  const reconcileBtn = el("button", "btn sm", "重新对账");
+  reconcileBtn.title = "核对磁盘文件与线上章节目录：缺文件的退回待下载，线上新增的集补齐";
+  const renumberBtn = el("button", "btn sm", "重排编号");
+  renumberBtn.title = "按当前命名规则重排已落地文件的编号与目录（先预演，确认后再执行）";
   const doneBtn = el("button", "btn sm", "关闭");
   doneBtn.onclick = () => mask.remove();
-  foot.append(hint, el("span", "spacer"), refreshBtn, doneBtn);
+  foot.append(hint, el("span", "spacer"), retryFailedBtn, reconcileBtn,
+    renumberBtn, refreshBtn, doneBtn);
+
+  async function jobPost(action, body = {}, btn = null) {
+    if (busy) return null;
+    busy = true;
+    if (btn) btn.disabled = true;
+    try {
+      return await api(
+        `/api/jobs/${encodeURIComponent(albumId)}/${action}`,
+        { method: "POST", body });
+    } catch (e) {
+      toast(e.message, "err");
+      return null;
+    } finally {
+      busy = false;
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  retryFailedBtn.onclick = async () => {
+    const r = await jobPost("retry-failed", {}, retryFailedBtn);
+    if (!r) return;
+    toast(r.message || "已提交", r.requeued ? "ok" : "");
+    if (r.requeued) {
+      load();
+      reload({ force: true });
+    }
+  };
+
+  reconcileBtn.onclick = async () => {
+    const r = await jobPost("reconcile", {}, reconcileBtn);
+    if (!r) return;
+    toast(r.message || "对账完成", r.warning ? "err" : "ok");
+    load();
+    reload({ force: true });
+  };
+
+  renumberBtn.onclick = async () => {
+    const preview = await jobPost("renumber", { dry_run: true }, renumberBtn);
+    if (!preview) return;
+    if (!preview.moved) {
+      toast(preview.message || "已是新命名，无需重排",
+        preview.conflicts ? "err" : "ok");
+      return;
+    }
+    const confirmMask = el("div", "mask");
+    const modal = el("div", "card modal");
+    modal.appendChild(el("h3", "", "重排编号"));
+    modal.appendChild(el("p", "", preview.message || ""));
+    const dirs = preview.dirs || [];
+    if (dirs.length) {
+      modal.appendChild(el("p", "", `涉及目录：${dirs.slice(0, 3).join("、")}`
+        + (dirs.length > 3 ? ` 等 ${dirs.length} 个` : "")));
+    }
+    modal.appendChild(el("p", "",
+      "会按当前命名规则把已下载的文件改成连续编号（如 001-书名.mp3）。只改文件名，不动音频内容；冲突的文件会跳过。"));
+    const mfoot = el("div", "foot");
+    const cancel = el("button", "btn", "取消");
+    cancel.onclick = () => confirmMask.remove();
+    const ok = el("button", "btn primary", "确认执行");
+    ok.onclick = async () => {
+      ok.disabled = true;
+      confirmMask.remove();
+      const r = await jobPost("renumber", { dry_run: false }, renumberBtn);
+      if (!r) return;
+      toast(r.message || "已重排", r.conflicts ? "err" : "ok");
+      load();
+      reload({ force: true });
+    };
+    mfoot.append(cancel, ok);
+    modal.appendChild(mfoot);
+    confirmMask.appendChild(modal);
+    confirmMask.onclick = (ev) => { if (ev.target === confirmMask) confirmMask.remove(); };
+    mountModal(confirmMask, modal, "重排编号");
+  };
 
   drawer.append(head, tabs, list, foot);
   mask.appendChild(drawer);

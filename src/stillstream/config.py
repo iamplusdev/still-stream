@@ -106,6 +106,8 @@ class Config:
     auto_start: bool = True
     # 自动模式下两次检查队列的间隔（秒）
     idle_seconds: int = 300
+    # 允许下载的时段（`[schedule] window = "23:00-07:00"`），留空 = 全天
+    download_window: str = ""
 
     # ---- 消息推送（Webhook）----
     # 一条消息 = 一个 POST；body 是模板，发送前替换 {t}/{log}/... 占位符。
@@ -280,6 +282,9 @@ def load_config(explicit: str | None = None) -> Config:
     env_token = (env_get("WEB_TOKEN") or "").strip()
     if env_token:
         cfg.web_token = env_token
+
+    schedule = raw.get("schedule") or {}
+    cfg.download_window = str(schedule.get("window") or "").strip()
 
     # 消息推送。环境变量只兜底地址与开关，模板还是从文件里改（太长，不适合塞 env）
     notify = raw.get("notify") or {}

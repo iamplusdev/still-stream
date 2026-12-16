@@ -108,3 +108,9 @@ on_failed = true
 on_risk = true
 on_paused = false
 on_start = false
+
+[schedule]
+# 允许下载的时段（本地时间），留空 = 全天可下。
+# 支持跨零点：23:00-07:00 表示晚上 11 点到次日早上 7 点。
+# 窗口外线程待命、不发请求，任务页会显示下一次继续的时间。
+window = ""

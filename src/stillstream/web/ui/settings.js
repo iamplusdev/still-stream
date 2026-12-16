@@ -1,12 +1,14 @@
-/* 设置页：表单读写、保存、消息推送测试、左侧分区导航。
-   保存成功要顺手刷新一次任务页（音质/节奏变了，ETA 和配额跟着变），
-   所以同样靠注入的 `reload()`，不 import 轮询模块。 */
+/* 设置页：表单读写、保存、消息推送测试与模板、配置导入导出、Cookie 校验、
+   左侧分区导航。保存成功要顺手刷新一次任务页（音质/节奏变了，ETA 和配额
+   跟着变），所以同样靠注入的 `reload()`，不 import 轮询模块。 */
 
 "use strict";
 
-import { $, store, api, toast } from "./core.js";
+import { $, store, api, toast, downloadText } from "./core.js";
 
 let reload = () => {};
+let defaults = null;              // 后端给的出厂值（/api/settings 的 defaults）
+let restartBase = { host: "", port: "" };
 
 /* 模板在配置里存成一行（方便逐行改 config.toml），界面上摊开给人看。
    两个方向都要能转：存进配置前压成一行，读出来时缩进 2 格。 */
@@ -30,9 +32,73 @@ const NOTIFY_SAMPLE = {
   content: "{log}",
 };
 
+/* 常见推送服务的地址形状与消息体。选完记得把占位 key / hook 换成自己的。 */
+const NOTIFY_PRESETS = {
+  bark: {
+    url: "https://api.day.app/你的BarkKey",
+    body: { title: "{t}", body: "{log}", group: "静流" },
+    hint: "Bark：把地址里的「你的BarkKey」换成 App 里显示的 key；iOS 锁屏也能收到",
+  },
+  ntfy: {
+    url: "https://ntfy.sh/你的主题名",
+    body: { title: "{t}", message: "{log}", tags: ["books"], priority: 3 },
+    hint: "ntfy：把地址末尾换成自己订阅的主题名（建议用别人猜不到的长名字）",
+  },
+  wecom: {
+    url: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=你的key",
+    body: { msgtype: "text", text: { content: "{t}\n{log}" } },
+    hint: "企业微信群机器人：群设置 → 群机器人 → 添加，复制 Webhook 地址替换 key",
+  },
+  feishu: {
+    url: "https://open.feishu.cn/open-apis/bot/v2/hook/你的hook",
+    body: { msg_type: "text", content: { text: "{t}\n{log}" } },
+    hint: "飞书群机器人：群设置 → 群机器人 → 添加自定义机器人，复制 Webhook 地址",
+  },
+  generic: {
+    url: "",
+    body: { title: "{t}", content: "{log}", level: "{level}" },
+    hint: "通用 JSON：任何接受 POST JSON 的地址都行，按对方文档改字段名",
+  },
+};
+
+function paintCookieVerify(v) {
+  const hint = $("#cookieVerifyState");
+  if (!hint) return;
+  if (!v) {
+    hint.textContent = "";
+    hint.className = "hint";
+    return;
+  }
+  hint.textContent = (v.valid === false ? "✗ " : "✓ ") + (v.message || "");
+  hint.className = "hint " + (v.valid === false ? "bad" : "good");
+}
+
+function updateWindowHint() {
+  const input = $("#f-window");
+  const hint = $("#windowHint");
+  if (!input || !hint) return;
+  const raw = input.value.trim();
+  hint.textContent = raw
+    ? `只在 ${raw} 内下载；窗口外线程待命，任务页会显示下次继续时间`
+    : "留空 = 全天可下载；跨零点写 23:00-07:00 这样即可";
+}
+
+/* 下载时段格式校验：和后端 schedule.parse_window 保持同一口径。 */
+const WINDOW_RE = /^(\d{1,2})[:：](\d{2})\s*[-–—~～至]\s*(\d{1,2})[:：](\d{2})$/;
+function windowOk(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return true;
+  const m = WINDOW_RE.exec(s);
+  if (!m) return false;
+  const [h1, m1, h2, m2] = m.slice(1).map(Number);
+  if (h1 > 23 || h2 > 23 || m1 > 59 || m2 > 59) return false;
+  return !(h1 === h2 && m1 === m2);
+}
+
 export async function loadSettings() {
   try {
     const s = await api("/api/settings");
+    defaults = s.defaults || null;
     $("#f-quality").value = s.quality.prefer;
     $("#f-level").value = s.quality.level;
     $("#f-per-hour").value = s.rate.per_hour;
@@ -55,6 +121,9 @@ export async function loadSettings() {
       : `工作目录所在分区现在剩 ${(d.free_gb ?? 0).toFixed(1)} GB / ${(d.total_gb ?? 0).toFixed(1)} GB（已用 ${d.used_pct ?? 0}%）；低于下限就停手，不扣任何一集的次数`;
     $("#f-autostart").checked = !!s.web.auto_start;
     $("#f-idle").value = s.web.idle_seconds;
+    const sch = s.schedule || {};
+    $("#f-window").value = sch.window || "";
+    updateWindowHint();
     $("#f-host").value = s.web.host || "127.0.0.1";
     $("#f-port").value = s.web.port;
     $("#f-token").value = "";
@@ -65,6 +134,7 @@ export async function loadSettings() {
       ? "已保存：" + s.cookie.masked + "（留空表示不改）"
       : "粘贴 Cookie 整串（VIP 集需要）";
     $("#cookieState").textContent = s.cookie.has_cookie ? "已配置" : "未配置，VIP 集可能拿不到地址";
+    paintCookieVerify(s.cookie.verify || null);
     // 一键读本机客户端库只对跑在 Windows 本机的控制台有意义：容器/NAS 上
     // 没有那个文件，按钮藏掉；「导入 PC 客户端数据库…」走上传，始终显示。
     const localCookieBtn = $("#btnCookieFromClient");
@@ -91,6 +161,8 @@ export async function loadSettings() {
     $("#f-on-risk").checked = n.on_risk !== false;
     $("#f-on-paused").checked = !!n.on_paused;
     $("#f-on-start").checked = !!n.on_start;
+    const presetSel = $("#f-notify-preset");
+    if (presetSel) presetSel.value = "";
 
     // 概览条：当前生效的那几个值。只用已经拿到的数据，不再多打一次接口。
     const QUALITY_LABEL = {
@@ -104,6 +176,9 @@ export async function loadSettings() {
       : "不额外等";
     const floor = s.paths.min_free_gb ?? 2;
     $("#sumFloor").textContent = floor ? `${floor} GB` : "不检查";
+
+    restartBase = { host: $("#f-host").value, port: String($("#f-port").value) };
+    syncRestartTags();
     setDirty(false);
 
     $("#cfgPath").textContent = s.config_path || "config.toml";
@@ -118,12 +193,52 @@ function setDirty(on) {
   if (bar) bar.classList.toggle("dirty", !!on);
 }
 
+/* 监听地址 / 端口 / 口令改动后必须重启服务才生效：在字段标题旁亮个小标签，
+   免得改完点了保存以为已经换端口了。 */
+function syncRestartTags() {
+  const hostTag = $("#restartHost");
+  if (hostTag) {
+    hostTag.hidden = ($("#f-host").value.trim() || "127.0.0.1") === restartBase.host;
+  }
+  const portTag = $("#restartPort");
+  if (portTag) {
+    portTag.hidden = String($("#f-port").value).trim() === restartBase.port;
+  }
+  const tokenTag = $("#restartToken");
+  if (tokenTag) tokenTag.hidden = !$("#f-token").value.trim();
+}
+
+function fieldErrors() {
+  const errs = [];
+  const num = (sel) => Number($(sel).value);
+  const port = num("#f-port");
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+    errs.push("端口应在 1024–65535 之间");
+  }
+  if (num("#f-gap-min") > num("#f-gap-max")) {
+    errs.push("曲间间隔下限不能大于上限");
+  }
+  if (num("#f-cool-min") > num("#f-cool-max")) {
+    errs.push("风控冷却下限不能大于上限");
+  }
+  if (!windowOk($("#f-window").value)) {
+    errs.push("下载时段格式应为 HH:MM-HH:MM，例如 23:00-07:00（留空 = 全天）");
+  }
+  const nurl = $("#f-notify-url").value.trim();
+  if ($("#f-notify-on").checked && !/^https?:\/\/\S+/i.test(nurl)) {
+    errs.push("启用推送时，推送地址要以 http:// 或 https:// 开头");
+  }
+  return errs;
+}
+
 async function saveSettings() {
   // 页面还没把配置填进表单时点保存，空 input 会被后端 clamp 成下限
   // （每小时的 1 集、间隔 0 秒）—— 宁可拒绝，也不要悄悄写坏配置。
   if (!$("#f-per-hour").value || !$("#f-quality").value) {
     return toast("设置还没加载完，稍等一下再点保存", "err");
   }
+  const errs = fieldErrors();
+  if (errs.length) return toast(errs[0], "err");
   const body = {
     quality: { prefer: $("#f-quality").value, level: +$("#f-level").value },
     rate: {
@@ -170,6 +285,9 @@ async function saveSettings() {
       on_paused: $("#f-on-paused").checked,
       on_start: $("#f-on-start").checked,
     },
+    schedule: {
+      window: $("#f-window").value.trim(),
+    },
   };
   const token = $("#f-token").value.trim();
   if (token) body.web.token = token;
@@ -194,6 +312,75 @@ async function saveSettings() {
   } finally {
     btn.disabled = false;
   }
+}
+
+/* 恢复默认值：只改表单，不直接写盘（用户还能反悔或逐项微调）。
+   目录（媒体库 / 工作目录）和后端绑定的目录路径不出厂默认，保持原样。 */
+function resetDefaults() {
+  if (!defaults) return toast("默认值还没加载出来", "err");
+  const q = defaults.quality || {};
+  const r = defaults.rate || {};
+  const k = defaults.risk || {};
+  const p = defaults.paths || {};
+  const net = defaults.net || {};
+  const w = defaults.web || {};
+  const n = defaults.notify || {};
+  const sch = defaults.schedule || {};
+  $("#f-quality").value = q.prefer || "high";
+  $("#f-level").value = q.level ?? 3;
+  $("#f-per-hour").value = r.per_hour ?? 300;
+  $("#f-sync").value = r.sync_minutes ?? 60;
+  $("#f-gap-min").value = r.gap_min ?? 9;
+  $("#f-gap-max").value = r.gap_max ?? 16;
+  $("#f-cool-min").value = k.cooldown_min ?? 60;
+  $("#f-cool-max").value = k.cooldown_max ?? 75;
+  $("#f-streak").value = k.max_streak ?? 3;
+  $("#f-trip").value = k.trip_cooldown_min ?? 240;
+  $("#f-min-free").value = p.min_free_gb ?? 2;
+  $("#f-api-timeout").value = net.api_timeout ?? 0;
+  $("#f-net-timeout").value = net.timeout ?? 30;
+  if ("auto_start" in w) $("#f-autostart").checked = !!w.auto_start;
+  if ("idle_seconds" in w) $("#f-idle").value = w.idle_seconds;
+  $("#f-window").value = sch.window || "";
+  updateWindowHint();
+  $("#f-notify-on").checked = !!n.enabled;
+  $("#f-notify-url").value = n.url || "";
+  $("#f-notify-timeout").value = n.timeout ?? 8;
+  $("#f-notify-body").value = prettyJson(n.body);
+  $("#f-on-done").checked = n.on_done !== false;
+  $("#f-on-failed").checked = n.on_failed !== false;
+  $("#f-on-risk").checked = n.on_risk !== false;
+  $("#f-on-paused").checked = !!n.on_paused;
+  $("#f-on-start").checked = !!n.on_start;
+  syncRestartTags();
+  setDirty(true);
+  $("#saveHint").textContent = "已填入出厂默认值，点「保存设置」后生效";
+  toast("已恢复默认值（尚未保存）");
+}
+
+async function exportConfig() {
+  try {
+    const r = await api("/api/settings/export");
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+    downloadText(`stillstream-config-${stamp}.json`,
+      JSON.stringify(r, null, 2), "application/json");
+    toast("配置已导出（不含 Cookie 与访问口令）", "ok");
+  } catch (e) { toast(e.message, "err"); }
+}
+
+async function importConfig(file) {
+  let data;
+  try {
+    data = JSON.parse(await file.text());
+  } catch (_) {
+    return toast("导入失败：文件不是合法的 JSON", "err");
+  }
+  try {
+    const r = await api("/api/settings/import", { method: "POST", body: data });
+    toast(r.message || "已导入配置", "ok");
+    await loadSettings();
+    reload({ force: true });
+  } catch (e) { toast(e.message, "err"); }
 }
 
 async function testNotify() {
@@ -223,6 +410,42 @@ async function testNotify() {
   } finally {
     btn.disabled = false;
   }
+}
+
+async function verifyCookie() {
+  const btn = $("#btnCookieVerify");
+  const hint = $("#cookieVerifyState");
+  if (btn) btn.disabled = true;
+  if (hint) {
+    hint.textContent = "校验中…（会请求一次账号接口）";
+    hint.className = "hint";
+  }
+  try {
+    const r = await api("/api/cookie/verify", { method: "POST", body: {} });
+    paintCookieVerify(r);
+    toast(r.message || "校验完成", r.valid === false ? "err" : "ok");
+    if (r.valid) reload({ force: true });
+  } catch (e) {
+    if (hint) {
+      hint.textContent = "✗ " + e.message;
+      hint.className = "hint bad";
+    }
+    toast(e.message, "err");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+/* 在光标处插入占位符：直接 append 到末尾的话，想改 JSON 中间那处还得
+   自己剪切粘贴。没有焦点时插到末尾。 */
+function insertAtCursor(ta, text) {
+  const start = ta.selectionStart ?? ta.value.length;
+  const end = ta.selectionEnd ?? start;
+  ta.value = ta.value.slice(0, start) + text + ta.value.slice(end);
+  const pos = start + text.length;
+  ta.focus();
+  try { ta.setSelectionRange(pos, pos); } catch (_) { /* 忽略 */ }
+  ta.dispatchEvent(new Event("input", { bubbles: true }));
 }
 
 /* 设置项一多就是一条长滚动。左栏列分区、点一下跳过去、滚动时高亮当前块，
@@ -279,6 +502,7 @@ export function initSettings({ refresh }) {
       field.placeholder = masked ? `已保存：${masked}（留空表示不改）` : "已导入并保存";
     }
     $("#cookieState").textContent = "已配置";
+    paintCookieVerify(null);
     toast(r.message || fallback, "ok");
     reload({ force: true });
   };
@@ -336,6 +560,10 @@ export function initSettings({ refresh }) {
       }
     };
   }
+  // 校验 Cookie：用已保存的 Cookie 调一次账号接口，确认登录态与 VIP
+  const verifyBtn = $("#btnCookieVerify");
+  if (verifyBtn) verifyBtn.onclick = verifyCookie;
+
   // 口令框默认是 password：局域网里有人站在旁边时，口令不该明文摊在屏幕上
   const token = $("#f-token");
   const eye = $("#btnTokenEye");
@@ -348,11 +576,63 @@ export function initSettings({ refresh }) {
     };
   }
 
+  // 消息推送：快速模板 + 占位符快捷插入
+  const presetSel = $("#f-notify-preset");
+  if (presetSel) {
+    presetSel.onchange = () => {
+      const p = NOTIFY_PRESETS[presetSel.value];
+      if (!p) return;
+      if (p.url) $("#f-notify-url").value = p.url;
+      $("#f-notify-body").value = prettyJson(JSON.stringify(p.body));
+      const hint = $("#notifyPresetHint");
+      if (hint) hint.textContent = p.hint;
+      setDirty(true);
+      $("#saveHint").textContent = "有未保存的修改";
+    };
+  }
+  document.querySelectorAll("#notifyVars .var-chip").forEach((chip) => {
+    chip.onclick = () => {
+      const ta = $("#f-notify-body");
+      if (!ta) return;
+      insertAtCursor(ta, chip.dataset.var || chip.textContent.trim());
+    };
+  });
+
+  // 保存条：恢复默认值 / 导出 / 导入
+  const resetBtn = $("#btnResetDefaults");
+  if (resetBtn) resetBtn.onclick = resetDefaults;
+  const exportBtn = $("#btnExportCfg");
+  if (exportBtn) exportBtn.onclick = exportConfig;
+  const importBtn = $("#btnImportCfg");
+  const cfgFile = $("#f-config-file");
+  if (importBtn && cfgFile) {
+    importBtn.onclick = () => { cfgFile.value = ""; cfgFile.click(); };
+    cfgFile.onchange = async () => {
+      const f = (cfgFile.files || [])[0];
+      if (!f) return;
+      try {
+        await importConfig(f);
+      } finally {
+        cfgFile.value = "";
+      }
+    };
+  }
+
   /* 设置页任何一次输入都算「改为保存」；保存成功后清掉。
      不监听 change：勾选框、下拉也要算。 */
-  $("#tab-settings").addEventListener("input", () => {
+  $("#tab-settings").addEventListener("input", (ev) => {
     setDirty(true);
     $("#saveHint").textContent = "有未保存的修改";
+    const id = ev.target && ev.target.id;
+    if (id === "f-window") updateWindowHint();
+    if (id === "f-host" || id === "f-port" || id === "f-token") {
+      syncRestartTags();
+    }
+  });
+  // 下拉（select）的 change 不会冒成 input 的情况兜一下
+  $("#tab-settings").addEventListener("change", () => {
+    setDirty(true);
+    syncRestartTags();
   });
 
   initSetNav();

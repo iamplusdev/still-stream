@@ -1054,3 +1054,155 @@ code, kbd { font-family: var(--mono); }
 @media (prefers-color-scheme: dark) {
   :root[data-theme="auto"] { color-scheme: dark; }
 }
+
+/* ---------- 优化批：队列工具条 / 提示条 / 设置增强 / 日志工具 / PWA ---------- */
+
+/* 任何带 hidden 的节点都不显示：组件自己写了 display:flex/inline-flex 时
+   会盖掉浏览器默认的 [hidden] 规则，统一兜底。 */
+[hidden] { display: none !important; }
+body.modal-open { overflow: hidden; }
+
+:where(button, a, [role="button"], .seg):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* 侧栏底部：版本号 + 新版本徽章 + 主题按钮 */
+.side-meta { justify-content: flex-start; }
+.side-meta .btn.icon { margin-left: auto; }
+.ver-badge {
+  display: inline-flex; align-items: center; height: 22px; padding: 0 8px;
+  border: 0; border-radius: 999px; cursor: pointer; white-space: nowrap;
+  background: var(--ok-weak); color: var(--ok);
+  font: inherit; font-size: 11px; font-weight: 640;
+}
+.ver-badge:hover { filter: brightness(.97); }
+
+/* 登录态失效 / 磁盘不足提示条 */
+.resume.notice {
+  border-color: color-mix(in srgb, var(--warn) 34%, var(--border));
+  background: linear-gradient(0deg,
+    color-mix(in srgb, var(--warn-weak) 55%, var(--bg-elev)), var(--bg-elev));
+}
+
+/* 队列工具条：搜索 / 只看失败 / 排序模式 / 导入导出 */
+.queue-tools {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin: 0 0 12px;
+}
+.search-box {
+  display: inline-flex; align-items: center; gap: 6px; flex: 1 1 220px;
+  max-width: 340px; min-width: 0; height: 32px; padding: 0 10px;
+  border-radius: 10px; border: 1px solid var(--border-strong);
+  background: var(--bg-elev); color: var(--text-3);
+  transition: border-color .15s, box-shadow .15s;
+}
+.search-box input {
+  flex: 1; min-width: 0; height: 100%; border: 0; outline: none;
+  background: transparent; font-size: 12.5px; color: var(--text);
+}
+.search-box input::placeholder { color: var(--text-3); }
+.search-box:focus-within {
+  border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-weak);
+}
+.search-box svg { flex: none; }
+.toggle-btn.on, .toggle-btn.on:hover {
+  background: var(--accent-weak); color: var(--accent-strong);
+  border-color: transparent;
+}
+
+/* 已完成折叠 / 显示更多（在 #jobs 之后，不参与卡片复用） */
+.done-toggle, .jobs-more {
+  display: block; width: 100%; margin-top: 10px; height: 38px;
+  border: 1px dashed var(--border-strong); color: var(--text-2);
+  border-radius: 12px; font-size: 12.5px;
+}
+.done-toggle:hover, .jobs-more:hover {
+  border-color: var(--accent); color: var(--accent-strong);
+  background: var(--accent-weak);
+}
+
+/* 新增专辑面板里的搜索结果卡片 */
+.add.search-add { margin-top: 10px; }
+.add input[type=search] {
+  flex: 1 1 280px; height: 40px; padding: 0 13px; border-radius: 11px;
+  border: 1px solid var(--border-strong); background: var(--bg); outline: none;
+}
+.add input[type=search]:focus {
+  border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-weak);
+  background: var(--bg-elev);
+}
+.add input[type=search]::placeholder { color: var(--text-3); }
+
+/* 任务卡上的剩余体积 / 排序模式按钮条 */
+.job-meta > :empty { display: none; }
+.job-size { color: var(--text-3); flex: none; }
+.job-sortbar { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+.job-sortbar .btn {
+  height: 26px; padding: 0 9px; font-size: 11.5px;
+  border: 1px solid var(--border);
+}
+.job-sortbar .btn:hover {
+  background: var(--accent-weak); color: var(--accent-strong);
+  border-color: transparent;
+}
+
+/* 设置页新增：重启提示标签 / 通知模板 / 占位符快捷插入 / 校验结果 */
+.restart-tag {
+  display: inline-flex; align-items: center; margin-left: 6px;
+  padding: 1px 6px; border-radius: 999px;
+  font-size: 10.5px; font-weight: 600;
+  background: var(--warn-weak); color: var(--warn);
+}
+.preset-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.preset-row select { flex: 0 1 240px; }
+.chips-vars { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 10px; }
+.var-chip {
+  display: inline-flex; align-items: center; height: 24px; padding: 0 8px;
+  border-radius: 8px; border: 1px solid var(--border);
+  background: var(--bg-sub); color: var(--text-2);
+  font-family: var(--mono); font-size: 11px; cursor: pointer;
+}
+.var-chip:hover {
+  border-color: var(--accent); color: var(--accent-strong);
+  background: var(--accent-weak);
+}
+.field .hint.good { color: var(--ok); }
+.field .hint.bad { color: var(--danger); }
+
+/* 日志页工具条 */
+.log-actions { flex-wrap: wrap; gap: 10px; }
+.log-tools {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin: 0 0 12px;
+}
+.log-tools .search-box { max-width: 360px; }
+#logCount { font-size: 12px; color: var(--text-3); white-space: nowrap; }
+#btnLogBottom { flex: none; }
+
+/* 抽屉底部按钮多了之后允许换行，窄屏不挤成一团 */
+.drawer-foot { flex-wrap: wrap; row-gap: 8px; }
+.drawer-foot .btn { flex: none; }
+
+/* 触屏：按钮、开关、输入框放大到好点的大小（≥ 40px）；桌面端保持紧凑 */
+@media (pointer: coarse) {
+  .btn.sm { min-height: 40px; padding-left: 13px; padding-right: 13px; }
+  .btn.icon-only { width: 40px; height: 40px; }
+  .btn.icon { width: 40px; height: 40px; }
+  .job-menu button { padding: 10px 14px; }
+  .job-filter .seg { height: 38px; }
+  .toggle-btn { min-height: 38px; }
+  .job-side { gap: 8px; }
+  .job-sortbar .btn { min-height: 36px; }
+  .switch input { width: 46px; height: 27px; }
+  .switch input::after { width: 23px; height: 23px; }
+  .switch input:checked::after { transform: translateX(19px); }
+  .search-box { height: 40px; }
+  .var-chip { height: 32px; padding: 0 10px; }
+}
+
+@media (max-width: 860px) {
+  .queue-tools .search-box { flex: 1 1 100%; max-width: none; }
+  .log-tools .search-box { flex: 1 1 100%; max-width: none; }
+  .drawer-foot .btn { flex: 1 1 auto; }
+}

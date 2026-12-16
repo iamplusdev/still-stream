@@ -30,6 +30,26 @@ TRACK_PAGE = 200
 # 还要靠 running 认孤儿任务——只改给人看的那个词。
 INTERRUPTED_LABEL = "已中断"
 
+# 设置页「恢复默认值」用的出厂值。和 `config.Config` 的默认值保持一致，
+# 单独列出来是因为渲染层不做 IO、也不该去构造 Config 对象（它的 data_dir
+# 会去碰用户主目录）。
+DEFAULT_SETTINGS = {
+    "quality": {"prefer": "high", "level": 3},
+    "rate": {"per_hour": 300, "sync_minutes": 60, "gap_min": 9, "gap_max": 16},
+    "risk": {"cooldown_min": 60, "cooldown_max": 75, "max_streak": 3,
+             "trip_cooldown_min": 240},
+    "paths": {"min_free_gb": 2},
+    "net": {"api_timeout": 0, "timeout": 30},
+    "web": {"auto_start": True, "idle_seconds": 300},
+    "notify": {
+        "enabled": False, "url": "", "timeout": 8,
+        "body": '{"title": "{t}", "content": "{log}", "level": "{level}"}',
+        "on_done": True, "on_failed": True, "on_risk": True,
+        "on_paused": False, "on_start": False,
+    },
+    "schedule": {"window": ""},
+}
+
 
 def mask(value: str) -> str:
     """口令/Cookie 的展示串：够长就露头尾，短的就只报长度。"""
@@ -79,13 +99,31 @@ def render_state(cfg, rows: list[dict], *,
                 for r in rows)
     jobs_done = sum(1 for r in rows if r["state"] == "done")
     rate = eff_rate(cfg)
+    # 剩余体积估算：按每本已下完集的平均大小 × 剩余集数。没有已下完集时
+    # 估不出来就给 0，宁可少说一句也不编数字。
+    left_bytes = 0
+    for r in rows:
+        if r["state"] == "done":
+            continue
+        denom = max(0, (r["track_count"] or 0) - (r["forbidden_count"] or 0))
+        left = max(0, denom - (r["done_count"] or 0))
+        avg = r.get("avg_size") or 0
+        if avg and left:
+            left_bytes += int(avg * left)
+    done_bytes = sum(int(r.get("done_size") or 0) for r in rows)
     return {
         "version": __version__,
         "worker": worker_status,
+        # 下载中登录态失效：任务页顶部据此给一条「去更新 Cookie」的提示条
+        "auth": {"error": str(worker_status.get("auth_error") or "")},
+        # 下载时段：窗口外线程会停手，界面显示「非下载时段 · HH:MM 继续」
+        "schedule": dict(worker_status.get("schedule") or {}),
         "queue": {"jobs": len(rows), "done": done, "total": total,
                   "pending": pending, "jobs_done": jobs_done,
                   "rate": round(rate, 1),
-                  "eta_hours": round(pending / rate, 1)},
+                  "eta_hours": round(pending / rate, 1),
+                  "left_bytes": left_bytes,
+                  "done_bytes": done_bytes},
         "paths": {
             "data": str(cfg.data_dir),
             "library": str(cfg.library_dir or ""),
@@ -97,6 +135,7 @@ def render_state(cfg, rows: list[dict], *,
             "gap": [cfg.gap_min, cfg.gap_max],
             "auto_start": cfg.auto_start,
             "has_cookie": bool(cfg.cookie_string()),
+            "min_free_gb": cfg.min_free_gb,
         },
     }
 
@@ -142,6 +181,10 @@ def render_jobs(cfg, rows: list[dict], *, running: bool) -> list[dict]:
             "percent": (round(done * 100 / denom, 1) if denom
                         else (100 if total else 0)),
             "eta_hours": round(left / rate, 1) if denom else None,
+            # 体积：已下完的和、平均每集大小、按平均值估算的剩余体积
+            "done_bytes": int(r.get("done_size") or 0),
+            "avg_bytes": int(r.get("avg_size") or 0),
+            "left_bytes": int((r.get("avg_size") or 0) * left),
             "finished_at": r.get("finished_at"),
             "note": r["note"] or "",
             "order_no": r["order_no"],
@@ -233,5 +276,7 @@ def render_settings(cfg, *, config_path: str = "") -> dict:
             "on_paused": cfg.notify_on_paused,
             "on_start": cfg.notify_on_start,
         },
+        "schedule": {"window": getattr(cfg, "download_window", "") or ""},
+        "defaults": DEFAULT_SETTINGS,
         "config_path": config_path,
     }

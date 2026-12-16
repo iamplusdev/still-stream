@@ -13,6 +13,22 @@ export const el = (tag, cls, text) => {
   return n;
 };
 
+/* 统一的图标按钮：图标走 innerHTML（el 的第三参是 textContent，之前把
+   SVG 源码当文字显示就是栽在这里），顺手补齐 title / aria-label / 不参与拖拽。
+   调用方只需要传图标、类名、说明和点击处理。 */
+export const iconButton = (icon, cls, title, onclick) => {
+  const b = el("button", "btn sm" + (cls ? " " + cls : ""));
+  b.type = "button";
+  b.innerHTML = icon;
+  if (title) {
+    b.title = title;
+    b.setAttribute("aria-label", title);
+  }
+  b.draggable = false;          // 别让点按钮变成拖卡片
+  if (onclick) b.onclick = onclick;
+  return b;
+};
+
 export const store = {
   token: "",
   state: null,
@@ -105,6 +121,71 @@ export const fmtWhen = (ts) => {
   return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 };
 
+/* 只报时刻（HH:MM）：下载时段 / 冷却倒计时这类「今天几点几分继续」。 */
+export const fmtClock = (ts) => {
+  const d = new Date((ts || 0) * 1000);
+  if (!ts || isNaN(d.getTime())) return "–";
+  const p = (n) => String(n).padStart(2, "0");
+  return `${p(d.getHours())}:${p(d.getMinutes())}`;
+};
+
+/* 体积格式化：字节数换成人看的单位，估不出来（0/空）就返回空串。 */
+export const fmtBytes = (n) => {
+  const v = Number(n) || 0;
+  if (v <= 0) return "";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  let x = v;
+  while (x >= 1024 && i < units.length - 1) { x /= 1024; i += 1; }
+  return (i === 0 ? Math.round(x) : (x >= 100 ? x.toFixed(0) : x.toFixed(1))) + " " + units[i];
+};
+
+/* 复制到剪贴板：优先异步 Clipboard API，非安全上下文（局域网 http）退回
+   隐藏 textarea + execCommand，保证 NAS 上的 http 页面也能复制日志。 */
+export async function copyText(text) {
+  const value = String(text ?? "");
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(value);
+      return true;
+    }
+  } catch (_) { /* 落到下面的兜底 */ }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = value;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch (_) {
+    return false;
+  }
+}
+
+/* 把文本存成文件（不经过服务器）：日志下载、配置/队列导出都用它。 */
+export function downloadText(filename, text, mime = "text/plain;charset=utf-8") {
+  const blob = new Blob([text], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/* 弹窗打开期间锁住背景滚动：手机上弹窗/抽屉打开后手指一滑，底下页面
+   跟着滚，关掉弹窗后位置全乱。每次 DOM 变化按现存 .mask 数量同步。 */
+export function syncModalLock() {
+  const any = !!document.querySelector(".mask");
+  document.body.classList.toggle("modal-open", any);
+}
+
 /* 弹窗统一从这里挂：加 role/aria、把焦点放到第一个按钮、Esc 关掉。
    几处确认框各写一遍挂载时，这些细节总会漏掉一处。 */
 export function mountModal(mask, modal, label) {
@@ -113,6 +194,7 @@ export function mountModal(mask, modal, label) {
   modal.setAttribute("aria-label", label);
   const opener = document.activeElement;
   $("#modalRoot").appendChild(mask);
+  syncModalLock();
   const first = modal.querySelector("button");
   if (first) first.focus();
   // 弹窗无论怎么关（按钮 / 点遮罩 / Esc / 被二层替换），焦点都要还给打开它
@@ -120,6 +202,7 @@ export function mountModal(mask, modal, label) {
   const obs = new MutationObserver(() => {
     if (mask.isConnected) return;
     obs.disconnect();
+    syncModalLock();
     if (opener && opener !== document.body && document.contains(opener)
         && typeof opener.focus === "function") {
       opener.focus();
@@ -134,6 +217,7 @@ document.addEventListener("keydown", (ev) => {
   const top = masks[masks.length - 1];
   if (ev.key === "Escape") {
     top.remove();                                  // 只关最上面那层
+    syncModalLock();
     return;
   }
   if (ev.key !== "Tab") return;                    // 焦点圈在弹窗里，别跑到背景

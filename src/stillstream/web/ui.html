@@ -7,6 +7,12 @@
 <meta name="theme-color" content="#f6f8fb">
 <title>静流 Stillstream · 控制台</title>
 <link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="静流">
 <link rel="stylesheet" href="/ui.css">
 </head>
 <body>
@@ -75,6 +81,7 @@
       <div class="status" id="status"><span class="dot"></span><span id="statusText">连接中…</span></div>
       <div class="side-meta">
         <span class="version" id="appVersion">v–</span>
+        <button class="ver-badge" id="verBadge" type="button" hidden></button>
         <button class="btn icon ghost" id="btnTheme" title="切换主题" aria-label="切换主题"></button>
       </div>
     </div>
@@ -102,6 +109,40 @@
             全部停止
           </button>
         </div>
+      </div>
+
+      <!-- 登录态失效 / 磁盘低于下限：两条都要紧、都带一个能点的出路。
+           平时 hidden，由 jobs.js 的 renderState 按后端状态切换。 -->
+      <div class="card resume notice" id="authBar" hidden>
+        <span class="resume-icon" aria-hidden="true">
+          <svg viewBox="0 0 20 20" width="17" height="17" fill="none"
+               stroke="currentColor" stroke-width="1.7" stroke-linecap="round"
+               stroke-linejoin="round">
+            <rect x="4" y="9" width="12" height="8" rx="2"/>
+            <path d="M7 9V6.5a3 3 0 0 1 6 0V9"/>
+          </svg>
+        </span>
+        <div class="resume-text">
+          <b id="authTitle">登录态失效</b>
+          <span id="authSub"></span>
+        </div>
+        <button class="btn primary sm" id="btnFixCookie">去更新 Cookie</button>
+      </div>
+      <div class="card resume notice" id="diskBar" hidden>
+        <span class="resume-icon" aria-hidden="true">
+          <svg viewBox="0 0 20 20" width="17" height="17" fill="none"
+               stroke="currentColor" stroke-width="1.7" stroke-linecap="round"
+               stroke-linejoin="round">
+            <ellipse cx="10" cy="5.5" rx="6" ry="2.4"/>
+            <path d="M4 5.5v4.2c0 1.3 2.7 2.4 6 2.4s6-1.1 6-2.4V5.5"/>
+            <path d="M4 9.8v4.2c0 1.3 2.7 2.4 6 2.4s6-1.1 6-2.4V9.8"/>
+          </svg>
+        </span>
+        <div class="resume-text">
+          <b id="diskTitle">磁盘空间不足</b>
+          <span id="diskSub"></span>
+        </div>
+        <button class="btn sm" id="btnGoPaths">调整目录设置</button>
       </div>
 
       <!-- 指标条：总进度独立成环（它才是「整件事走到哪」），其余四格等权。
@@ -238,16 +279,45 @@
         <button class="btn primary sm" id="btnToggleAdd" aria-expanded="false">＋ 新增专辑</button>
       </div>
 
+      <!-- 队列工具条：搜索 / 只看失败 / 排序模式 / 队列导入导出。任务多起来之后
+           这些是管理长队列的入口，单独一行不跟筛选胶囊抢位置。 -->
+      <div class="queue-tools">
+        <label class="search-box" for="jobSearch">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none"
+               stroke="currentColor" stroke-width="1.6" stroke-linecap="round"
+               aria-hidden="true"><circle cx="7" cy="7" r="4.2"/><path d="M10.3 10.3L13.5 13.5"/></svg>
+          <input type="search" id="jobSearch" placeholder="搜索书名 / 作者 / 编号"
+                 autocomplete="off" aria-label="搜索任务">
+        </label>
+        <button class="btn sm ghost toggle-btn" id="btnFailOnly" aria-pressed="false"
+                title="只显示有失败集的任务">只看有失败</button>
+        <button class="btn sm ghost toggle-btn" id="btnSortMode" aria-pressed="false"
+                title="开启后在每张卡上直接显示置顶 / 上移 / 下移 / 置底按钮，触屏也能排">排序模式</button>
+        <span class="spacer"></span>
+        <button class="btn sm ghost" id="btnQueueExport" title="把队列顺序导出成 JSON 备份">导出队列</button>
+        <button class="btn sm ghost" id="btnQueueImport" title="从导出的队列 JSON 恢复顺序">导入队列</button>
+        <input type="file" id="f-queue-file" accept=".json,application/json" hidden>
+      </div>
+
       <!-- 新增专辑默认收起：识别是低频动作，不该常驻占掉首屏 -->
       <div class="addwrap" id="addWrap" hidden>
         <div class="card add">
-          <input type="text" id="albumInput" placeholder="粘贴专辑 ID 或链接，可一次粘多个">
+          <input type="text" id="albumInput"
+                 placeholder="粘贴专辑 ID、链接，或整段分享文字（会自动提取 ID）">
           <button class="btn primary" id="btnProbe">识别专辑</button>
         </div>
+        <div class="card add search-add">
+          <input type="search" id="searchKw"
+                 placeholder="或直接搜书名 / 作者（结果可直接加入队列）">
+          <button class="btn" id="btnSearch">搜索专辑</button>
+        </div>
         <div class="probes" id="probes"></div>
+        <div class="probes" id="searchResults"></div>
       </div>
 
       <div class="jobs" id="jobs"><div class="card empty"><b>还没有任务</b>点右上「＋ 新增专辑」把第一张加进来</div></div>
+      <button class="btn ghost done-toggle" id="doneToggle" hidden></button>
+      <button class="btn ghost jobs-more" id="jobsMore" hidden></button>
     </section>
 
     <!-- ========== 设置 ========== -->
@@ -477,6 +547,12 @@
                     <label>检查间隔<span>秒</span></label>
                     <input type="number" id="f-idle" min="30" max="86400" step="30">
                   </div>
+                  <div class="field">
+                    <label>下载时段<span>留空 = 全天；跨零点如 23:00-07:00</span></label>
+                    <input type="text" id="f-window" placeholder="23:00-07:00"
+                           spellcheck="false" autocomplete="off">
+                    <span class="hint" id="windowHint">只在此时段内下载；窗口外线程停手，任务页会显示下次继续时间</span>
+                  </div>
                 </div>
               </div>
             </div>
@@ -498,6 +574,20 @@
                     <label>超时<span>秒</span></label>
                     <input type="number" id="f-notify-timeout" min="1" max="30" step="1">
                     <span class="hint">发不出去就放弃这一条，不会拖住下载</span>
+                  </div>
+                  <div class="field full">
+                    <label>快速模板<span>套用常见服务的地址与消息格式</span></label>
+                    <div class="preset-row">
+                      <select id="f-notify-preset">
+                        <option value="">自定义 / 不套用</option>
+                        <option value="bark">Bark（iOS 推送）</option>
+                        <option value="ntfy">ntfy</option>
+                        <option value="wecom">企业微信群机器人</option>
+                        <option value="feishu">飞书群机器人</option>
+                        <option value="generic">通用 JSON（当前示例）</option>
+                      </select>
+                      <span class="hint" id="notifyPresetHint">选一个模板会自动填入地址与消息格式，记得把 key / hook 换成自己的</span>
+                    </div>
                   </div>
                   <div class="field full">
                     <label>推送地址<span>POST</span></label>
@@ -524,6 +614,18 @@
                       <code>{failed}</code> · <code>{cooldown}</code> · <code>{elapsed}</code> ·
                       <code>{time}</code>
                     </span>
+                    <div class="chips-vars" id="notifyVars" aria-label="插入占位符">
+                      <button type="button" class="var-chip" data-var="{t}">{t} 标题</button>
+                      <button type="button" class="var-chip" data-var="{log}">{log} 正文</button>
+                      <button type="button" class="var-chip" data-var="{album}">{album} 书名</button>
+                      <button type="button" class="var-chip" data-var="{done}">{done} 已完成</button>
+                      <button type="button" class="var-chip" data-var="{total}">{total} 总数</button>
+                      <button type="button" class="var-chip" data-var="{left}">{left} 剩余</button>
+                      <button type="button" class="var-chip" data-var="{failed}">{failed} 失败</button>
+                      <button type="button" class="var-chip" data-var="{cooldown}">{cooldown} 冷却</button>
+                      <button type="button" class="var-chip" data-var="{elapsed}">{elapsed} 耗时</button>
+                      <button type="button" class="var-chip" data-var="{time}">{time} 时间</button>
+                    </div>
                     <div class="inline-actions">
                       <button class="btn sm" id="btnNotifySample">填入示例</button>
                       <button class="btn sm" id="btnNotifyTest">发送测试</button>
@@ -550,9 +652,12 @@
                     <div class="inline-actions" id="cookieImportWrap">
                       <button type="button" class="btn sm" id="btnCookieUpload">导入 PC 客户端数据库…</button>
                       <button type="button" class="btn sm" id="btnCookieFromClient" hidden>从本机 PC 客户端读取</button>
+                      <button type="button" class="btn sm" id="btnCookieVerify"
+                              title="用已保存的 Cookie 调一次账号接口，确认登录态和 VIP 是否有效">校验 Cookie</button>
                       <input type="file" id="f-cookie-db" accept=".db,.db-wal,.db-shm,.sqlite,.sqlite3" multiple hidden>
                       <span class="hint" id="cookieClientHint">NAS 部署也能用：上传 PC 上的 xima.db，免抓包</span>
                     </div>
+                    <span class="hint" id="cookieVerifyState"></span>
                     <span class="hint">数据库在 PC 的 <code>%APPDATA%\Ximalaya SetUp\db\xima.db</code>
                       （资源管理器地址栏粘 <code>%APPDATA%\Ximalaya SetUp\db</code> 回车）。客户端开着时
                       把同目录的 <code>xima.db-wal</code> 一起选上更好；本机跑在 Windows 上的控制台会多一个一键读取按钮。</span>
@@ -560,7 +665,8 @@
                       <code>1&amp;_token=…; web_login=…</code>，不要带 <code>Cookie:</code> 前缀</span>
                   </div>
                   <div class="field">
-                    <label>监听地址<span>改完要重启</span></label>
+                    <label>监听地址<span>改完要重启</span><span
+                      class="restart-tag" id="restartHost" hidden>重启后生效</span></label>
                     <!-- 输入框而不是下拉：配置里可能是某个具体内网 IP，下拉里
                          没有这个值时 value 设不上，静默停在 127.0.0.1，用户
                          一点保存就写回「仅本机」，远程访问自己就断了。 -->
@@ -573,11 +679,13 @@
                     <span class="hint">0.0.0.0 = 所有网卡；也可以填某块网卡的具体 IP</span>
                   </div>
                   <div class="field">
-                    <label>端口<span>改完要重启</span></label>
+                    <label>端口<span>改完要重启</span><span
+                      class="restart-tag" id="restartPort" hidden>重启后生效</span></label>
                     <input type="number" id="f-port" min="1024" max="65535" step="1">
                   </div>
                   <div class="field full">
-                    <label>访问口令<span>留空则不校验</span></label>
+                    <label>访问口令<span>留空则不校验</span><span
+                      class="restart-tag" id="restartToken" hidden>重启后生效</span></label>
                     <div class="secret">
                       <input type="password" id="f-token" autocomplete="new-password"
                              placeholder="局域网暴露时强烈建议设置">
@@ -617,6 +725,13 @@
            两张不相关的卡叠在一起。 -->
       <div class="save-bar">
         <button class="btn primary" id="btnSave">保存设置</button>
+        <button class="btn ghost" id="btnResetDefaults"
+                title="把表单恢复为出厂默认值（不会立即保存）">恢复默认值</button>
+        <button class="btn ghost" id="btnExportCfg"
+                title="导出配置为 JSON（不含 Cookie 与访问口令）">导出配置</button>
+        <button class="btn ghost" id="btnImportCfg"
+                title="从导出的配置文件导入">导入配置</button>
+        <input type="file" id="f-config-file" accept=".json,application/json" hidden>
         <!-- saveHint 与 cfgPath 必须平级：保存成功时会把 saveHint 的文本整体替换，
              曾经把 cfgPath 嵌在里面，结果一次保存就把它连子树一起抹掉，
              紧跟着的 loadSettings() 再写这个节点就报 null。 -->
@@ -631,17 +746,36 @@
           <h1>运行日志</h1>
           <p class="page-sub">实时滚动，最多留 800 行。要长期留存就去看容器日志（<code class="inline-code">docker logs</code>）。</p>
         </div>
-        <div class="page-actions">
+        <div class="page-actions log-actions">
+          <div class="job-filter" id="logLevel" role="group" aria-label="日志级别筛选">
+            <button class="seg on" data-level="all" aria-pressed="true">全部</button>
+            <button class="seg" data-level="alert" aria-pressed="false"
+                    title="只看 warn / error / stop 等需要留意的日志">提醒+</button>
+          </div>
           <label class="switch"><input type="checkbox" id="autoScroll" checked><span>自动滚动</span></label>
+          <button class="btn sm ghost" id="btnCopyLog" title="复制当前筛选后的日志">复制</button>
+          <button class="btn sm ghost" id="btnDownloadLog" title="把当前筛选后的日志存成文本文件">下载</button>
           <button class="btn sm ghost" id="btnClearLog">清屏</button>
         </div>
+      </div>
+      <div class="log-tools">
+        <label class="search-box" for="logSearch">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none"
+               stroke="currentColor" stroke-width="1.6" stroke-linecap="round"
+               aria-hidden="true"><circle cx="7" cy="7" r="4.2"/><path d="M10.3 10.3L13.5 13.5"/></svg>
+          <input type="search" id="logSearch" placeholder="搜索日志内容…"
+                 autocomplete="off" aria-label="搜索日志">
+        </label>
+        <span class="hint" id="logCount"></span>
+        <span class="spacer"></span>
+        <button class="btn sm primary" id="btnLogBottom" hidden>↓ 有新日志 · 回到底部</button>
       </div>
       <div class="logbox" id="logbox"><div class="logempty">还没有日志。点上方「全部开始」后，这里会实时滚动。</div></div>
     </section>
   </main>
 </div>
 
-<div id="toast"></div>
+<div id="toast" role="status" aria-live="polite"></div>
 <div id="modalRoot"></div>
 <!-- 页面结构。样式在 ui.css，脚本以 ui.js 为入口、按 ES module 拆在
      ui/ 下（core / jobs / settings / logs / board），由 server.py 直接回，

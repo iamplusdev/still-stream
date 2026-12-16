@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -108,6 +109,13 @@ def validate(template: str) -> None:
 
 _HINTED = False          # 每个进程只提示一次，自动调度每轮都喊会盖住真日志
 
+# 同一事件、同一专辑在短时间内的重复推送合并掉：自动调度一轮结束时可能连续
+# 触发「有失败集」和「命中风控」，或者一轮异常重试又发一遍，手机上一会儿收
+# 到三条几乎一样的消息。按进程内存去重，重启就忘，不需要持久化。
+DEDUPE_SECONDS = 90.0
+_DEDUPE_LOCK = threading.Lock()
+_DEDUPE: dict[tuple[str, str], float] = {}
+
 
 def warn_if_silent(cfg, log=None) -> None:
     """推送没开时说一句。
@@ -134,12 +142,15 @@ class Notifier:
     def __init__(self, url: str, body: str = DEFAULT_BODY, *,
                  timeout: float = DEFAULT_TIMEOUT,
                  events=("album_done", "album_failed", "risk"),
-                 log=None):
+                 log=None, dedupe: float = 0.0):
         self.url = str(url or "").strip()
         self.body = str(body or "").strip() or DEFAULT_BODY
         self.timeout = float(timeout or DEFAULT_TIMEOUT)
         self.events = set(events)
         self.log = log
+        # 默认 0 = 不去重（直接构造 Notifier 的调用与测试保持原样）；
+        # 配置驱动的推送默认合并 90 秒内的同类事件。
+        self.dedupe = float(dedupe or 0.0)
 
     # ---- 构造 ----
     @classmethod
@@ -154,7 +165,7 @@ class Notifier:
                   if flag and getattr(cfg, flag, False)]
         return cls(url, getattr(cfg, "notify_body", DEFAULT_BODY),
                    timeout=getattr(cfg, "notify_timeout", DEFAULT_TIMEOUT),
-                   events=events, log=log)
+                   events=events, log=log, dedupe=DEDUPE_SECONDS)
 
     # ---- 发 ----
     def wanted(self, event: str) -> bool:
@@ -164,6 +175,21 @@ class Notifier:
         """按订阅发一条；没订阅就什么都不做。**永不抛异常。**"""
         if event not in self.events:
             return
+        if self.dedupe > 0 and event != "test":
+            key = (event, str(fields.get("album_id") or title))
+            now = time.time()
+            with _DEDUPE_LOCK:
+                last = _DEDUPE.get(key, 0.0)
+                if last and now - last < self.dedupe:
+                    if self.log:
+                        self.log(f"[notify] 同类消息 {int(self.dedupe)} 秒内已发过，"
+                                 f"合并跳过：{title}")
+                    return
+                _DEDUPE[key] = now
+                if len(_DEDUPE) > 256:
+                    for k, t0 in list(_DEDUPE.items()):
+                        if now - t0 >= self.dedupe:
+                            _DEDUPE.pop(k, None)
         ok, detail = self.send(event, title, content, **fields)
         if self.log:
             head = f"[notify] {'已推送' if ok else '推送失败'}：{title}"

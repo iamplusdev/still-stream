@@ -13,14 +13,16 @@
 
 "use strict";
 
-import { $, store } from "./ui/core.js";
+import { $, store, api } from "./ui/core.js";
 import { refresh, startPolling } from "./ui/board.js";
 import { initJobs } from "./ui/jobs.js";
+import { initSearch } from "./ui/search.js";
 import { initTracks } from "./ui/tracks.js";
 import { initSettings, loadSettings } from "./ui/settings.js";
 import { initLogs } from "./ui/logs.js";
 
 initJobs({ refresh });
+initSearch();
 initTracks({ refresh });
 initSettings({ refresh });
 initLogs();
@@ -78,3 +80,38 @@ tabList.forEach((tab) => {
 refresh({ force: true });
 activateTab((location.hash || "#jobs").slice(1));
 if (!document.hidden) startPolling();
+
+// 页面内跳设置分区（任务页「去更新 Cookie」/「调整目录设置」走 location.hash）
+window.addEventListener("hashchange", () => {
+  activateTab((location.hash || "#jobs").slice(1));
+});
+
+/* ---------------- 新版本提醒 ---------------- */
+/* 启动后问一次：有新版本才在侧栏版本号旁亮一个小徽章，点开打开发布页。
+   离线、被墙、接口报错都安静——这只是提醒，不该打扰下载。 */
+(async function checkUpdate() {
+  try {
+    const r = await api("/api/update");
+    const badge = $("#verBadge");
+    if (!badge || !r || !r.has_update || !r.latest) return;
+    badge.hidden = false;
+    badge.textContent = `新版本 v${r.latest}`;
+    badge.title = `当前 v${r.current}，最新 v${r.latest}`
+      + (r.notes ? `\n${String(r.notes).slice(0, 300)}` : "")
+      + (r.url ? "\n点击打开发布页" : "");
+    badge.onclick = () => {
+      if (r.url) window.open(r.url, "_blank", "noopener");
+    };
+  } catch (_) { /* 静默 */ }
+})();
+
+/* ---------------- PWA：离线壳 ---------------- */
+/* Service Worker 只在安全上下文可用（https 或本机）；NAS 上纯 http 局域网
+   访问时浏览器不允许注册，这里直接跳过，不影响任何功能。 */
+if ("serviceWorker" in navigator
+    && (location.protocol === "https:" || location.hostname === "localhost"
+        || location.hostname === "127.0.0.1")) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  });
+}

@@ -17,17 +17,25 @@ import time
 import zlib
 from pathlib import Path
 
-from ..adapters.catalog import fetch_album_meta
+from .. import __version__, platform
+from .. import update as update_mod
+from ..adapters.catalog import _abs_url, _dig, fetch_album_meta
 from ..adapters.client_cookie import (ClientCookieError, cookie_from_db,
                                       cookie_from_upload, find_client_db)
+from ..adapters.cookies import (is_logged_in, load_cookies_from_config,
+                                to_header)
+from ..adapters.source_pc import PcSource
 from ..config import config_write_path, load_config, patch_config
 from ..disk import check as disk_check
-from ..domain.models import parse_album_id
+from ..domain.models import AlbumMeta, parse_album_id
+from ..library import meta_from_store, scan_gaps
+from ..maintenance import renumber_album
 from ..naming import album_folder, book_name, safe_name
 from ..net import HttpClient
 from ..notify import DEFAULT_BODY as DEFAULT_NOTIFY_BODY, Notifier, NotifyError
 from ..notify import validate as validate_notify
 from ..runner import MAX_TRIES
+from ..schedule import normalize_window, parse_window
 from ..store import STATES, Store
 from .view import (JOB_LABEL, TRACK_PAGE, eff_rate, mask, render_jobs,
                    render_settings, render_state, render_tracks)
@@ -167,6 +175,10 @@ class Api:
         # 刚识别过的专辑元信息：加入队列时直接复用。批量粘 10 个专辑就是
         # 10 次请求而不是 20 次，而「识别」这一步本来就查过。
         self._probe_cache: dict[str, tuple[float, object]] = {}
+        # 最近一次 Cookie 校验结果（设置页展示用）；换 Cookie 后清空。
+        self._cookie_status: dict | None = None
+        # 版本检查缓存：{ts, data}
+        self._update_cache: dict = {}
 
     # ---- 基础 ----
     def cfg(self):
@@ -186,6 +198,14 @@ class Api:
             return 200, {"jobs": self.jobs()}
         if path in ("/api/settings", "/api/settings/"):
             return 200, self.settings()
+        if path in ("/api/settings/export", "/api/settings/export/"):
+            return self.export_settings()
+        if path in ("/api/jobs/export", "/api/jobs/export/"):
+            return self.export_jobs()
+        if path in ("/api/update", "/api/update/"):
+            return self.update_check(query)
+        if path in ("/api/search", "/api/search/"):
+            return self.search_albums(query)
         if path in ("/api/logs", "/api/logs/"):
             try:
                 seq = int(query.get("since", "0") or 0)
@@ -210,6 +230,12 @@ class Api:
         # 路径段时会被当成「按 ID 加专辑」，retry-all 会变成一个专辑 ID。
         if path in ("/api/jobs/retry-all", "/api/jobs/retry-all/"):
             return self.retry_all()
+        if path in ("/api/jobs/import", "/api/jobs/import/"):
+            return self.import_jobs(body)
+        if path in ("/api/settings/import", "/api/settings/import/"):
+            return self.import_settings(body)
+        if path in ("/api/cookie/verify", "/api/cookie/verify/"):
+            return self.cookie_verify()
         if path.startswith("/api/tracks/"):
             rest = path[len("/api/tracks/"):].strip("/")
             parts = rest.split("/")
@@ -230,6 +256,12 @@ class Api:
             if len(parts) == 2 and parts[1] == "move":
                 to = str(body.get("to") or "top").lower()
                 return self.move_job(parts[0], to)
+            if len(parts) == 2 and parts[1] == "reconcile":
+                return self.reconcile_job(parts[0])
+            if len(parts) == 2 and parts[1] == "retry-failed":
+                return self.retry_failed_job(parts[0])
+            if len(parts) == 2 and parts[1] == "renumber":
+                return self.renumber_job(parts[0], body)
             if len(parts) == 1:
                 return self.add_album(parts[0])
         if path in ("/api/run", "/api/run/"):
@@ -302,7 +334,8 @@ class Api:
         # 只取一次线程状态：rev 与 payload 必须基于同一份快照，否则两次读取
         # 之间线程状态变化时，前端可能拿到「rev 是新的、内容是旧的」。
         st = self.worker.status()
-        rev = self._rev(cfg, rows, st)
+        disk = _disk_snapshot(cfg)
+        rev = self._rev(cfg, rows, st, disk)
         try:
             client_rev = int(query.get("rev", "-1") or -1)
         except ValueError:
@@ -310,10 +343,14 @@ class Api:
         if client_rev == rev:
             return 200, {"rev": rev, "unchanged": True}
 
+        state = render_state(cfg, rows, worker_status=st,
+                             config_path=self.config_path)
+        # 磁盘余量只在设置页要算一次 statvfs；任务页要在「快满了 / 已低于下限」
+        # 时提示「腾出多少空间可继续」，并进这里一起带下去。
+        state["disk"] = disk
         payload = {
             "rev": rev,
-            "state": render_state(cfg, rows, worker_status=st,
-                                  config_path=self.config_path),
+            "state": state,
             # 把已经取到的线程状态传进去，省掉一次 worker.status()——
             # 两处各查一次的话，「有没有在下」这件事可能读到两个时刻
             "jobs": render_jobs(cfg, rows, running=bool(st.get("running"))),
@@ -327,12 +364,19 @@ class Api:
             payload["logs"] = {"lines": lines, "last": last}
         return 200, payload
 
-    def _rev(self, cfg, rows: list[dict], st: dict | None = None) -> int:
+    def _rev(self, cfg, rows: list[dict], st: dict | None = None,
+             disk: dict | None = None) -> int:
         if st is None:
             st = self.worker.status()
         cur = st.get("current") or {}
         quota = st.get("quota") or {}
         budget = st.get("budget") or {}
+        schedule = st.get("schedule") or {}
+        disk_key = None
+        if disk is None:
+            disk = _disk_snapshot(cfg)
+        if disk.get("known"):
+            disk_key = int(round((disk.get("free_gb") or 0) * 10))
         # 时间类数字（熔断 / 冷却倒计时、配额等待、「本小时」滑动窗口）不会
         # 写库也不写日志：只要窗口里有时间戳或闸门还落着，就把 30 秒一格
         # 的时钟放进取指纹，倒计时与配额归零最多晚半分钟自己刷新。空闲且
@@ -352,6 +396,9 @@ class Api:
             len(rows),
             _db_stamp(Path(cfg.data_dir) / "tasks.db"),
             _config_stamp(self.config_path),
+            st.get("auth_error") or "",
+            bool(schedule.get("allowed", True)),
+            disk_key,
             int(time.time() // 30) if time_driven else 0,
         )
         # 同一进程里两侧算的是同一个值，但**不能**用内置 hash()：stamp 里有
@@ -361,8 +408,10 @@ class Api:
 
     def state(self) -> dict:
         cfg, rows = self._snapshot()
-        return render_state(cfg, rows, worker_status=self.worker.status(),
+        data = render_state(cfg, rows, worker_status=self.worker.status(),
                             config_path=self.config_path)
+        data["disk"] = _disk_snapshot(cfg)
+        return data
 
     def jobs(self) -> list[dict]:
         cfg, rows = self._snapshot()
@@ -380,6 +429,8 @@ class Api:
         # 自己跑在有客户端的 Windows 上才有意义）；「导入 PC 客户端数据库…」
         # 走上传，NAS / 远程部署也能用，不依赖这个标记。
         data["client_cookie"] = {"available": find_client_db() is not None}
+        # 最近一次「校验 Cookie」的结果（没校验过为 None），设置页直接展示
+        data["cookie"]["verify"] = self._cookie_status
         return data
 
     # ---- 识别（只读，不入队） ----
@@ -523,7 +574,7 @@ class Api:
         if paused and self.worker.current_album() == album_id:
             self.worker.pause()
             return 200, {"ok": True, "album_id": album_id,
-                         "message": "本集结束后暂停"}
+                         "message": "本集结束后暂停整条队列（下载线程只有一条）"}
         return 200, {"ok": True, "album_id": album_id,
                      "message": "已暂停" if paused else "已恢复"}
 
@@ -789,6 +840,7 @@ class Api:
         c = body.get("cookie") or {}
         n = body.get("notify") or {}
         t = body.get("net") or {}
+        sch = body.get("schedule") or {}
 
         updates: dict[str, dict] = {}
 
@@ -851,10 +903,19 @@ class Api:
 
         # cookie 只在填了完整串时才覆盖（前端展示的是掩码，原样回传会写坏）
         raw_cookie = str(c.get("value") or "").strip()
+        cookie_changed = False
         if raw_cookie and "……" not in raw_cookie:
             if len(raw_cookie) < 20:
                 return 400, {"error": "Cookie 太短，粘贴浏览器里完整那段"}
             updates.setdefault("cookie", {})["value"] = raw_cookie
+            cookie_changed = True
+
+        # 下载时段：留空 = 不限时段；填了就必须是 HH:MM-HH:MM
+        if "window" in sch:
+            raw_window = str(sch.get("window") or "").strip()
+            if raw_window and parse_window(raw_window) is None:
+                return 400, {"error": "下载时段格式应为 HH:MM-HH:MM（例如 23:00-07:00）；留空表示不限时段"}
+            updates["schedule"] = {"window": normalize_window(raw_window) if raw_window else ""}
 
         if n:
             cfg = self.cfg()
@@ -927,12 +988,21 @@ class Api:
         # 重启生效」——攒几次之后没人再信这句话。
         web_out = updates.get("web", {})
         restart = (("port" in web_out and web_out["port"] != before.web_port)
-                   or ("host" in web_out and web_out["host"] != before.web_host))
+                   or ("host" in web_out and web_out["host"] != before.web_host)
+                   or ("token" in web_out
+                       and web_out["token"] != before.web_token))
+        if cookie_changed:
+            # 换了 Cookie 之后旧的「已失效」提示和校验结果都不再可信
+            self._cookie_status = None
+            try:
+                self.worker.clear_auth_error()
+            except Exception:       # noqa: BLE001 - 清理提示失败不该影响保存
+                pass
         return 200, {
             "ok": True,
             "saved": updates,
             "restart_needed": restart,
-            "message": ("已保存。端口/监听地址改动需要重启服务生效"
+            "message": ("已保存。端口/监听地址/访问口令改动需要重启服务生效"
                         if restart else "已保存，下一轮下载生效"),
             "ts": time.time(),
         }
@@ -1008,11 +1078,470 @@ class Api:
                                   "容器里 /config 若是只读挂载，"
                                   "请在宿主机改，或去掉 compose 里的 :ro"}
         self.worker.log(log_text)
+        self._cookie_status = None
+        try:
+            self.worker.clear_auth_error()
+        except Exception:           # noqa: BLE001 - 清理提示失败不该影响导入
+            pass
         return 200, {
             "ok": True,
             "cookie": {"has_cookie": True, "masked": mask(cookie)},
             "message": message,
         }
+
+    # ---- Cookie 校验 ----
+    # 校验用轻量账号接口：能读到 uid/昵称/VIP 就说明登录态有效。接口地址
+    # 有多个候选，某个改了或挂了还能换下一个；全部失败按网络错误报。
+    COOKIE_CHECK_URLS = (
+        ("https://www.ximalaya.com/revision/main/getCurrentUser", None),
+        ("https://www.ximalaya.com/revision/user/getCurrentUser", None),
+        ("https://mobile.ximalaya.com/mobile/user/v2/info",
+         {"device": "iPhone", "version": "6.6.0"}),
+    )
+
+    def cookie_verify(self) -> tuple[int, object]:
+        cfg = self.cfg()
+        raw = cfg.cookie_string()
+        if not raw:
+            return 400, {"error": "还没有配置 Cookie，先粘贴或导入再校验"}
+        try:
+            cookies = load_cookies_from_config(cfg)
+        except Exception as e:          # noqa: BLE001
+            return 400, {"error": str(e)}
+        now = time.time()
+        if not is_logged_in(cookies):
+            result = {
+                "ok": False, "valid": False, "uid": "", "nickname": "",
+                "vip": False, "checked_at": now,
+                "message": "Cookie 里没有登录 token（1&_token），当前只是游客身份",
+            }
+            self._cookie_status = result
+            return 200, result
+
+        headers = {
+            "Cookie": to_header(cookies),
+            "Referer": "https://www.ximalaya.com/",
+            "Accept": "application/json, text/plain, */*",
+        }
+        http = HttpClient(cfg.impersonate, cfg.timeout, cfg.api_timeout)
+        last_err = ""
+        for url, params in self.COOKIE_CHECK_URLS:
+            try:
+                body = http.get_json(url, params, headers)
+            except Exception as e:      # noqa: BLE001 - 网络/解析失败换下一个
+                last_err = str(e)[:160]
+                continue
+            parsed = _parse_account(body)
+            if parsed is not None:
+                self._cookie_status = parsed
+                if parsed["valid"]:
+                    self.worker.clear_auth_error()
+                self.worker.log(
+                    f"[cookie] 校验：{parsed['message']}")
+                return 200, parsed
+            last_err = "接口没有返回可识别的账号信息"
+        self.worker.log(f"[cookie] 校验失败：{last_err}")
+        return 502, {"error": f"校验失败：{last_err or '网络不可达'}"}
+
+    # ---- 专辑搜索（尽力而为） ----
+    def search_albums(self, query: dict) -> tuple[int, object]:
+        """按书名/作者搜专辑，结果直接是可入队的识别卡形状。
+
+        喜马拉雅搜索接口不在公开文档里，字段名与风控策略都可能变：这里对
+        响应做宽容解析（多处候选字段/路径），失败时把真实原因回给前端，不
+        假装「没搜到」。
+        """
+        kw = str(query.get("kw") or "").strip()[:60]
+        if not kw:
+            return 400, {"error": "输入关键词再搜索"}
+        cfg = self.cfg()
+        http = HttpClient(cfg.impersonate, cfg.timeout, cfg.api_timeout)
+        headers = {
+            "Referer": platform.BASE + "/",
+            "Accept": "application/json, text/plain, */*",
+        }
+        candidates = (
+            (platform.BASE + "/revision/search/main",
+             {"kw": kw, "page": 1, "spellchecker": "true",
+              "condition": "relation", "rows": 10, "core": "album"}),
+            (platform.MOBILE_BASE + "/mobile/discovery/v1/search/album",
+             {"kw": kw, "page": 1, "rows": 10, "device": "iPhone",
+              "version": "6.6.0"}),
+        )
+        last_err = ""
+        rows: list[dict] = []
+        parsed_any = False
+        for url, params in candidates:
+            try:
+                body = http.get_json(url, params, headers)
+            except Exception as e:      # noqa: BLE001 - 换下一个候选接口
+                last_err = str(e)[:160]
+                continue
+            parsed = _parse_search(body)
+            if parsed is None:
+                last_err = "搜索接口没有返回可识别的专辑列表"
+                continue
+            parsed_any = True
+            rows = parsed
+            if rows:
+                break
+        if not parsed_any:
+            # 每个候选都调用失败或结构认不出来：如实报错，不假装「没搜到」
+            return 502, {"error": f"搜索失败：{last_err or '接口没有返回可识别的内容'}"}
+        store = self.store()
+        try:
+            jobs = {r["album_id"]: r for r in store.jobs()}
+        finally:
+            store.close()
+        per_hour = cfg.per_hour or 1
+        out = []
+        for r in rows[:10]:
+            job = jobs.get(r["album_id"]) or {}
+            state = job.get("state") or ""
+            r.update({
+                "eta_hours": (round(r["track_count"] / per_hour, 1)
+                              if r.get("track_count") else None),
+                "per_hour": per_hour,
+                "in_queue": bool(job),
+                "state": state,
+                "label": JOB_LABEL.get(state, ""),
+                "done_count": int(job.get("done_count") or 0),
+            })
+            out.append(r)
+        return 200, {"ok": True, "kw": kw, "results": out}
+
+    # ---- 版本检查 ----
+    def update_check(self, query: dict | None = None) -> tuple[int, object]:
+        now = time.time()
+        query = query or {}
+        force = str(query.get("force") or "") in ("1", "true", "yes")
+        cache = self._update_cache or {}
+        prev = cache.get("data") or {}
+        ttl = 24 * 3600 if prev.get("latest") else 3600
+        if not force and cache.get("ts") and now - cache["ts"] < ttl:
+            return 200, prev
+        try:
+            info = update_mod.fetch_latest()
+        except Exception as e:          # noqa: BLE001 - 查不到就当没有更新
+            data = {"current": __version__, "latest": "", "has_update": False,
+                    "url": "", "published_at": "", "notes": "",
+                    "checked_at": now, "error": str(e)[:200]}
+            self._update_cache = {"ts": now, "data": data}
+            return 200, data
+        latest = str(info.get("latest") or "")
+        data = {
+            "current": __version__, "latest": latest,
+            "has_update": update_mod.is_newer(latest, __version__),
+            "url": info.get("url", ""),
+            "published_at": info.get("published_at", ""),
+            "notes": info.get("notes", ""),
+            "checked_at": now, "error": "",
+        }
+        self._update_cache = {"ts": now, "data": data}
+        return 200, data
+
+    # ---- 配置 / 队列 导出导入 ----
+    def export_settings(self) -> tuple[int, object]:
+        """导出可分享的配置：**不含** Cookie 与访问口令。
+
+        一个是账号票据，一个是局域网控制台的门禁；导出的文件多半会发到
+        群里或丢进网盘备份，这两个字段绝不能跟着走。
+        """
+        cfg = self.cfg()
+        return 200, {
+            "app": "still-stream", "kind": "config",
+            "version": __version__, "exported_at": time.time(),
+            "excluded": ["cookie", "web.token"],
+            "config": {
+                "quality": {"prefer": cfg.quality, "level": cfg.level},
+                "rate": {"per_hour": cfg.per_hour,
+                         "sync_minutes": cfg.sync_minutes,
+                         "gap_min": cfg.gap_min, "gap_max": cfg.gap_max},
+                "risk": {"cooldown_min": cfg.cooldown_min,
+                         "cooldown_max": cfg.cooldown_max,
+                         "max_streak": cfg.max_risk_streak,
+                         "trip_cooldown_min": cfg.trip_cooldown_min},
+                "paths": {"library_dir": str(cfg.library_dir or ""),
+                          "staging_dir": str(cfg.staging_dir or ""),
+                          "min_free_gb": cfg.min_free_gb},
+                "web": {"host": cfg.web_host, "port": cfg.web_port,
+                        "auto_start": cfg.auto_start,
+                        "idle_seconds": cfg.idle_seconds},
+                "notify": {"enabled": cfg.notify_enabled,
+                           "url": cfg.notify_url,
+                           "timeout": cfg.notify_timeout,
+                           "body": cfg.notify_body,
+                           "on_done": cfg.notify_on_done,
+                           "on_failed": cfg.notify_on_failed,
+                           "on_risk": cfg.notify_on_risk,
+                           "on_paused": cfg.notify_on_paused,
+                           "on_start": cfg.notify_on_start},
+                "net": {"timeout": cfg.timeout,
+                        "api_timeout": cfg.api_timeout},
+                "schedule": {"window": cfg.download_window},
+            },
+        }
+
+    def import_settings(self, body: dict) -> tuple[int, object]:
+        """导入导出的配置文件。口令与 Cookie 即使出现在文件里也不接受。"""
+        payload = body.get("config")
+        if not isinstance(payload, dict):
+            payload = body.get("settings") if isinstance(body.get("settings"), dict) else body
+        allowed = ("quality", "rate", "risk", "paths", "web", "notify",
+                   "net", "schedule")
+        cfg_in = {k: payload[k] for k in allowed
+                  if isinstance(payload.get(k), dict)}
+        if not cfg_in:
+            return 400, {"error": "文件里没有可导入的配置段（quality/rate/risk/…）"}
+        if "web" in cfg_in:
+            # 导出的文件不带口令；就算有人手改塞进来也剥掉
+            cfg_in["web"] = {k: v for k, v in cfg_in["web"].items()
+                             if k in ("host", "port", "auto_start",
+                                      "idle_seconds")}
+            if not cfg_in["web"]:
+                cfg_in.pop("web")
+        if "paths" in cfg_in:
+            cfg_in["paths"] = {k: v for k, v in cfg_in["paths"].items()
+                               if k in ("library_dir", "staging_dir",
+                                        "min_free_gb")}
+        # 导入文件不应顺手改动登录态
+        cfg_in.pop("cookie", None)
+        if not cfg_in:
+            return 400, {"error": "文件里没有可导入的字段"}
+        status, res = self.save_settings(cfg_in)
+        if status == 200:
+            res["imported"] = True
+            res["message"] = ("已导入配置；端口/监听地址改动需要重启服务生效"
+                              if res.get("restart_needed")
+                              else "已导入配置，下一轮下载生效")
+        return status, res
+
+    def export_jobs(self) -> tuple[int, object]:
+        """导出队列（顺序 + 每本的标题/目录），用于备份或在另一台机器恢复。"""
+        store = self.store()
+        try:
+            rows = store.jobs()
+        finally:
+            store.close()
+        jobs = [{
+            "album_id": r["album_id"],
+            "title": r.get("title") or "",
+            "folder": r.get("folder") or "",
+            "total": r.get("track_count") or 0,
+            "state": r.get("state") or "",
+            "order_no": r.get("order_no") or 0,
+        } for r in rows]
+        return 200, {
+            "app": "still-stream", "kind": "queue",
+            "version": __version__, "exported_at": time.time(),
+            "jobs": jobs,
+        }
+
+    def import_jobs(self, body: dict) -> tuple[int, object]:
+        """导入队列：已有任务按导入的顺序重排，没有的补建为「排队」。
+
+        只恢复「任务列表与顺序」，不携带任何已下载章节——章节状态在各自
+        机器的 tasks.db 里，导出的队列文件里没有，也不该伪造。
+        """
+        items = body.get("jobs")
+        if not isinstance(items, list):
+            items = body.get("order")
+        if not isinstance(items, list) or not items:
+            return 400, {"error": "需要 jobs 数组（导出的队列文件）"}
+        store = self.store()
+        added = 0
+        order: list[str] = []
+        skipped = 0
+        try:
+            for it in items:
+                if isinstance(it, dict):
+                    raw = str(it.get("album_id") or "")
+                    title = str(it.get("title") or "")
+                    folder = str(it.get("folder") or "")
+                    try:
+                        total = int(it.get("total") or 0)
+                    except (TypeError, ValueError):
+                        total = 0
+                else:
+                    raw, title, folder, total = str(it), "", "", 0
+                try:
+                    album_id = parse_album_id(raw)
+                except Exception:       # noqa: BLE001 - 跳过非法条目
+                    skipped += 1
+                    continue
+                if album_id not in order:
+                    order.append(album_id)
+                if not store.job(album_id):
+                    if not folder and title:
+                        folder = album_folder(AlbumMeta(album_id=album_id,
+                                                        title=title))
+                    store.add_job(album_id, title=title, folder=folder,
+                                  total=total or 0)
+                    added += 1
+            if order:
+                store.apply_job_order(order)
+            final = store.ordered_job_ids()
+        finally:
+            store.close()
+        msg = f"已导入队列：新增 {added} 个任务，共 {len(final)} 个"
+        if skipped:
+            msg += f"（跳过 {skipped} 条无法识别的记录）"
+        return 200, {"ok": True, "added": added, "skipped": skipped,
+                     "order": final, "message": msg}
+
+    # ---- 书籍级维护（集级抽屉 / 任务卡入口） ----
+    def retry_failed_job(self, album_id: str) -> tuple[int, object]:
+        """只把这本书里失败的集放回队列（清零重试次数），不动已完成集。
+
+        和「重试整本」的区别：`retry_job` 会 requeue 所有 failed 集并改任务
+        状态；这里同样是只动 failed，但明确只处理失败集且给抽屉用。已完成
+        的集一集都不会重下。
+        """
+        store = self.store()
+        try:
+            if not store.job(album_id):
+                return 404, {"error": f"{album_id} 不在队列里"}
+            n = store.requeue(album_id, "failed", reset_tries=True)
+            if n and store.job_state(album_id) in ("done", "failed"):
+                store.set_job_state(album_id, "pending", note="")
+        finally:
+            store.close()
+        if not n:
+            return 200, {"ok": True, "album_id": album_id, "requeued": 0,
+                         "message": "这本书没有失败的集"}
+        return 200, {
+            "ok": True, "album_id": album_id, "requeued": n,
+            "message": f"已把 {n} 集失败集放回队列，点「开始」继续下载",
+        }
+
+    def reconcile_job(self, album_id: str) -> tuple[int, object]:
+        """重新对账：校验磁盘上的文件 + 重新拉一次章节目录补齐缺集。
+
+        「对账」两个方向都做：
+        - 库里 done、盘上文件却不见了的 → 退回 pending（`scan_gaps` + `reopen`）；
+        - 线上专辑新增了章节 → 通过 `PcSource.album` 拉全量目录 `sync_tracks`。
+        网络拉目录失败时，磁盘这一半仍然生效，并在 message 里说明。
+        """
+        try:
+            album_id = parse_album_id(album_id)
+        except Exception:       # noqa: BLE001
+            return 404, {"error": "专辑 ID 不合法"}
+        cfg = self.cfg()
+        store = self.store()
+        added = reopened = 0
+        sync_err = ""
+        counts: dict = {}
+        try:
+            if not store.job(album_id):
+                return 404, {"error": f"{album_id} 不在队列里"}
+            ghosts = scan_gaps(store, album_id)
+            if ghosts:
+                reopened = store.reopen([g.track_id for g in ghosts])
+            try:
+                http = HttpClient(cfg.impersonate, cfg.timeout, cfg.api_timeout)
+                with PcSource(cfg, http=http) as src:
+                    album = src.album(album_id)
+                total = len(album.tracks)
+                if album.tracks:
+                    added = store.sync_tracks(album_id, album.tracks)
+                    if album.title:
+                        store.upsert_album(album_id, title=album.title,
+                                           total=total)
+                    store.mark_synced(album_id)
+            except Exception as e:      # noqa: BLE001 - 网络问题只降级不报错
+                sync_err = str(e)[:160]
+            if (added or reopened) and store.job_state(album_id) in ("done",
+                                                                    "failed"):
+                store.set_job_state(album_id, "pending", note="重新对账后有待下集")
+            counts = store.counts(album_id)
+        finally:
+            store.close()
+        if sync_err and not (added or reopened):
+            return 502, {"error": f"重新对账失败：{sync_err}"}
+        bits = []
+        if added:
+            bits.append(f"新增 {added} 集")
+        if reopened:
+            bits.append(f"修复 {reopened} 集缺失文件")
+        detail = "、".join(bits) if bits else "章节与磁盘都对得上，没有缺集"
+        msg = f"对账完成：{detail}"
+        if sync_err:
+            msg += f"（线上章节同步失败：{sync_err}）"
+        self.worker.log(f"[reconcile] {album_id} {msg}")
+        return 200, {"ok": True, "album_id": album_id, "added": added,
+                     "reopened": reopened, "counts": counts,
+                     "warning": sync_err, "message": msg}
+
+    def renumber_job(self, album_id: str, body: dict) -> tuple[int, object]:
+        """按当前命名规则重排这本书已落地文件的编号与目录（支持预演）。"""
+        try:
+            album_id = parse_album_id(album_id)
+        except Exception:       # noqa: BLE001
+            return 404, {"error": "专辑 ID 不合法"}
+        dry = bool((body or {}).get("dry_run"))
+        cfg = self.cfg()
+        store = self.store()
+        try:
+            album = store.album(album_id)
+            if not album:
+                return 404, {"error": f"任务库里没有专辑 {album_id}"}
+            meta = meta_from_store(store, album_id)
+            folder = album_folder(meta)
+            total = int(album.get("total") or 0) or sum(
+                store.counts(album_id).values())
+            roots = [Path(p) for p in (
+                cfg.library_dir,
+                cfg.staging_dir or (Path(cfg.data_dir) / "staging"),
+            ) if p and Path(p).is_dir()]
+            # 从已记录的 path 反推实际目录：老命名规则留下的目录不能靠
+            # 当前规则去拼，否则找不到。
+            dirs: list[Path] = []
+            for row in store.all_tracks(album_id):
+                if not row.path:
+                    continue
+                p = Path(row.path)
+                for root in roots:
+                    try:
+                        rel = p.resolve().relative_to(root.resolve())
+                    except (ValueError, OSError):
+                        continue
+                    if len(rel.parts) >= 2:
+                        cand = root / rel.parts[0]
+                        if cand.is_dir() and cand not in dirs:
+                            dirs.append(cand)
+                    break
+            if not dirs:
+                dirs = [r / folder for r in roots if (r / folder).is_dir()]
+            if not dirs:
+                return 404, {"error": "找不到专辑目录（还没有已落地的音频文件）"}
+            moved = same = 0
+            conflicts = 0
+            for album_dir in dirs:
+                root = next((r for r in roots if _within(album_dir, [r])),
+                            album_dir.parent)
+                target = root / folder
+                budget = max(60, 240 - len(str(target)))
+                report = renumber_album(
+                    store, album_dir, total=total, max_chars=budget,
+                    dest_root=target, album_title=meta.title,
+                    dry_run=dry, log=lambda *_a, **_k: None)
+                moved += report.done
+                same += report.skipped
+                conflicts += len(report.collisions)
+            head = "预演：" if dry else ""
+            msg = (f"{head}改名 {moved} 个，已是新名 {same} 个，"
+                   f"冲突 {conflicts} 个")
+            if conflicts:
+                msg += "（冲突文件标题重复，未改名）"
+            if not dry:
+                self.worker.log(f"[renumber] {album_id} {msg}")
+            return 200, {
+                "ok": True, "album_id": album_id, "dry_run": dry,
+                "moved": moved, "same": same, "conflicts": conflicts,
+                "dirs": [str(d) for d in dirs], "message": msg,
+            }
+        finally:
+            store.close()
 
     def notify_test(self, body: dict) -> tuple[int, object]:
         """用表单里当前的值真发一条，不保存也能先验证。
@@ -1042,3 +1571,136 @@ class Api:
             "ok": ok, "detail": detail[:400], "url": url,
             "message": "已发出，去看看手机" if ok else f"发送失败：{detail[:120]}",
         }
+
+
+def _parse_search(body) -> list[dict] | None:
+    """宽容解析搜索响应；完全认不出结构（不是搜索接口的响应）时返回 None。"""
+    if not isinstance(body, dict):
+        return None
+    data = body.get("data") if isinstance(body.get("data"), dict) else body
+    docs = None
+    for path in (("album", "docs"), ("album", "list"), ("albums", "docs"),
+                 ("docs",), ("albums",), ("list",), ("album",)):
+        cur = data
+        for key in path:
+            if isinstance(cur, dict) and isinstance(cur.get(key), (list, dict)):
+                cur = cur.get(key)
+            else:
+                cur = None
+                break
+        if isinstance(cur, list):
+            docs = cur
+            break
+        if isinstance(cur, dict):
+            inner = cur.get("docs") or cur.get("list") or cur.get("albums")
+            if isinstance(inner, list):
+                docs = inner
+                break
+    if docs is None:
+        def walk(obj, depth=0):
+            if depth > 5:
+                return None
+            if isinstance(obj, dict):
+                for value in obj.values():
+                    found = walk(value, depth + 1)
+                    if found is not None:
+                        return found
+            elif isinstance(obj, list) and obj and isinstance(obj[0], dict):
+                if any(k in obj[0] for k in ("albumId", "tracks", "trackCount")):
+                    return obj
+            return None
+        docs = walk(data)
+    if not isinstance(docs, list):
+        # 空列表也算「认出了结构但没结果」（例如 data.album.docs = []）
+        if isinstance(data, dict) and any(
+                isinstance(data.get(k), dict) and "album" in str(k).lower()
+                for k in data):
+            return []
+        return None
+    out: list[dict] = []
+    seen: set[str] = set()
+    for d in docs:
+        if not isinstance(d, dict):
+            continue
+        aid = d.get("albumId") or d.get("id") or _dig(d, "albumId")
+        if aid in (None, "", 0, "0"):
+            continue
+        aid = str(aid)
+        if aid in seen:
+            continue
+        seen.add(aid)
+        title = str(d.get("title") or d.get("albumTitle")
+                    or _dig(d, "albumTitle") or "").strip()
+        author = str(d.get("author") or _dig(d, "author") or "").strip()
+        narrator = str(d.get("anchorName") or d.get("nickname")
+                       or _dig(d, "anchorName") or "").strip()
+        cover = _abs_url(str(d.get("coverPath") or d.get("coverLarge")
+                             or d.get("coverMiddle") or d.get("cover") or ""))
+        count_raw = (d.get("tracks") if not isinstance(d.get("tracks"), dict)
+                     else d["tracks"].get("totalCount"))
+        try:
+            count = int(count_raw or d.get("trackCount") or 0)
+        except (TypeError, ValueError):
+            count = 0
+        out.append({
+            "ok": True, "album_id": aid, "title": title,
+            "author": author, "narrator": narrator, "cover": cover,
+            "category": "", "finished": False, "track_count": count,
+            "total_from_cache": False, "avg_duration": 0, "total_seconds": 0,
+        })
+    return out
+
+
+def _truthy(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    return str(value or "").strip().lower() in ("1", "true", "yes", "vip", "svip")
+
+
+def _vip_flag(data) -> bool:
+    """从账号响应里尽量认出 VIP 状态：不同接口字段名不一样。"""
+    if not isinstance(data, dict):
+        return False
+    for key in ("isVip", "isVipUser", "isVipMember", "vipStatus", "vip",
+                "vipType", "vipLevel"):
+        v = _dig(data, key)
+        if isinstance(v, dict):
+            if any(_truthy(v.get(k)) for k in ("isVip", "status", "level")):
+                return True
+        elif _truthy(v):
+            return True
+    return False
+
+
+def _parse_account(body) -> dict | None:
+    """解析账号接口响应；完全认不出结构时返回 None（换下一个候选地址）。"""
+    if not isinstance(body, dict):
+        return None
+    ret = body.get("ret", body.get("code"))
+    data = body.get("data")
+    if not isinstance(data, dict):
+        data = body
+    inner = data.get("userInfo") if isinstance(data.get("userInfo"), dict) else data
+    uid = (_dig(inner, "uid") or _dig(inner, "userId") or _dig(inner, "id")
+           or _dig(data, "uid") or _dig(data, "userId"))
+    now = time.time()
+    if uid in (None, "", 0, "0"):
+        msg = str(body.get("msg") or body.get("message") or "").strip()
+        if ret not in (None, 0, 200, "0", "200") or body.get("error"):
+            return {"ok": False, "valid": False, "uid": "", "nickname": "",
+                    "vip": False, "checked_at": now,
+                    "message": "Cookie 已失效：" + (msg or "登录态无效")}
+        return {"ok": False, "valid": False, "uid": "", "nickname": "",
+                "vip": False, "checked_at": now,
+                "message": "Cookie 已失效或未登录（接口没返回账号信息）"}
+    nickname = str(_dig(inner, "nickname") or _dig(inner, "userName")
+                   or _dig(inner, "name") or "").strip()
+    vip = _vip_flag(inner) or _vip_flag(data)
+    who = nickname or f"UID {uid}"
+    return {
+        "ok": True, "valid": True, "uid": str(uid), "nickname": nickname,
+        "vip": vip, "checked_at": now,
+        "message": f"已登录 · {who}" + (" · VIP 会员" if vip else " · 普通用户"),
+    }

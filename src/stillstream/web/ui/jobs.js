@@ -5,7 +5,7 @@
 "use strict";
 
 import { $, el, store, api, toast, setStatus, fmtHours, fmtWhen,
-         mountModal } from "./core.js";
+         fmtClock, fmtBytes, iconButton, downloadText, mountModal } from "./core.js";
 import { openTracks } from "./tracks.js";
 
 let reload = () => {};
@@ -23,6 +23,8 @@ export function renderState(s) {
   // 熔断中：线程还活着，但一个请求都不发，等闸门到期。状态标签要说实话，
   // 否则界面写「运行中」、日志写「停手 4 小时」，用户只会更困惑。
   const tripped = !!quota.tripped || phase === "tripped";
+  const offhours = phase === "offhours";
+  const sched = s.schedule || {};
 
   if (!w.running) {
     setStatus("", "空闲");
@@ -36,6 +38,12 @@ export function renderState(s) {
     $("#btnAllStop").disabled = false;
   } else if (tripped) {
     setStatus("risk", "风控停手");
+    $("#btnAllStart").disabled = false;
+    $("#btnAllPause").disabled = true;
+    $("#btnAllStop").disabled = false;
+  } else if (offhours) {
+    // 下载时段外：线程活着但不发请求，手动点「全部开始」会立刻再检查一次时段
+    setStatus("cooling", "非下载时段");
     $("#btnAllStart").disabled = false;
     $("#btnAllPause").disabled = true;
     $("#btnAllStop").disabled = false;
@@ -59,6 +67,8 @@ export function renderState(s) {
   // 侧栏底部的版本号：排障时第一句就是「你装的是哪版」
   const ver = $("#appVersion");
   if (ver) ver.textContent = s.version ? "v" + s.version : "v–";
+
+  paintNotices(s);
 
   $("#sJobs").textContent = q.jobs ?? "–";
   $("#sDone").textContent = q.done ?? "–";
@@ -92,10 +102,19 @@ export function renderState(s) {
     // 剩余时间是秒，fmtHours 吃小时
     hintParts.push(`风控停手，约 ${fmtHours((quota.trip_left_sec || 0) / 3600)}后可重试`);
   }
+  if (offhours) {
+    const nxt = sched.next_change ? "，约 " + fmtClock(sched.next_change) + " 继续" : "";
+    hintParts.push(`非下载时段（允许 ${sched.window || "—"}）${nxt}`);
+  }
   // cap 是「每小时配额」，但真实的集速是配额和曲间抖动里较小的那个；
   // 报 ETA 的用后者，解释原因时才提配额，免得两个数字互相打架。
   const rate = q.rate || cap;
-  if (q.pending) hintParts.push(`剩余约 ${fmtHours(q.eta_hours)}（按 ${rate} 集/小时）`);
+  if (q.pending) {
+    let eta = `剩余约 ${fmtHours(q.eta_hours)}（按 ${rate} 集/小时）`;
+    const size = fmtBytes(q.left_bytes || 0);
+    if (size) eta += ` · 约 ${size}`;
+    hintParts.push(eta);
+  }
   const budget = w.budget;
   if (budget && budget.limit) {
     hintParts.push(budget.left > 0
@@ -106,7 +125,7 @@ export function renderState(s) {
 
   // 顶栏的迷你播报：原来那张「正在下载」大卡占掉半屏，信息量其实就这一行
   const tick = $("#ticker");
-  const waitingPhase = tripped || phase === "cooling" || phase === "quota";
+  const waitingPhase = tripped || phase === "cooling" || phase === "quota" || offhours;
   if (w.running && (cur.track_title || waitingPhase)) {
     const c = cur;
     const kicker = $("#nowKicker");
@@ -116,6 +135,11 @@ export function renderState(s) {
     if (tripped) {
       if (kicker) kicker.textContent = "风控停手";
       meta = `约 ${fmtHours((quota.trip_left_sec || 0) / 3600)}后可重试`;
+    } else if (offhours) {
+      if (kicker) kicker.textContent = "非下载时段";
+      titleText = "非下载时段，线程待命";
+      meta = `允许时段 ${sched.window || "—"}`
+        + (sched.next_change ? ` · 约 ${fmtClock(sched.next_change)} 继续` : "");
     } else if (phase === "cooling") {
       if (kicker) kicker.textContent = "冷却中";
       titleText = c.album_title || c.album_id || "等待冷却";
@@ -141,6 +165,36 @@ export function renderState(s) {
     paintNowCover(c.cover || "");
   } else {
     tick.hidden = true;
+  }
+}
+
+/* 登录态失效 / 磁盘低于下限：两条提示条都由这里切换。样式沿用 .resume，
+   只是图标动作不同；按钮的跳转在 initJobs 里绑定一次。 */
+function paintNotices(s) {
+  const auth = (s.auth && s.auth.error) || ((s.worker || {}).auth_error) || "";
+  const authBar = $("#authBar");
+  if (authBar) {
+    authBar.hidden = !auth;
+    if (auth) {
+      $("#authTitle").textContent = "登录态失效，下载已停手";
+      $("#authSub").textContent =
+        auth + " · 请到设置 → 账号与网络更新 Cookie（或重新导入 xima.db）";
+    }
+  }
+  const disk = s.disk || {};
+  const diskBar = $("#diskBar");
+  if (diskBar) {
+    const low = disk.known !== false && disk.ok === false;
+    diskBar.hidden = !low;
+    if (low) {
+      const floor = Number((s.settings_brief || {}).min_free_gb) || 0;
+      const free = Number(disk.free_gb) || 0;
+      const need = Math.max(0, floor - free);
+      $("#diskTitle").textContent = "磁盘空间不足，已暂停下载";
+      $("#diskSub").textContent =
+        `工作目录所在分区剩余 ${free.toFixed(1)} GB，低于下限 ${floor} GB；`
+        + `再腾出约 ${need.toFixed(1)} GB 即可继续（或调低剩余空间下限）`;
+    }
   }
 }
 
@@ -225,49 +279,62 @@ const ICON_MORE = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="
 
 /* 每张任务自己的按钮。语义刻意和网盘一致：
    - 能跑就显示「开始」（待下 / 已暂停 / 中途断了 / 失败重试前）
-   - 正在跑就显示「暂停」，且在跑的那张点暂停＝整体暂停（线程只有一条）
-   - 「删除」永远在最后，破坏性操作用红色并且要二次确认 */
+   - 正在跑显示「暂停队列」：单 worker 模式下一个任务在跑 = 整条队列在跑，
+     按钮叫「暂停」会让人以为只停这一本；点下去会明确告知「本集结束后暂停整条队列」
+   - 「删除」永远在最后，破坏性操作用红色并且要二次确认
+   排序模式开启时，卡片上直接铺开 置顶/上移/下移/置底 四个按钮（触屏也能排），
+   卡片右上角就不会再重复「置顶」和「更多」菜单。 */
 function actionButtons(job) {
   const wrap = el("div", "job-side");
   const mk = (html, cls, fn, title) => {
-    const b = el("button", "btn sm" + (cls ? " " + cls : ""), html);
-    b.innerHTML = html;                 // 允许内联 SVG 图标
-    if (title) { b.title = title; b.setAttribute("aria-label", title); }
-    b.draggable = false;                // 别让点按钮变成拖卡片
-    b.onclick = fn;
+    const isText = !/<svg/i.test(html);
+    const b = isText
+      ? el("button", "btn sm" + (cls ? " " + cls : ""), html)
+      : iconButton(html, cls, title || "", fn);
+    if (isText) {
+      if (title) { b.title = title; b.setAttribute("aria-label", title); }
+      b.onclick = fn;
+    }
+    if (isText) b.draggable = false;
     wrap.appendChild(b);
     return b;
   };
-  mk(ICON_UP, "icon-only", () => jobAction(job.album_id, "move", { to: "top" }),
-     "置顶：下一本就先下它");
-  // 触屏没有拖拽手柄：溢出菜单补齐上移 / 下移 / 置底，桌面端也能用。
-  const moreWrap = el("span", "job-more");
-  const moreBtn = el("button", "btn sm icon-only");
-  moreBtn.innerHTML = ICON_MORE;        // el() 的第三个参数是 textContent，图标要走 innerHTML
-  moreBtn.type = "button";
-  moreBtn.draggable = false;
-  moreBtn.title = "更多排序操作";
-  moreBtn.setAttribute("aria-label", moreBtn.title);
-  const menu = el("div", "job-menu");
-  menu.hidden = true;
-  for (const [label, to] of [["上移", "up"], ["下移", "down"], ["置底", "bottom"]]) {
-    const item = el("button", "", label);
-    item.type = "button";
-    item.onclick = (ev) => {
+  if (!sortMode) {
+    mk(ICON_UP, "icon-only", () => jobAction(job.album_id, "move", { to: "top" }),
+       "置顶：下一本就先下它");
+    // 触屏没有拖拽手柄：溢出菜单补齐上移 / 下移 / 置底，桌面端也能用。
+    const moreWrap = el("span", "job-more");
+    const moreBtn = iconButton(ICON_MORE, "icon-only", "更多排序操作");
+    moreBtn.setAttribute("aria-haspopup", "menu");
+    moreBtn.setAttribute("aria-expanded", "false");
+    const menu = el("div", "job-menu");
+    menu.hidden = true;
+    menu.setAttribute("role", "menu");
+    for (const [label, to] of [["上移", "up"], ["下移", "down"], ["置底", "bottom"]]) {
+      const item = el("button", "", label);
+      item.type = "button";
+      item.setAttribute("role", "menuitem");
+      item.onclick = (ev) => {
+        ev.stopPropagation();
+        menu.hidden = true;
+        moreBtn.setAttribute("aria-expanded", "false");
+        jobAction(job.album_id, "move", { to });
+      };
+      menu.appendChild(item);
+    }
+    moreBtn.onclick = (ev) => {
       ev.stopPropagation();
-      menu.hidden = true;
-      jobAction(job.album_id, "move", { to });
+      const open = menu.hidden;
+      document.querySelectorAll(".job-menu").forEach((m) => { m.hidden = true; });
+      document.querySelectorAll("[aria-haspopup='menu']").forEach((b) => {
+        b.setAttribute("aria-expanded", "false");
+      });
+      menu.hidden = !open;
+      moreBtn.setAttribute("aria-expanded", String(open));
     };
-    menu.appendChild(item);
+    moreWrap.append(moreBtn, menu);
+    wrap.appendChild(moreWrap);
   }
-  moreBtn.onclick = (ev) => {
-    ev.stopPropagation();
-    const open = menu.hidden;
-    document.querySelectorAll(".job-menu").forEach((m) => { m.hidden = true; });
-    menu.hidden = !open;
-  };
-  moreWrap.append(moreBtn, menu);
-  wrap.appendChild(moreWrap);
   if (job.state === "failed") {
     // 失败任务必须先把 failed 的章节重排回 pending，只改任务状态是跑不动的
     mk("重试", "", () => jobAction(job.album_id, "retry"));
@@ -276,12 +343,36 @@ function actionButtons(job) {
     // 不是「暂停」——对着一个没在跑的任务点暂停只会让人更糊涂。
     mk("开始", "primary", () => jobAction(job.album_id, "start"));
   } else if (job.state === "running") {
-    mk("暂停", "", () => jobAction(job.album_id, "pause"));
+    mk("暂停队列", "", () => jobAction(job.album_id, "pause"),
+       "下载线程只有一条：暂停这一张会在本集结束后暂停整条队列");
   } else if (job.state === "pending") {
     mk("开始", "", () => jobAction(job.album_id, "start"));
   }
   mk(ICON_TRASH, "danger icon-only", () => confirmRemove(job), "删除任务");
   return wrap;
+}
+
+/* 排序模式：卡片正文底部直接铺四个排序按钮，不依赖拖拽和溢出菜单。 */
+function sortBar(job) {
+  const bar = el("div", "job-sortbar");
+  for (const [label, to, title] of [
+    ["置顶", "top", "挪到队首，下一本就先下它"],
+    ["上移", "up", "往前挪一位"],
+    ["下移", "down", "往后挪一位"],
+    ["置底", "bottom", "挪到队尾最后下"],
+  ]) {
+    const b = el("button", "btn sm ghost", label);
+    b.type = "button";
+    b.draggable = false;
+    b.title = title;
+    b.setAttribute("aria-label", `${title}（${job.title || job.album_id}）`);
+    b.onclick = (ev) => {
+      ev.stopPropagation();
+      jobAction(job.album_id, "move", { to });
+    };
+    bar.appendChild(b);
+  }
+  return bar;
 }
 
 
@@ -311,6 +402,7 @@ function buildJob(job) {
   const id = el("span", "job-id", "#" + job.album_id);
   const countText = el("span");
   const etaText = el("span");
+  const sizeText = el("span", "job-size");
   const pctText = el("span", "job-pct");
   // 失败入口：「98%」这种进度最会骗人，剩下那几集已经放弃了也看不出来。
   // 有失败集才出现，点开是集级抽屉（哪几集、什么原因、单独重试）。
@@ -322,21 +414,23 @@ function buildJob(job) {
     openTracks(card.dataset.id, title.textContent || "");
   };
   const note = el("span", "job-note");
-  meta.append(id, countText, etaText, pctText, failBtn, note);
+  meta.append(id, countText, etaText, sizeText, pctText, failBtn, note);
 
   const bar = el("div", "bar");
   const fill = el("i");
   bar.appendChild(fill);
 
-  body.append(head, credits, meta, bar);
+  body.append(head, credits, meta);
+  if (sortMode) body.appendChild(sortBar(job));
+  body.appendChild(bar);
 
   const side = el("div", "job-side");
   card.append(grip, cover, body, side);
 
   bindDrag(card, job);
 
-  return { card, refs: { title, id, chip, credits, countText, etaText, pctText,
-                         failBtn, note, bar, fill, side, cover, grip },
+  return { card, refs: { title, id, chip, credits, countText, etaText, sizeText,
+                         pctText, failBtn, note, bar, fill, side, cover, grip },
            state: "" };
 }
 
@@ -360,9 +454,14 @@ function updateJob(node, job) {
   // 下完的任务「预计剩余」已经没有意义，那块位置改成说清什么时候下完的
   if (job.state === "done" && job.finished_at) {
     refs.etaText.textContent = "完成于 " + fmtWhen(job.finished_at);
+    refs.sizeText.textContent = job.done_bytes
+      ? "共 " + fmtBytes(job.done_bytes) : "";
     refs.pctText.textContent = "100%";
   } else {
     refs.etaText.textContent = job.eta_hours ? "约 " + fmtHours(job.eta_hours) : "";
+    // 剩余体积估算（按已下完集的平均大小）：让「还要等多久 / 多大」一起有数
+    const leftBytes = job.left_bytes || 0;
+    refs.sizeText.textContent = leftBytes ? "剩余约 " + fmtBytes(leftBytes) : "";
     refs.pctText.textContent = job.track_count
       ? Math.round(Math.max(0, Math.min(100, job.percent || 0))) + "%"
       : "";
@@ -396,7 +495,9 @@ function updateJob(node, job) {
 
   // 状态没变就别重建右侧：按钮只在「开始/暂停/重试」之间切。
   // 键里带上 interrupted——同样是 running，「真在下」和「已中断」要换按钮。
-  const chipKey = (job.interrupted ? "interrupted:" : "") + job.state;
+  // 排序模式也决定右侧有没有置顶/更多，一并纳入键里。
+  const chipKey = (job.interrupted ? "interrupted:" : "") + job.state
+    + (sortMode ? ":sort" : "");
   if (node.state !== chipKey) {
     node.state = chipKey;
     refs.side.innerHTML = "";
@@ -503,8 +604,18 @@ function emptyState() {
    挤到屏幕外面去。默认只看进行中，数量直接标在按钮上，不点进去也知道有几本。 */
 
 const FILTER_KEY = "ss.jobFilter";
+const SORT_KEY = "ss.sortMode";
+const DONE_KEY = "ss.doneOpen";
 const FILTERS = ["active", "done", "all"];
 const isDone = (job) => job.state === "done";
+const PAGE_SIZE = 50;            // 单页最多渲染这么多张卡，长队列靠「显示更多」翻
+
+function readBool(key) {
+  try { return localStorage.getItem(key) === "1"; } catch { return false; }
+}
+function saveBool(key, on) {
+  try { localStorage.setItem(key, on ? "1" : "0"); } catch { /* 隐私模式忽略 */ }
+}
 
 function readFilter() {
   try {
@@ -515,11 +626,28 @@ function readFilter() {
 }
 
 let filter = readFilter();
+let search = "";                // 关键词：匹配书名 / 作者 / 演播 / 编号
+let failOnly = false;           // 只看有失败集的任务
+let sortMode = readBool(SORT_KEY);   // 排序模式：卡片上直接铺排序按钮
+let doneOpen = readBool(DONE_KEY);   // 「全部」下已完成分组是否展开（默认折叠）
+let shownLimit = PAGE_SIZE;
 
 function visibleJobs() {
-  if (filter === "done") return store.jobs.filter(isDone);
-  if (filter === "active") return store.jobs.filter((j) => !isDone(j));
-  return store.jobs;
+  let list;
+  if (filter === "done") list = store.jobs.filter(isDone);
+  else if (filter === "active") list = store.jobs.filter((j) => !isDone(j));
+  else list = store.jobs.filter((j) => !isDone(j) || doneOpen);
+  if (failOnly) list = list.filter((j) => (j.failed_count || 0) > 0);
+  const kw = search.trim().toLowerCase();
+  if (kw) {
+    const terms = kw.split(/\s+/).filter(Boolean);
+    list = list.filter((j) => {
+      const hay = `${j.title || ""} ${j.author || ""} ${j.narrator || ""} `
+        + `${j.album_id || ""} ${j.folder || ""}`.toLowerCase();
+      return terms.every((t) => hay.includes(t));
+    });
+  }
+  return list;
 }
 
 function syncFilterButtons() {
@@ -530,6 +658,21 @@ function syncFilterButtons() {
   });
 }
 
+function syncToolbar() {
+  const failBtn = $("#btnFailOnly");
+  if (failBtn) {
+    failBtn.classList.toggle("on", failOnly);
+    failBtn.setAttribute("aria-pressed", String(failOnly));
+  }
+  const sortBtn = $("#btnSortMode");
+  if (sortBtn) {
+    sortBtn.classList.toggle("on", sortMode);
+    sortBtn.setAttribute("aria-pressed", String(sortMode));
+  }
+  const input = $("#jobSearch");
+  if (input && input.value !== search) input.value = search;
+}
+
 function setFilter(next) {
   if (!FILTERS.includes(next) || next === filter) return;
   filter = next;
@@ -538,12 +681,43 @@ function setFilter(next) {
   paintJobs(true);              // 换了口径，卡片缓存全作废
 }
 
-function filteredEmpty() {
-  const active = filter === "active";
+function clearLocalFilters() {
+  search = "";
+  failOnly = false;
+  syncToolbar();
+  paintJobs(true);
+}
+
+function filteredEmpty(all) {
   const box = el("div", "card empty");
-  box.innerHTML = active
-    ? `<b>没有进行中的任务</b><p>队列里的书都下完了，剩下的在「已完成」里。</p>`
-    : `<b>还没有已完成的任务</b><p>一本下完会自动归到这里，正在下的在「进行中」。</p>`;
+  if (all.length && (search.trim() || failOnly)) {
+    box.appendChild(el("b", "", "没有匹配的任务"));
+    const bits = [];
+    if (search.trim()) bits.push(`关键词「${search.trim()}」`);
+    if (failOnly) bits.push("只看有失败");
+    box.appendChild(el("p", "", `${bits.join(" + ")} 在「${
+      filter === "done" ? "已完成" : filter === "all" ? "全部" : "进行中"
+    }」里没有匹配结果。`));
+    const clear = el("button", "btn sm", "清除筛选");
+    clear.onclick = clearLocalFilters;
+    box.appendChild(clear);
+    return box;
+  }
+  const active = filter === "active";
+  if (filter === "all" && all.some(isDone) && !doneOpen) {
+    // 「全部」下已完成默认折叠：全下完时这里不能只写「还没有已完成的任务」
+    const n = all.filter(isDone).length;
+    box.appendChild(el("b", "", `已完成 ${n} 本已折叠`));
+    box.appendChild(el("p", "", "点下面的按钮展开已完成的书籍。"));
+    const open = el("button", "btn sm", `展开已完成（${n} 本）`);
+    open.onclick = () => { doneOpen = true; saveBool(DONE_KEY, true); paintJobs(true); };
+    box.appendChild(open);
+    return box;
+  }
+  box.appendChild(el("b", "", active ? "没有进行中的任务" : "还没有已完成的任务"));
+  box.appendChild(el("p", "", active
+    ? "队列里的书都下完了，剩下的在「已完成」里。"
+    : "一本下完会自动归到这里，正在下的在「进行中」。"));
   const go = el("button", "btn sm", active ? "查看已完成" : "查看进行中");
   go.onclick = () => setFilter(active ? "done" : "active");
   box.appendChild(go);
@@ -594,21 +768,37 @@ function paintJobs(reset = false) {
   badge.textContent = String(all.length - doneN || "");
   badge.classList.toggle("on", all.length > doneN);
 
+  // 排序模式影响卡片结构（多了排序条、少了置顶/更多），切换时必须整块重建
+  const sortKey = sortMode ? "sort" : "normal";
+  if (box.dataset.sort !== sortKey) {
+    box.dataset.sort = sortKey;
+    reset = true;
+  }
   if (reset) {
     jobNodes.clear();
     box.innerHTML = "";
   }
 
   const list = visibleJobs();
-  if (!list.length) {
+  const total = list.length;
+  const page = list.slice(0, shownLimit);
+  const doneToggle = $("#doneToggle");
+  const moreBtn = $("#jobsMore");
+
+  if (!total) {
     jobNodes.clear();
-    const node = all.length ? filteredEmpty() : emptyState();
-    // 每两秒重画一次空状态会让里面的按钮移位、点击落空，同一种就复用
+    // 每两秒重画一次空状态会让里面的按钮移位、点击落空，同一种就复用；
+    // 关键词 / 只看失败变了，空态内容也跟着变，所以一并放进 kind。
+    const kind = `${all.length ? filter : "none"}|${search.trim()}|${failOnly ? 1 : 0}|${doneOpen ? 1 : 0}`;
     const cur = box.querySelector(".empty");
-    if (cur && cur.dataset.kind === (all.length ? filter : "none")) return;
-    box.innerHTML = "";
-    node.dataset.kind = all.length ? filter : "none";
-    box.appendChild(node);
+    if (!cur || cur.dataset.kind !== kind) {
+      box.innerHTML = "";
+      const node = all.length ? filteredEmpty(all) : emptyState();
+      node.dataset.kind = kind;
+      box.appendChild(node);
+    }
+    if (doneToggle) doneToggle.hidden = true;
+    if (moreBtn) moreBtn.hidden = true;
     return;
   }
 
@@ -616,7 +806,7 @@ function paintJobs(reset = false) {
   if (empty) empty.remove();
 
   const alive = new Set();
-  list.forEach((job, index) => {
+  page.forEach((job, index) => {
     alive.add(job.album_id);
     let node = jobNodes.get(job.album_id);
     if (!node) {
@@ -631,12 +821,30 @@ function paintJobs(reset = false) {
   });
 
   for (const [id, node] of jobNodes) {
-    if (!alive.has(id)) {          // 任务被删了，或刚被筛掉
+    if (!alive.has(id)) {          // 任务被删了，或刚被筛掉 / 翻到下一页之外
       node.card.remove();
       jobNodes.delete(id);
     }
   }
-  while (box.children.length > list.length) box.removeChild(box.lastChild);
+  while (box.children.length > page.length) box.removeChild(box.lastChild);
+
+  // 「全部」口径下把已完成的折起来，长队列里不用一直往下滚
+  if (doneToggle) {
+    const showDone = filter === "all" && doneN > 0;
+    doneToggle.hidden = !showDone;
+    if (showDone) {
+      doneToggle.textContent = doneOpen
+        ? `收起已完成（${doneN} 本）`
+        : `展开已完成（${doneN} 本）`;
+      doneToggle.setAttribute("aria-expanded", String(doneOpen));
+    }
+  }
+  if (moreBtn) {
+    moreBtn.hidden = total <= shownLimit;
+    if (total > shownLimit) {
+      moreBtn.textContent = `显示更多（还有 ${total - page.length} 本）`;
+    }
+  }
 }
 
 /* ---------------- 任务操作 ---------------- */
@@ -727,7 +935,7 @@ async function previewRemove(job, oldMask) {
 const splitIds = (raw) =>
   raw.split(/[\s,，、]+/).map((s) => s.trim()).filter(Boolean);
 
-async function addOne(r) {
+export async function addOne(r) {
   const btn = r._btn;
   if (btn) btn.disabled = true;
   try {
@@ -751,7 +959,7 @@ async function addOne(r) {
   }
 }
 
-function probeCard(r) {
+export function probeCard(r) {
   const card = el("div", "card probe");
   const left = el("div");
   const head = el("div", "p-head");
@@ -819,7 +1027,7 @@ function probeCard(r) {
   return card;
 }
 
-function probeError(id, message) {
+export function probeError(id, message) {
   const card = el("div", "card probe err");
   const left = el("div");
   const head = el("div", "p-head");
@@ -950,9 +1158,103 @@ export function initJobs({ refresh }) {
     b.onclick = () => setFilter(b.dataset.filter);
   });
   syncFilterButtons();          // 上次停在哪个口径，这次就还是它
+  syncToolbar();
+  bindQueueTools();
   bindRunControls();
   // 点页面任意处收起任务卡的排序菜单
   document.addEventListener("click", () => {
     document.querySelectorAll(".job-menu").forEach((m) => { m.hidden = true; });
+    document.querySelectorAll("[aria-haspopup='menu']").forEach((b) => {
+      b.setAttribute("aria-expanded", "false");
+    });
   });
+  // Esc 也收起排序菜单（焦点还在菜单按钮上时）
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Escape") return;
+    document.querySelectorAll(".job-menu").forEach((m) => { m.hidden = true; });
+    document.querySelectorAll("[aria-haspopup='menu']").forEach((b) => {
+      b.setAttribute("aria-expanded", "false");
+    });
+  });
+}
+
+/* 队列工具条：搜索 / 只看有失败 / 排序模式 / 已完成折叠 / 显示更多 /
+   队列导入导出 / 两条提示条的跳转。绑定一次，状态都在模块级变量里。 */
+function bindQueueTools() {
+  const searchInput = $("#jobSearch");
+  if (searchInput) {
+    let timer = 0;
+    searchInput.addEventListener("input", () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        search = searchInput.value || "";
+        shownLimit = PAGE_SIZE;
+        paintJobs();
+      }, 120);
+    });
+  }
+  const failBtn = $("#btnFailOnly");
+  if (failBtn) failBtn.onclick = () => {
+    failOnly = !failOnly;
+    shownLimit = PAGE_SIZE;
+    syncToolbar();
+    paintJobs();
+  };
+  const sortBtn = $("#btnSortMode");
+  if (sortBtn) sortBtn.onclick = () => {
+    sortMode = !sortMode;
+    saveBool(SORT_KEY, sortMode);
+    shownLimit = PAGE_SIZE;
+    syncToolbar();
+    paintJobs();                 // dataset.sort 变化会触发整块重建
+  };
+  const doneToggle = $("#doneToggle");
+  if (doneToggle) doneToggle.onclick = () => {
+    doneOpen = !doneOpen;
+    saveBool(DONE_KEY, doneOpen);
+    shownLimit = PAGE_SIZE;
+    paintJobs(true);
+  };
+  const moreBtn = $("#jobsMore");
+  if (moreBtn) moreBtn.onclick = () => {
+    shownLimit += PAGE_SIZE;
+    paintJobs();
+  };
+  const fixCookie = $("#btnFixCookie");
+  if (fixCookie) fixCookie.onclick = () => {
+    location.hash = "#set-account";    // ui.js 监听 hashchange 切页并滚到分区
+  };
+  const goPaths = $("#btnGoPaths");
+  if (goPaths) goPaths.onclick = () => {
+    location.hash = "#set-paths";
+  };
+  const exportBtn = $("#btnQueueExport");
+  if (exportBtn) exportBtn.onclick = async () => {
+    try {
+      const r = await api("/api/jobs/export");
+      const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+      downloadText(`stillstream-queue-${stamp}.json`,
+        JSON.stringify(r, null, 2), "application/json");
+      toast(`已导出 ${(r.jobs || []).length} 个任务`);
+    } catch (e) { toast(e.message, "err"); }
+  };
+  const uploadBtn = $("#btnQueueImport");
+  const queueFile = $("#f-queue-file");
+  if (uploadBtn && queueFile) {
+    uploadBtn.onclick = () => { queueFile.value = ""; queueFile.click(); };
+    queueFile.onchange = async () => {
+      const f = (queueFile.files || [])[0];
+      if (!f) return;
+      try {
+        const data = JSON.parse(await f.text());
+        const r = await api("/api/jobs/import", { method: "POST", body: data });
+        toast(r.message || "已导入", "ok");
+        reload({ force: true });
+      } catch (e) {
+        toast("导入失败：" + e.message, "err");
+      } finally {
+        queueFile.value = "";
+      }
+    };
+  }
 }

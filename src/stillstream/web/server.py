@@ -29,14 +29,21 @@ MODULE_DIR = WEB_DIR / "ui"        # 前端 ES module：core / jobs / settings /
 # 静态资源：URL 路径 → (文件名, Content-Type)。
 # 入口 ui.js 与 ui.css 在这里写死；`ui/` 下的模块启动时扫一遍——新增一个
 # 模块不用回来改这张表，忘了登记的话页面会静默 404、只剩一个空壳。
+JS_TYPE = "application/javascript; charset=utf-8"
 ASSETS = {
     "/ui.css": ("ui.css", "text/css; charset=utf-8"),
     "/ui.js": ("ui.js", "application/javascript; charset=utf-8"),
     # 标签页图标：由 tools/make-favicon.py 按控制台侧栏 logo 生成（16/32/48/64/256
     # 五个尺寸打进同一个 ICO）。以前这里回 204 空响应，浏览器标签页是默认白纸图标。
     "/favicon.ico": ("favicon.ico", "image/x-icon"),
+    # PWA：主屏图标 + manifest + Service Worker（静态壳离线缓存，接口不缓存）
+    "/icon.svg": ("icon.svg", "image/svg+xml"),
+    "/icon-256.png": ("icon-256.png", "image/png"),
+    "/apple-touch-icon.png": ("apple-touch-icon.png", "image/png"),
+    "/manifest.webmanifest": ("manifest.webmanifest",
+                              "application/manifest+json; charset=utf-8"),
+    "/sw.js": ("sw.js", JS_TYPE),
 }
-JS_TYPE = "application/javascript; charset=utf-8"
 
 
 def load_assets() -> dict[str, tuple[bytes, str]]:
@@ -115,7 +122,8 @@ class Handler(BaseHTTPRequestHandler):
         asset = self.assets.get(path)
         if asset is not None:
             body, content_type = asset
-            self._send(200, body, content_type=content_type)
+            extra = {"Service-Worker-Allowed": "/"} if path == "/sw.js" else None
+            self._send(200, body, content_type=content_type, extra=extra)
             return
         if path.startswith("/api/"):
             if not self._authorized(query):
