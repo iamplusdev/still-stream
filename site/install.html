@@ -144,6 +144,10 @@ stillstream doctor                    # 自检：Cookie、登录态、传输指�
         NAS / 远程部署就在 PC 浏览器里选 PC 上的 <code>xima.db</code>（<code>%APPDATA%\Ximalaya SetUp\db\xima.db</code>）传上去；
         客户端开着时把同目录的 <code>xima.db-wal</code> 一起选上更好。控制台本身跑在 Windows 本机时还会多一个「从本机 PC 客户端读取」一键按钮。
         PC 上装了这套工具时也可以直接执行 <code>stillstream cookie</code>：整串 Cookie 会自动进剪贴板，再到控制台 Cookie 框粘贴保存。</p>
+        <p>电脑上<b>只装了官方 PC 客户端、没装这套工具</b>时，不用抓包也不用装 Python：把
+        <a href="get-cookie.ps1"><code>get-cookie.ps1</code></a> 整段贴进 PowerShell 回车，或执行
+        <code>&amp; ([scriptblock]::Create((irm https://iamplusdev.github.io/still-stream/get-cookie.ps1 -UseBasicParsing)))</code>，
+        Cookie 会复制到剪贴板，再到控制台 Cookie 框粘贴保存。</p>
       </div>
       <p>填完先探一集，再跑队：</p>
       <div class="code"><pre data-code="bash"><code>stillstream probe 836788992                  # 标定音质：这集到底能给到哪一档

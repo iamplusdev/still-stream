@@ -113,6 +113,14 @@ def check(root: Path) -> list[str]:
         if path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".svg", ".ico"}:
             if path.resolve() not in referenced:
                 errors.append(f"{path.relative_to(root).as_posix()} 没有被任何页面引用")
+
+    # 独立取 Cookie 脚本：site/ 那份给官网一条命令下载，tools/ 那份给仓库用户
+    # 直接跑；两份内容必须一致，改一份忘同步另一份就会线上线下行为不一样。
+    shipped = root / "get-cookie.ps1"
+    mirror = root.parent / "tools" / "get-cookie.ps1"
+    if shipped.is_file() and mirror.is_file():
+        if shipped.read_bytes() != mirror.read_bytes():
+            errors.append("site/get-cookie.ps1 与 tools/get-cookie.ps1 不一致，改一份要同步另一份")
     return errors
 
 
