@@ -242,7 +242,8 @@ function actionButtons(job) {
      "置顶：下一本就先下它");
   // 触屏没有拖拽手柄：溢出菜单补齐上移 / 下移 / 置底，桌面端也能用。
   const moreWrap = el("span", "job-more");
-  const moreBtn = el("button", "btn sm icon-only", ICON_MORE);
+  const moreBtn = el("button", "btn sm icon-only");
+  moreBtn.innerHTML = ICON_MORE;        // el() 的第三个参数是 textContent，图标要走 innerHTML
   moreBtn.type = "button";
   moreBtn.draggable = false;
   moreBtn.title = "更多排序操作";
