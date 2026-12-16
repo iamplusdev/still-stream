@@ -168,6 +168,16 @@ class Notifier:
                    events=events, log=log, dedupe=DEDUPE_SECONDS)
 
     # ---- 发 ----
+    def __call__(self, event: str, title: str, content: str, **fields) -> None:
+        """让 Notifier 实例也像函数一样可调用。
+
+        runner / pipeline 一路用 `_emit(notify, event, title, content, **fields)`
+        传进来，里面是 `notify(...)`；少了这个方法每次真实事件都会抛
+        TypeError，再被 `_emit` 的兜底 except 静默吞掉——设置页「发送测试」
+        走的是 `.test()` 所以看着正常，但下载过程的推送一条也发不出去。
+        """
+        self.emit(event, title, content, **fields)
+
     def wanted(self, event: str) -> bool:
         return event in self.events
 

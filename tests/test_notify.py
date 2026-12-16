@@ -113,6 +113,25 @@ def test_emit_skips_unsubscribed_and_never_raises(sink):
     bad.emit("risk", "标题", "正文")
 
 
+def test_notifier_is_callable_for_runner(sink):
+    """runner._emit 用 `notify(event, title, content, **fields)` 调用。
+
+    Notifier 没有 __call__ 时真实事件全部 TypeError 并被 _emit 静默吞掉，
+    只有 `.test()` 能发——这里把那条链路钉住。
+    """
+    logs: list[str] = []
+    n = Notifier(sink.url, DEFAULT_BODY, timeout=5,
+                 events={"album_done"}, log=logs.append)
+    assert callable(n)
+    n("album_done", "《三体》下载完成", "全部 2632 集已入库。",
+      album="三体", album_id="1", done=2632, total=2632)
+    assert len(sink.requests) == 1
+    assert logs and "已推送" in logs[0]
+    # 没订阅的事件不发送
+    n("risk", "命中风控", "冷却 60 分钟", album_id="1")
+    assert len(sink.requests) == 1
+
+
 # ---------- 配置 ----------
 def test_from_config_respects_switch_and_flags(tmp_path):
     cfg = Config()
