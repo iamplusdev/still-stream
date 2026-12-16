@@ -142,6 +142,7 @@ min_free_gb = 2   # 余量低于它停手；0 = 不检查</code></pre></div>
         <thead><tr><th>命令</th><th>作用</th></tr></thead>
         <tbody>
           <tr><td><code>doctor</code></td><td>自检配置与链路（<code>--sign</code> 顺带测一次签名上报）</td></tr>
+          <tr><td><code>cookie</code></td><td>PC 上执行：读本机官方 PC 客户端的会话 Cookie，打印并复制到剪贴板，到控制台 Cookie 框粘贴保存（<code>--no-copy</code> / <code>--db</code>）</td></tr>
           <tr><td><code>probe &lt;trackId&gt;</code></td><td>列出某集全部可用音质档位，只发一两个请求——<b>查风控时用它，别反复点开始</b></td></tr>
           <tr><td><code>fetch &lt;trackId&gt;</code></td><td>下载单集，验证音质/链路（<code>--dry-run</code> 只列地址）</td></tr>
           <tr><td><code>album &lt;albumId&gt;</code></td><td>列出专辑章节与元信息</td></tr>
