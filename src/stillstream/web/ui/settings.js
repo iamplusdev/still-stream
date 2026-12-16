@@ -65,10 +65,12 @@ export async function loadSettings() {
       ? "已保存：" + s.cookie.masked + "（留空表示不改）"
       : "粘贴 Cookie 整串（VIP 集需要）";
     $("#cookieState").textContent = s.cookie.has_cookie ? "已配置" : "未配置，VIP 集可能拿不到地址";
-    // 读本机客户端库只对跑在 Windows 本机的控制台有意义：容器/NAS 上
-    // 没有那个文件，按钮直接藏掉，别让人点出一个「找不到」。
-    const cookieWrap = $("#cookieFromClientWrap");
-    if (cookieWrap) cookieWrap.hidden = !(s.client_cookie && s.client_cookie.available);
+    // 一键读本机客户端库只对跑在 Windows 本机的控制台有意义：容器/NAS 上
+    // 没有那个文件，按钮藏掉；「导入 PC 客户端数据库…」走上传，始终显示。
+    const localCookieBtn = $("#btnCookieFromClient");
+    if (localCookieBtn) {
+      localCookieBtn.hidden = !(s.client_cookie && s.client_cookie.available);
+    }
 
     /* 两档超时：表单里存的是显式值（取地址 0 = 自动）。生效值另给一行，
        否则填 0 的人看不出到底在等几秒。 */
@@ -261,32 +263,76 @@ export function initSettings({ refresh }) {
     $("#notifyTestHint").textContent = "已填入示例，记得把 secret 换成自己的";
   };
   $("#btnNotifyTest").onclick = testNotify;
-  // 从本机 PC 客户端库读 Cookie：服务端直接写配置，只回掩码，不把
-  // 明文 Cookie 回传浏览器。读到后不用重新 loadSettings——那会把用户
-  // 正在改的其他字段冲掉，只更新 Cookie 这一格。
+  // PC 客户端数据库导入（免抓包）：两条路共用一个落点——
+  // 1) 本机 Windows 部署：服务端直接读本机客户端库；
+  // 2) NAS / 远程部署：浏览器把 PC 上的 xima.db（可带 -wal/-shm）上传给服务端。
+  // 服务端解析后直接写配置，只回掩码，不把明文 Cookie 回传浏览器。读到后
+  // 不用重新 loadSettings()——那会把用户正在改的其他字段冲掉，只更新
+  // Cookie 这一格。
+  const cookieHint = $("#cookieClientHint");
+  const applyCookieImported = (r, fallback) => {
+    const masked = (r.cookie && r.cookie.masked) || "";
+    if (cookieHint) cookieHint.textContent = r.message || fallback;
+    const field = $("#f-cookie");
+    if (field) {
+      field.value = "";
+      field.placeholder = masked ? `已保存：${masked}（留空表示不改）` : "已导入并保存";
+    }
+    $("#cookieState").textContent = "已配置";
+    toast(r.message || fallback, "ok");
+    reload({ force: true });
+  };
   const cookieBtn = $("#btnCookieFromClient");
   if (cookieBtn) {
     cookieBtn.onclick = async () => {
-      const hint = $("#cookieClientHint");
       cookieBtn.disabled = true;
-      if (hint) hint.textContent = "读取中…";
+      if (cookieHint) cookieHint.textContent = "读取中…";
       try {
         const r = await api("/api/cookie/from-client", { method: "POST", body: {} });
-        const masked = (r.cookie && r.cookie.masked) || "";
-        if (hint) hint.textContent = r.message || "已读取并保存";
-        const field = $("#f-cookie");
-        if (field) {
-          field.value = "";
-          field.placeholder = masked ? `已保存：${masked}（留空表示不改）` : "已读取并保存";
-        }
-        $("#cookieState").textContent = "已配置";
-        toast(r.message || "已从本机客户端读取 Cookie", "ok");
-        reload({ force: true });
+        applyCookieImported(r, "已从本机 PC 客户端读取并保存 Cookie");
       } catch (e) {
-        if (hint) hint.textContent = e.message;
+        if (cookieHint) cookieHint.textContent = e.message;
         toast(e.message, "err");
       } finally {
         cookieBtn.disabled = false;
+      }
+    };
+  }
+  const uploadBtn = $("#btnCookieUpload");
+  const dbFile = $("#f-cookie-db");
+  if (uploadBtn && dbFile) {
+    const readAsBase64 = (file) => new Promise((resolve, reject) => {
+      const fr = new FileReader();
+      fr.onload = () => {
+        const text = String(fr.result || "");
+        const comma = text.indexOf(",");
+        resolve(comma >= 0 ? text.slice(comma + 1) : text);
+      };
+      fr.onerror = () => reject(new Error(`读取 ${file.name} 失败`));
+      fr.readAsDataURL(file);
+    });
+    uploadBtn.onclick = () => { dbFile.value = ""; dbFile.click(); };
+    dbFile.onchange = async () => {
+      const picked = Array.from(dbFile.files || []);
+      if (!picked.length) return;
+      uploadBtn.disabled = true;
+      if (cookieHint) {
+        cookieHint.textContent = picked.length > 1
+          ? `读取 ${picked.length} 个文件…` : "读取中…";
+      }
+      try {
+        const files = [];
+        for (const f of picked) {
+          files.push({ name: f.name, data: await readAsBase64(f) });
+        }
+        const r = await api("/api/cookie/from-db", { method: "POST", body: { files } });
+        applyCookieImported(r, "已从客户端数据库导入并保存 Cookie");
+      } catch (e) {
+        if (cookieHint) cookieHint.textContent = e.message;
+        toast(e.message, "err");
+      } finally {
+        uploadBtn.disabled = false;
+        dbFile.value = "";
       }
     };
   }

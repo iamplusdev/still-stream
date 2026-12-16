@@ -11,13 +11,15 @@
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import time
 import zlib
 from pathlib import Path
 
 from ..adapters.catalog import fetch_album_meta
 from ..adapters.client_cookie import (ClientCookieError, cookie_from_db,
-                                      find_client_db)
+                                      cookie_from_upload, find_client_db)
 from ..config import config_write_path, load_config, patch_config
 from ..disk import check as disk_check
 from ..domain.models import parse_album_id
@@ -259,6 +261,8 @@ class Api:
             return self.notify_test(body)
         if path in ("/api/cookie/from-client", "/api/cookie/from-client/"):
             return self.cookie_from_client()
+        if path in ("/api/cookie/from-db", "/api/cookie/from-db/"):
+            return self.cookie_from_uploaded(body)
         return 404, {"error": "not found"}
 
     def delete(self, path: str, query: dict) -> tuple[int, object]:
@@ -372,8 +376,9 @@ class Api:
         # 直接看到「现在就剩多少」，否则「至少留 2 GB」是句没有参照的话。
         data["paths"]["min_free_gb"] = cfg.min_free_gb
         data["paths"]["disk"] = _disk_snapshot(cfg)
-        # 设置页据此决定显不显示「从本机 PC 客户端读取」按钮；容器/NAS
-        # 部署的机器上没有客户端库，按钮直接不出现，免得点了以为坏了。
+        # 设置页据此决定显不显示「从本机 PC 客户端读取」按钮（只有控制台
+        # 自己跑在有客户端的 Windows 上才有意义）；「导入 PC 客户端数据库…」
+        # 走上传，NAS / 远程部署也能用，不依赖这个标记。
         data["client_cookie"] = {"available": find_client_db() is not None}
         return data
 
@@ -935,21 +940,66 @@ class Api:
     def cookie_from_client(self) -> tuple[int, object]:
         """从本机 PC 客户端的 xima.db 读登录 Cookie 并直接写进配置。
 
-        不把整串 Cookie 回传给浏览器：设置页本来就只显示掩码，这个口子
-        要是把明文吐回响应，能打开控制台的人就能顺手导出账号票据。
         Windows 上客户端把 `1&_token` 等明文存在 `%APPDATA%\\Ximalaya
-        SetUp\\db\\xima.db` 的 Cookie 表，比抓包简单得多。
+        SetUp\\db\\xima.db` 的 Cookie 表，比抓包简单得多。容器 / NAS 上没
+        这个文件，走上传接口 `cookie_from_uploaded`。
         """
         db = find_client_db()
         if db is None:
             return 400, {"error": "这台机器上没找到喜马拉雅 PC 客户端的数据"
                                   "（%APPDATA%\\Ximalaya SetUp\\db\\xima.db）。"
-                                  "控制台跑在 Docker/NAS 时读不到客户端，"
-                                  "请从设置页粘贴 Cookie 整串。"}
+                                  "控制台跑在 NAS / Docker 时读不到 PC 上的客户端，"
+                                  "请点「导入 PC 客户端数据库…」上传 PC 的 xima.db。"}
         try:
             cookie = cookie_from_db(db)
         except ClientCookieError as e:
             return 400, {"error": str(e)}
+        return self._store_cookie(
+            cookie,
+            "[cookie] 已从本机 PC 客户端读取并保存 Cookie（设置 → 账号与网络）",
+            "已从本机 PC 客户端读取并保存 Cookie，下一轮下载生效")
+
+    def cookie_from_uploaded(self, body: dict) -> tuple[int, object]:
+        """解析浏览器上传的 xima.db（JSON 里 base64），读出 Cookie 写配置。
+
+        NAS / 远程部署的标准入口：服务端拿不到 PC 的 APPDATA，由用户在 PC
+        浏览器里选文件传上来。只回掩码，不回传整串明文；解析失败不改配置。
+        """
+        items = body.get("files")
+        if not isinstance(items, list) or not items:
+            return 400, {"error": "没有收到要导入的数据库文件"}
+        files: list[tuple[str, bytes]] = []
+        for it in items:
+            if not isinstance(it, dict):
+                return 400, {"error": "files 每一项要带 name 和 data"}
+            name = str(it.get("name") or "").strip()
+            data = it.get("data")
+            if not isinstance(data, str):
+                return 400, {"error": f"{name or '文件'} 缺少 data"}
+            if data.startswith("data:") and "," in data[:100]:
+                data = data.split(",", 1)[1]
+            try:
+                raw = base64.b64decode("".join(data.split()), validate=True)
+            except (binascii.Error, ValueError):
+                return 400, {"error": f"{name or '文件'} 不是合法的 base64 数据"}
+            files.append((name, raw))
+        try:
+            cookie = cookie_from_upload(files)
+        except ClientCookieError as e:
+            return 400, {"error": str(e)}
+        return self._store_cookie(
+            cookie,
+            "[cookie] 已从上传的 PC 客户端数据库导入并保存 Cookie"
+            "（设置 → 账号与网络）",
+            "已从上传的 PC 客户端数据库导入并保存 Cookie，下一轮下载生效")
+
+    def _store_cookie(self, cookie: str, log_text: str,
+                      message: str) -> tuple[int, object]:
+        """把导入的 Cookie 写进配置；只回掩码，**不回传整串明文**。
+
+        设置页本来就只显示掩码，这些口子要是把明文吐回响应，能打开控制台
+        的人就能顺手导出账号票据。
+        """
         path = Path(self.config_path)
         try:
             patch_config(path, {"cookie": {"value": cookie}})
@@ -957,12 +1007,11 @@ class Api:
             return 409, {"error": f"配置文件不可写：{path}（{e.strerror or e}）。"
                                   "容器里 /config 若是只读挂载，"
                                   "请在宿主机改，或去掉 compose 里的 :ro"}
-        self.worker.log("[cookie] 已从本机 PC 客户端读取并保存 Cookie"
-                        "（设置 → 账号与网络）")
+        self.worker.log(log_text)
         return 200, {
             "ok": True,
             "cookie": {"has_cookie": True, "masked": mask(cookie)},
-            "message": "已从本机 PC 客户端读取并保存 Cookie，下一轮下载生效",
+            "message": message,
         }
 
     def notify_test(self, body: dict) -> tuple[int, object]:

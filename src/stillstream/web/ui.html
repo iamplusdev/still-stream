@@ -547,10 +547,15 @@
                     <label>Cookie<span id="cookieState"></span></label>
                     <textarea id="f-cookie" spellcheck="false"
                       placeholder="粘贴浏览器 F12 → Network → 任意请求里的 Cookie 整串"></textarea>
-                    <div class="inline-actions" id="cookieFromClientWrap">
-                      <button type="button" class="btn sm" id="btnCookieFromClient">从本机 PC 客户端读取</button>
-                      <span class="hint" id="cookieClientHint">客户端已登录时可直接导入，不用抓包</span>
+                    <div class="inline-actions" id="cookieImportWrap">
+                      <button type="button" class="btn sm" id="btnCookieUpload">导入 PC 客户端数据库…</button>
+                      <button type="button" class="btn sm" id="btnCookieFromClient" hidden>从本机 PC 客户端读取</button>
+                      <input type="file" id="f-cookie-db" accept=".db,.db-wal,.db-shm,.sqlite,.sqlite3" multiple hidden>
+                      <span class="hint" id="cookieClientHint">NAS 部署也能用：上传 PC 上的 xima.db，免抓包</span>
                     </div>
+                    <span class="hint">数据库在 PC 的 <code>%APPDATA%\Ximalaya SetUp\db\xima.db</code>
+                      （资源管理器地址栏粘 <code>%APPDATA%\Ximalaya SetUp\db</code> 回车）。客户端开着时
+                      把同目录的 <code>xima.db-wal</code> 一起选上更好；本机跑在 Windows 上的控制台会多一个一键读取按钮。</span>
                     <span class="hint">留空表示不改，填了完整串才会覆盖（这里只显示掩码）。形如
                       <code>1&amp;_token=…; web_login=…</code>，不要带 <code>Cookie:</code> 前缀</span>
                   </div>

@@ -228,6 +228,9 @@ code, kbd { font-family: var(--mono); }
 .btn:hover { background: var(--bg-sub); }
 .btn:active { transform: translateY(1px); }
 .btn:disabled { opacity: .42; cursor: not-allowed; }
+/* .btn 的 display:inline-flex 会盖掉 hidden 属性的 UA 样式，显式写回来：
+   没有本机客户端的机器（NAS / Docker）上「从本机 PC 客户端读取」才真隐藏。 */
+.btn[hidden], .inline-actions input[hidden] { display: none; }
 .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .btn.primary {
   background: var(--accent); border-color: transparent; color: var(--on-accent);

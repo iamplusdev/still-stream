@@ -78,12 +78,12 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, status: int, payload) -> None:
         self._send(status, payload, content_type="application/json; charset=utf-8")
 
-    def _body(self) -> dict:
+    def _body(self, limit: int = 2 * 1024 * 1024) -> dict:
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             return {}
-        if length <= 0 or length > 2 * 1024 * 1024:
+        if length <= 0 or length > limit:
             return {}
         raw = self.rfile.read(length)
         try:
@@ -144,7 +144,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json(401, {"error": "需要访问口令（X-Stillstream-Token）"})
             return
         try:
-            status, payload = self.api.post(path, query, self._body())
+            # 导入 PC 客户端 xima.db 走 JSON + base64，几十 KB 起、上限放到
+            # 能装下 8 MB 的库（base64 膨胀约 1.34 倍，留点余量）。
+            limit = (24 * 1024 * 1024
+                     if path.rstrip("/") == "/api/cookie/from-db"
+                     else 2 * 1024 * 1024)
+            status, payload = self.api.post(path, query, self._body(limit))
         except Exception as e:      # noqa: BLE001 - 接口异常要回 500 而不是断连
             self.api.worker.log(f"[error] {path} 处理失败：{e}")
             status, payload = 500, {"error": str(e)}

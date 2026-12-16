@@ -113,12 +113,12 @@ stillstream doctor                    # 自检：Cookie、登录态、传输指�
 ### 第一次用：把 Cookie 填进去
 
 登录 [喜马拉雅网页版](https://www.ximalaya.com)，F12 → Network → 随便点一个
-`ximalaya.com` 请求 → 复制整条 `Cookie`。三种填法选一种：
+`ximalaya.com` 请求 → 复制整条 `Cookie`。四种填法选一种：
 
 | 方式 | 怎么做 |
 |---|---|
 | 网页（推荐） | 设置 → 账号与网络 → 粘进 Cookie → 保存 |
-| 本机 PC 客户端 | Windows 上官方客户端已登录时，设置页点「从本机 PC 客户端读取」直接导入（免抓包） |
+| PC 客户端（免抓包） | 官方客户端已登录时：控制台跑在 Windows 本机点「从本机 PC 客户端读取」；NAS / 远程部署点「导入 PC 客户端数据库…」，选 PC 上的 `%APPDATA%\Ximalaya SetUp\db\xima.db` |
 | 配置文件 | `config.toml` 里 `[cookie] value = "…"` |
 | 环境变量 | `STILLSTREAM_COOKIE='…'`（容器里用 `-e`） |
 

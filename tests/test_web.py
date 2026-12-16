@@ -1788,3 +1788,55 @@ def test_cookie_from_local_client_reports_missing_client(server, monkeypatch):
     assert status == 400
     assert "PC 客户端" in body["error"]
     assert load_config(cfg).cookie == ""
+
+
+def test_cookie_upload_works_without_local_client(server, monkeypatch):
+    """NAS / 容器部署：本机没有客户端库，上传 PC 的 xima.db 照样能导入。"""
+    import base64
+    from stillstream.config import load_config
+
+    client, tmp_path, cfg, _api = server
+    secret = "190894694&" + "U" * 80
+    db = _fake_client_db(tmp_path, secret)
+    # 模拟 NAS：本机 APPDATA 下找不到客户端库
+    monkeypatch.setenv("APPDATA", str(tmp_path / "empty-appdata"))
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    _, st = client.request("GET", "/api/settings")
+    assert st["client_cookie"]["available"] is False
+
+    payload = {"files": [{
+        "name": "xima.db",
+        "data": base64.b64encode(db.read_bytes()).decode("ascii"),
+    }]}
+    status, body = client.request("POST", "/api/cookie/from-db", payload)
+    assert status == 200, body
+    assert body["ok"] is True
+    assert body["cookie"]["has_cookie"] is True
+    assert secret not in json.dumps(body)
+    loaded = load_config(cfg)
+    assert f"1&_token={secret}" in loaded.cookie
+    assert "1&remember_me=y" in loaded.cookie
+
+
+def test_cookie_upload_rejects_garbage_and_keeps_config(server, monkeypatch):
+    import base64
+    from stillstream.config import load_config
+
+    client, tmp_path, cfg, _api = server
+    monkeypatch.setenv("APPDATA", str(tmp_path / "empty-appdata"))
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+
+    def upload(items):
+        return client.request("POST", "/api/cookie/from-db", {"files": items})
+
+    status, body = upload([{"name": "xima.db",
+                            "data": base64.b64encode(b"not a sqlite db").decode()}])
+    assert status == 400
+    assert "结构不认识" in body["error"]
+    status, body = upload([])
+    assert status == 400
+    status, body = upload([{"name": "xima.db", "data": "!!not-base64!!"}])
+    assert status == 400
+    assert "base64" in body["error"]
+    assert load_config(cfg).cookie == ""
+
