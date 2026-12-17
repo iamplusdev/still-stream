@@ -16,7 +16,7 @@
   <div class="bar">
     <a class="logo" href="index.html">
       <span class="mark"><img src="assets/img/mark.svg" alt=""></span>
-      <b>静流</b><span class="ver">0.2.14</span>
+      <b>静流</b><span class="ver">0.3.0</span>
     </a>
     <button id="navBtn" type="button" aria-label="打开菜单">☰</button>
     <nav class="links">
@@ -136,6 +136,65 @@ min_free_gb = 2   # 余量低于它停手；0 = 不检查</code></pre></div>
       </p>
       <p class="sub">盘满停下时任务是 <b>pending</b> 而不是 failed，也不会推「下载失败」——它没失败，只是没地方放。清完盘直接点「开始」就行，已下载的集不会重下。</p>
 
+      <h2 id="queue">长队列与书籍维护</h2>
+      <p>队列长到几十上百本之后，任务页在筛选胶囊下面单独多了一行工具条，用来找书、排顺序和备份队列：</p>
+      <table>
+        <thead><tr><th>控件</th><th>做什么</th></tr></thead>
+        <tbody>
+          <tr><td><b>搜索框</b></td><td>按书名 / 作者 / 演播 / 编号 / 目录过滤，多个关键词用空格分开（全部命中才显示）。和「进行中 / 已完成 / 全部」叠加生效</td></tr>
+          <tr><td><b>只看有失败</b></td><td>只留下还有失败集的任务，方便集中处理卡住的那几本</td></tr>
+          <tr><td><b>排序模式</b></td><td>开启后每张卡直接铺开「置顶 / 上移 / 下移 / 置底」四个按钮——触屏没有拖拽手柄也能排，状态记在浏览器里</td></tr>
+          <tr><td><b>展开 / 收起已完成</b></td><td>「全部」口径下，已完成的书默认折叠成一行，点一下展开，再点收起</td></tr>
+          <tr><td><b>显示更多</b></td><td>单页最多渲染 50 张卡，长队列点一次多翻 50 本，轮询时不会因为节点太多卡顿</td></tr>
+          <tr><td><b>导出 / 导入队列</b></td><td>把任务列表与下载顺序存成 JSON；导入时已有的任务按文件顺序重排，没有的补建为「排队」。只带列表与顺序，不携带章节状态</td></tr>
+        </tbody>
+      </table>
+      <p>
+        每张卡右边多了一个「更多」菜单（上移 / 下移 / 置底），桌面端和触屏都能用；任务卡与队列提示里会按已下载集的
+        平均大小估算<b>剩余体积</b>（例如「剩余约 1.2 GB」），下完显示总大小。
+      </p>
+      <p>
+        集级抽屉底部还多了三个整本维护按钮：<b>重试失败集</b>（只把失败的集清零放回队列，不动已完成集）、
+        <b>重新对账</b>（磁盘上缺文件的退回待下载，线上专辑新增的章节补齐）、<b>重排编号</b>
+        （按当前命名规则重排已落地文件，先预演给出将改名 / 已是新名 / 冲突的数量，确认后才执行，只改文件名）。
+      </p>
+      <div class="callout">
+        <p><b>登录态失效与磁盘告警</b></p>
+        <p>下载因 Cookie 失效被拒时，任务页顶部出现「登录态失效，下载已停手」提示条，点「去更新 Cookie」直达设置分区；
+        工作目录余量低于下限时会出现「磁盘空间不足」提示条与「调整目录设置」。设置页「账号与网络」里新增
+        <b>校验 Cookie</b>：用已保存的 Cookie 调一次账号接口，直接显示昵称 / UID / VIP 状态或失效原因。</p>
+      </div>
+      <p>
+        「新增专辑」面板里还能直接按书名 / 作者<b>搜索专辑</b>，结果卡片和粘贴链接识别出来的一样，
+        可以单本或全部加入队列。
+      </p>
+
+      <h2 id="schedule">下载时段与挂机</h2>
+      <p>
+        长期挂 NAS 时不想白天占带宽，可以在设置页「自动调度」或 <code>config.toml</code> 里限定下载时段：
+      </p>
+      <div class="code"><pre data-code="toml"><code>[schedule]
+window = "23:00-07:00"   # 留空 = 全天；支持跨零点</code></pre></div>
+      <p>
+        窗口外下载线程待命（不发任何请求），任务页状态显示「非下载时段」，并提示下一次继续的时刻；
+        支持 <code>23：00～07：00</code> 这类全角写法，保存时会规范成 <code>HH:MM-HH:MM</code>。
+        设置页还会校验端口范围、曲间间隔 / 冷却上下限与推送地址格式；监听地址、端口、访问口令改动后，
+        字段旁边会亮出「重启后生效」标签。底部多了「恢复默认值」与配置导出 / 导入——导出的文件
+        <b>不含 Cookie 与访问口令</b>。
+      </p>
+
+      <h2 id="pwa">装到手机桌面与升级提醒</h2>
+      <p>
+        控制台自带 Web App Manifest、图标与 Service Worker 离线壳（<code>/api/*</code> 数据接口永远直连，不缓存任务数据）。
+        用 HTTPS 或本机地址打开时，手机浏览器可以「添加到主屏幕」，断网/弱网也能打开页面壳；局域网纯 HTTP 访问时
+        浏览器不允许注册 Service Worker，属正常现象，不影响任何功能。启动后会在后台查一次 GitHub 最新版本，
+        有新版本才在侧栏版本号旁亮一个小徽章，点开打开发布页；查不到就安静，不打扰下载。
+      </p>
+      <p>
+        日志页支持「全部 / 提醒+」级别筛选、关键词搜索、匹配计数、复制与下载当前筛选后的日志；
+        往上滚看历史时自动滚动会自动取消，新日志在底部累计成「↓ N 条新日志 · 回到底部」，点一下恢复贴底。
+      </p>
+
       <h2 id="cli">命令一览</h2>
       <p>容器里用 <code>docker compose exec still-stream …</code> 前缀，本地直接写 <code>stillstream</code>。</p>
       <table>
@@ -239,7 +298,12 @@ min_free_gb = 2   # 余量低于它停手；0 = 不检查</code></pre></div>
         不会一晚上推几百条。
       </p>
       <div class="code"><pre data-code="text"><code>body = '{"title": "{t}", "content": "{log}", "level": "{level}"}'</code></pre></div>
-      <p>模板里的占位符是 <code>{t}</code>（标题）、<code>{log}</code>（正文）、<code>{level}</code>。事件开关：<code>on_done</code>、<code>on_failed</code>、<code>on_risk</code>、<code>on_paused</code>。</p>
+      <p>模板里的占位符是 <code>{t}</code>（标题）、<code>{log}</code>（正文）、<code>{level}</code>，设置页里点占位符可插到光标处。事件开关：<code>on_done</code>、<code>on_failed</code>、<code>on_risk</code>、<code>on_paused</code>、<code>on_start</code>。</p>
+      <p>
+        设置页提供 <b>Bark / ntfy / 企业微信群机器人 / 飞书群机器人 / 通用 JSON</b> 的快速模板，选一个就会填好地址形状与消息体，
+        把里面的 key / hook 换成自己的即可。同一事件对同一本书 90 秒内重复触发会合并跳过（测试消息不参与去重），
+        避免短时间连推好几条；发送失败只丢这一条，不拖住下载。
+      </p>
 
       <h2 id="data">数据在哪</h2>
       <p>
