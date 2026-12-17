@@ -9,6 +9,54 @@ import { $, el, store, api, toast, downloadText, mountModal } from "./core.js";
 let reload = () => {};
 let defaults = null;              // 后端给的出厂值（/api/settings 的 defaults）
 let restartBase = { host: "", port: "" };
+let settingsLoaded = false;       // 表单是否已完成过一次有效填充
+let loadPromise = null;           // 正在进行的读取请求：保存时先等它
+let loadError = "";
+
+/* 必填项留空时落盘的默认值，和后端 view.DEFAULT_SETTINGS / config.Config 对齐。
+   优先使用 /api/settings 返回的 defaults；这里只兜底接口缺字段的情况。 */
+const FALLBACK_DEFAULTS = {
+  quality: { prefer: "high", level: 3 },
+  rate: { per_hour: 300, sync_minutes: 60, gap_min: 9, gap_max: 16 },
+  risk: { cooldown_min: 60, cooldown_max: 75, max_streak: 3, trip_cooldown_min: 240 },
+  paths: { min_free_gb: 2 },
+  net: { api_timeout: 0, timeout: 30 },
+  web: { host: "127.0.0.1", port: 8765, auto_start: true, idle_seconds: 300 },
+  notify: {
+    timeout: 8,
+    body: '{"title": "{t}", "content": "{log}", "level": "{level}"}',
+  },
+};
+
+/* 出厂的某一段：接口给了就用接口的，缺字段再用内置兜底。默认值接口偶尔
+   少一段时，恢复默认也不能整块抛错。 */
+function defaultSection(name) {
+  return { ...(FALLBACK_DEFAULTS[name] || {}), ...((defaults && defaults[name]) || {}) };
+}
+
+/* 配置读取失败时的统一口径：等不到数据就明说是读取失败，别说成「还没加载」。 */
+function loadFailedMessage() {
+  return "设置读取失败：" + (loadError || "请刷新页面后重试");
+}
+
+/* 必填数值项：留空按默认值回填，填了就必须落在区间里。 */
+const NUM_FIELDS = [
+  { sel: "#f-level", section: "quality", key: "level", def: 3, min: 0, max: 3, label: "付费集档位", int: true },
+  { sel: "#f-per-hour", section: "rate", key: "per_hour", def: 300, min: 1, max: 1500, label: "每小时最多下载", int: true },
+  { sel: "#f-sync", section: "rate", key: "sync_minutes", def: 60, min: 0, max: 1440, label: "章节列表刷新间隔", int: true },
+  { sel: "#f-gap-min", section: "rate", key: "gap_min", def: 9, min: 0, max: 300, label: "曲间间隔下限" },
+  { sel: "#f-gap-max", section: "rate", key: "gap_max", def: 16, min: 0, max: 600, label: "曲间间隔上限" },
+  { sel: "#f-cool-min", section: "risk", key: "cooldown_min", def: 60, min: 1, max: 600, label: "风控冷却下限" },
+  { sel: "#f-cool-max", section: "risk", key: "cooldown_max", def: 75, min: 1, max: 600, label: "风控冷却上限" },
+  { sel: "#f-streak", section: "risk", key: "max_streak", def: 3, min: 1, max: 20, label: "连续命中次数", int: true },
+  { sel: "#f-trip", section: "risk", key: "trip_cooldown_min", def: 240, min: 30, max: 1440, label: "熔断后暂停时间", int: true },
+  { sel: "#f-min-free", section: "paths", key: "min_free_gb", def: 2, min: 0, max: 1000, label: "剩余空间下限" },
+  { sel: "#f-api-timeout", section: "net", key: "api_timeout", def: 0, min: 0, max: 120, label: "取地址接口超时" },
+  { sel: "#f-net-timeout", section: "net", key: "timeout", def: 30, min: 5, max: 300, label: "音频流超时" },
+  { sel: "#f-idle", section: "web", key: "idle_seconds", def: 300, min: 30, max: 86400, label: "检查间隔", int: true },
+  { sel: "#f-port", section: "web", key: "port", def: 8765, min: 1024, max: 65535, label: "端口", int: true },
+  { sel: "#f-notify-timeout", section: "notify", key: "timeout", def: 8, min: 1, max: 30, label: "推送超时" },
+];
 
 /* 模板在配置里存成一行（方便逐行改 config.toml），界面上摊开给人看。
    两个方向都要能转：存进配置前压成一行，读出来时缩进 2 格。 */
@@ -95,7 +143,26 @@ function windowOk(raw) {
   return !(h1 === h2 && m1 === m2);
 }
 
-export async function loadSettings() {
+function fieldDefault(section, key, fallback) {
+  const raw = defaults && defaults[section] ? defaults[section][key] : undefined;
+  return raw === undefined || raw === null || raw === "" ? fallback : raw;
+}
+
+/* 读必填数值项：留空时按默认值回填输入框，避免空串被 + 成 0 后又被后端
+   clamp 成下限（每小时 1 集、间隔 0 秒），也不会再误报「设置还没加载完」。 */
+function readNum(field) {
+  const input = $(field.sel);
+  if (!input) return NaN;
+  const raw = input.value.trim();
+  if (raw === "") {
+    const dv = fieldDefault(field.section, field.key, field.def);
+    input.value = dv;
+    return Number(dv);
+  }
+  return Number(raw);
+}
+
+async function loadSettingsInner() {
   try {
     const s = await api("/api/settings");
     defaults = s.defaults || null;
@@ -116,7 +183,8 @@ export async function loadSettings() {
     /* 余量直接显示出来：只写「至少留 2 GB」而不给现在剩多少，用户没法判断
        该不该调。测不出时说「测不出」，别显示 0——0 会让人以为盘已经空了。 */
     const d = s.paths.disk || {};
-    $("#diskState").textContent = d.known === false
+    // 只有明确 known === true 才报数字；缺字段时不能按 0 显示成「盘空了」
+    $("#diskState").textContent = d.known !== true
       ? "暂时量不出工作目录所在分区（路径可能还没建）"
       : `工作目录所在分区现在剩 ${(d.free_gb ?? 0).toFixed(1)} GB / ${(d.total_gb ?? 0).toFixed(1)} GB（已用 ${d.used_pct ?? 0}%）；低于下限就停手，不扣任何一集的次数`;
     $("#f-autostart").checked = !!s.web.auto_start;
@@ -182,7 +250,20 @@ export async function loadSettings() {
     setDirty(false);
 
     $("#cfgPath").textContent = s.config_path || "config.toml";
-  } catch (e) { toast(e.message, "err"); }
+    settingsLoaded = true;
+    loadError = "";
+    return true;
+  } catch (e) {
+    loadError = (e && e.message) || "读取设置失败";
+    toast(loadError, "err");
+    return false;
+  }
+}
+
+export function loadSettings() {
+  if (loadPromise) return loadPromise;
+  loadPromise = loadSettingsInner().finally(() => { loadPromise = null; });
+  return loadPromise;
 }
 
 /* 「有未保存的修改」原来只写在保存条的一行小字里：视线在表单里的时候
@@ -208,34 +289,87 @@ function syncRestartTags() {
   if (tokenTag) tokenTag.hidden = !$("#f-token").value.trim();
 }
 
+function clearInvalid() {
+  document.querySelectorAll('#tab-settings [aria-invalid="true"]')
+    .forEach((node) => node.removeAttribute("aria-invalid"));
+}
+
+function markInvalid(sel) {
+  const target = $(sel);
+  if (!target) return;
+  target.setAttribute("aria-invalid", "true");
+  target.focus();
+  if (typeof target.select === "function") {
+    try { target.select(); } catch (_) { /* 某些 input 类型不支持 select */ }
+  }
+}
+
 function fieldErrors() {
+  clearInvalid();
   const errs = [];
-  const num = (sel) => Number($(sel).value);
-  const port = num("#f-port");
-  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
-    errs.push("端口应在 1024–65535 之间");
+  const bad = [];
+  const add = (msg, sel) => { errs.push(msg); bad.push(sel); };
+
+  // 数值必填项：留空由 readNum 回填默认值；填了但越界才报错
+  const num = {};
+  for (const f of NUM_FIELDS) {
+    const v = readNum(f);
+    num[f.sel] = v;
+    if (!Number.isFinite(v) || v < f.min || v > f.max
+        || (f.int && !Number.isInteger(v))) {
+      add(f.int
+        ? `${f.label}应为 ${f.min}–${f.max} 的整数`
+        : `${f.label}应在 ${f.min}–${f.max} 之间`, f.sel);
+    }
   }
-  if (num("#f-gap-min") > num("#f-gap-max")) {
-    errs.push("曲间间隔下限不能大于上限");
+  if (num["#f-gap-min"] > num["#f-gap-max"]) {
+    add("曲间间隔下限不能大于上限", "#f-gap-min");
   }
-  if (num("#f-cool-min") > num("#f-cool-max")) {
-    errs.push("风控冷却下限不能大于上限");
+  if (num["#f-cool-min"] > num["#f-cool-max"]) {
+    add("风控冷却下限不能大于上限", "#f-cool-min");
   }
   if (!windowOk($("#f-window").value)) {
-    errs.push("下载时段格式应为 HH:MM-HH:MM，例如 23:00-07:00（留空 = 全天）");
+    add("下载时段格式应为 HH:MM-HH:MM，例如 23:00-07:00（留空 = 全天）", "#f-window");
   }
   const nurl = $("#f-notify-url").value.trim();
   if ($("#f-notify-on").checked && !/^https?:\/\/\S+/i.test(nurl)) {
-    errs.push("启用推送时，推送地址要以 http:// 或 https:// 开头");
+    add("启用推送时，推送地址必填且要以 http:// 或 https:// 开头", "#f-notify-url");
+  }
+  // 下拉 / 主机 / 消息模板同样是必填：留空时按默认值回填
+  const qualityEl = $("#f-quality");
+  if (!qualityEl.value) {
+    qualityEl.value = String(fieldDefault("quality", "prefer", FALLBACK_DEFAULTS.quality.prefer));
+  }
+  const hostEl = $("#f-host");
+  if (!hostEl.value.trim()) {
+    hostEl.value = String(fieldDefault("web", "host", FALLBACK_DEFAULTS.web.host));
+  }
+  const bodyEl = $("#f-notify-body");
+  const rawBody = bodyEl.value.trim();
+  if (!rawBody) {
+    bodyEl.value = prettyJson(String(fieldDefault(
+      "notify", "body", FALLBACK_DEFAULTS.notify.body)));
+  } else if (rawBody.startsWith("{") || rawBody.startsWith("[")) {
+    try { JSON.parse(rawBody); } catch (_) {
+      add("消息模板不是合法 JSON", "#f-notify-body");
+    }
+  }
+  if (bad.length) {
+    bad.slice(0, 3).forEach((sel) => {
+      const node = $(sel);
+      if (node) node.setAttribute("aria-invalid", "true");
+    });
+    markInvalid(bad[0]);
   }
   return errs;
 }
 
 async function saveSettings() {
-  // 页面还没把配置填进表单时点保存，空 input 会被后端 clamp 成下限
-  // （每小时的 1 集、间隔 0 秒）—— 宁可拒绝，也不要悄悄写坏配置。
-  if (!$("#f-per-hour").value || !$("#f-quality").value) {
-    return toast("设置还没加载完，稍等一下再点保存", "err");
+  // 正在读取时先等它完成；确实读取失败才提示，而不是把空字段误报成
+  // 「设置还没加载完」。留空的必填项在 fieldErrors 里回填默认值。
+  if (loadPromise) await loadPromise;
+  if (!settingsLoaded) {
+    return toast(loadFailedMessage(), "err");
   }
   const errs = fieldErrors();
   if (errs.length) return toast(errs[0], "err");
@@ -318,14 +452,14 @@ async function saveSettings() {
    这样取消时表单一动不动。目录（媒体库 / 工作目录）和后端绑定的
    目录路径不出厂默认，保持原样。 */
 function fillDefaultValues() {
-  const q = defaults.quality || {};
-  const r = defaults.rate || {};
-  const k = defaults.risk || {};
-  const p = defaults.paths || {};
-  const net = defaults.net || {};
-  const w = defaults.web || {};
-  const n = defaults.notify || {};
-  const sch = defaults.schedule || {};
+  const q = defaultSection("quality");
+  const r = defaultSection("rate");
+  const k = defaultSection("risk");
+  const p = defaultSection("paths");
+  const net = defaultSection("net");
+  const w = defaultSection("web");
+  const n = defaultSection("notify");
+  const sch = (defaults && defaults.schedule) || {};
   $("#f-quality").value = q.prefer || "high";
   $("#f-level").value = q.level ?? 3;
   $("#f-per-hour").value = r.per_hour ?? 300;
@@ -339,8 +473,8 @@ function fillDefaultValues() {
   $("#f-min-free").value = p.min_free_gb ?? 2;
   $("#f-api-timeout").value = net.api_timeout ?? 0;
   $("#f-net-timeout").value = net.timeout ?? 30;
-  if ("auto_start" in w) $("#f-autostart").checked = !!w.auto_start;
-  if ("idle_seconds" in w) $("#f-idle").value = w.idle_seconds;
+  $("#f-autostart").checked = !!w.auto_start;
+  $("#f-idle").value = w.idle_seconds ?? 300;
   $("#f-window").value = sch.window || "";
   updateWindowHint();
   $("#f-notify-on").checked = !!n.enabled;
@@ -359,8 +493,11 @@ function fillDefaultValues() {
 /* 恢复默认值：出厂值会覆盖端口/口令等正在用的配置，误点代价大，
    所以先弹一次确认；确认后才填表并立即走保存逻辑写盘，不留给
    「填了没存」的中间态。取消则连表单都不碰。 */
-function resetDefaults() {
-  if (!defaults) return toast("默认值还没加载出来", "err");
+async function resetDefaults() {
+  // 刚切到设置页就点「恢复默认值」时配置可能还在路上：等这次读取落定，
+  // 别把「还在加载」误报成默认值缺失；读取确实失败才报失败。
+  if (loadPromise) await loadPromise;
+  if (!settingsLoaded) return toast(loadFailedMessage(), "err");
   const mask = el("div", "mask");
   const modal = el("div", "card modal");
   modal.appendChild(el("h3", "", "恢复默认配置"));
@@ -412,15 +549,27 @@ async function importConfig(file) {
 async function testNotify() {
   const btn = $("#btnNotifyTest");
   const hint = $("#notifyTestHint");
+  // 刚切到设置页就点「发送测试」：表单空着不代表没配过地址，先等读取落定，
+  // 免得上后端拿空表单撞出「先填推送地址再测试」的假错误。
+  const urlEl = $("#f-notify-url");
+  if (loadPromise && !urlEl.value.trim()) await loadPromise;
+  if (!settingsLoaded && !urlEl.value.trim()) {
+    const msg = loadFailedMessage();
+    hint.textContent = "✗ " + msg;
+    return toast(msg, "err");
+  }
+  // 超时留空同样按默认值回填，避免 +"" = 0 被后端夹成 1 秒。
+  const timeoutField = NUM_FIELDS.find((f) => f.sel === "#f-notify-timeout");
+  const timeout = timeoutField ? readNum(timeoutField) : 8;
   btn.disabled = true;
   hint.textContent = "发送中…（最多等超时那么久）";
   try {
     const r = await api("/api/notify/test", {
       method: "POST",
       body: {
-        url: $("#f-notify-url").value.trim(),
+        url: urlEl.value.trim(),
         body: compactJson($("#f-notify-body").value),
-        timeout: +$("#f-notify-timeout").value,
+        timeout,
       },
     });
     if (r.ok) {
@@ -655,6 +804,9 @@ export function initSettings({ refresh }) {
      不监听 change：勾选框、下拉也要算。 */
   $("#tab-settings").addEventListener("input", (ev) => {
     setDirty(true);
+    if (ev.target && ev.target.removeAttribute) {
+      ev.target.removeAttribute("aria-invalid");
+    }
     $("#saveHint").textContent = "有未保存的修改";
     const id = ev.target && ev.target.id;
     if (id === "f-window") updateWindowHint();
@@ -663,8 +815,11 @@ export function initSettings({ refresh }) {
     }
   });
   // 下拉（select）的 change 不会冒成 input 的情况兜一下
-  $("#tab-settings").addEventListener("change", () => {
+  $("#tab-settings").addEventListener("change", (ev) => {
     setDirty(true);
+    if (ev.target && ev.target.removeAttribute) {
+      ev.target.removeAttribute("aria-invalid");
+    }
     syncRestartTags();
   });
 

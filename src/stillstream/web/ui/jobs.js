@@ -1099,8 +1099,18 @@ async function probeAlbums() {
 /* ---------------- 运行控制（全在顶栏，不用滚到队列头） ---------------- */
 function bindRunControls() {
   $("#btnAllStart").onclick = async () => {
+    // 空 / 0 = 不限；负数、小数、非数字以前会被 parseInt 悄悄截断或当成
+    // 不限发下去（-5 会让本轮一开跑就「上限已用完」），先在本地拦下来。
+    const rawLimit = $("#runLimit").value.trim();
+    let limit = null;
+    if (rawLimit !== "") {
+      const n = Number(rawLimit);
+      if (!Number.isInteger(n) || n < 0) {
+        return toast("「本次最多」要填 0 或正整数，留空表示不限", "err");
+      }
+      limit = n > 0 ? n : null;
+    }
     try {
-      const limit = parseInt($("#runLimit").value, 10) || null;
       const r = await api("/api/run", { method: "POST", body: { limit } });
       toast(r.message || "已开始");
       setTimeout(() => reload(), 600);

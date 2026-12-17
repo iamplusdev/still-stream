@@ -32,6 +32,7 @@ export function openTracks(albumId, title = "") {
 
   let filter = "failed";
   let busy = false;
+  let loadSeq = 0;             // 快速切筛选时，只认最后一次请求的结果
 
   const mask = el("div", "mask drawer-mask");
   const drawer = el("aside", "drawer");
@@ -264,18 +265,23 @@ export function openTracks(albumId, title = "") {
   }
 
   async function load() {
+    const seq = ++loadSeq;
     list.classList.add("loading");
     if (!list.children.length) list.appendChild(el("div", "drawer-empty", "载入中…"));
     try {
       const data = await api(
         `/api/jobs/${encodeURIComponent(albumId)}/tracks?state=${filter}`);
+      if (seq !== loadSeq) return;        // 已经切到别的筛选，别拿旧结果覆盖
       paint(data);
     } catch (e) {
+      if (seq !== loadSeq) return;
+      // 失败时头部不能永远停在「载入中…」
+      sub.textContent = "读取失败";
       list.innerHTML = "";
       list.appendChild(el("div", "drawer-empty err", e.message));
       hint.textContent = "";
     } finally {
-      list.classList.remove("loading");
+      if (seq === loadSeq) list.classList.remove("loading");
     }
   }
 

@@ -83,8 +83,11 @@ export async function api(path, { method = "GET", body = null } = {}) {
     throw err;
   }
   store.authBlocked = false;
-  if (!res.ok && data && data.error) throw new Error(data.error);
-  if (!res.ok && !data) throw new Error("HTTP " + res.status);
+  // 非 2xx 一律抛：409/502 这类响应可能只带 message 没有 error，以前会被
+  // 当成成功返回，调用方 `toast(r.message)` 看起来像操作成功了。
+  if (!res.ok) {
+    throw new Error((data && (data.error || data.message)) || "HTTP " + res.status);
+  }
   return data || {};
 }
 
@@ -99,10 +102,11 @@ export function toast(message, kind = "") {
   }, kind === "err" ? 4200 : 2400);
 }
 
-export function setStatus(kind, text) {
+export function setStatus(kind, text, title = "") {
   const pill = $("#status");
   pill.className = "status" + (kind ? " " + kind : "");
   $("#statusText").textContent = text;
+  pill.title = title;
 }
 
 export const fmtHours = (h) => {

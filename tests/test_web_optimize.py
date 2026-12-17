@@ -626,3 +626,78 @@ def test_github_link_sits_left_of_theme_toggle():
     assert tools.index("ghLink") < tools.index("btnTheme")
     css = (WEB / "ui.css").read_text(encoding="utf-8")
     assert ".side-tools" in css and "margin-left: auto" in css
+
+
+def test_settings_required_inputs_use_defaults_when_blank():
+    """设置页必填项：空值回填默认值，填了越界才报错；保存不再误报未加载完。"""
+    html = (WEB / "ui.html").read_text(encoding="utf-8")
+    required_ids = [
+        "f-quality", "f-level", "f-per-hour", "f-sync", "f-gap-min", "f-gap-max",
+        "f-cool-min", "f-cool-max", "f-streak", "f-trip", "f-min-free",
+        "f-idle", "f-notify-timeout", "f-notify-body", "f-host", "f-port",
+        "f-api-timeout", "f-net-timeout",
+    ]
+    for fid in required_ids:
+        tag = html.split(f'id="{fid}"', 1)[1].split(">", 1)[0]
+        assert "required" in tag.split(), f"#{fid} 缺少 required 标记"
+
+    js = (WEB / "ui" / "settings.js").read_text(encoding="utf-8")
+    assert "FALLBACK_DEFAULTS" in js and "NUM_FIELDS" in js
+    assert "function fieldDefault(" in js
+    assert "function readNum(" in js and "input.value = dv;" in js
+    assert "if (loadPromise) return loadPromise;" in js
+    assert "if (loadPromise) await loadPromise;" in js
+    assert "let settingsLoaded = false" in js
+    assert "设置读取失败：" in js
+    # 旧的误报：字段为空就当成「页面还没加载完」
+    assert "设置还没加载完，稍等一下再点保存" not in js
+    assert 'aria-invalid="true"' in js
+    assert "function fieldErrors()" in js
+    for needle in ("#f-per-hour", "#f-gap-min", "#f-cool-max", "#f-port",
+                   "#f-notify-timeout", "消息模板不是合法 JSON"):
+        assert needle in js, needle
+
+    css = (WEB / "ui.css").read_text(encoding="utf-8")
+    assert '.field input[aria-invalid="true"]' in css
+    assert "var(--danger)" in css
+
+
+def test_same_class_false_reports_fixed_across_pages():
+    """其他页面的同类误报：把「还没读完」说成错、失败被当成功、非法输入静默吞。"""
+    settings = (WEB / "ui" / "settings.js").read_text(encoding="utf-8")
+    # 恢复默认值：等读取落定，读取失败才报失败，不再说「默认值还没加载出来」
+    reset_fn = settings.split("async function resetDefaults() {", 1)[1].split("\n}\n", 1)[0]
+    assert "if (loadPromise) await loadPromise;" in reset_fn
+    assert "if (!settingsLoaded) return toast(loadFailedMessage()" in reset_fn
+    assert "默认值还没加载出来" not in settings
+    assert "function defaultSection(" in settings
+    fill_fn = settings.split("function fillDefaultValues() {", 1)[1].split("\n}\n", 1)[0]
+    for name in ("quality", "rate", "risk", "paths", "net", "web", "notify"):
+        assert f'defaultSection("{name}")' in fill_fn
+    # 发送测试：表单未加载时先等读取；超时留空按默认值，不再 +"" 变 0
+    test_fn = settings.split("async function testNotify() {", 1)[1].split("\n}\n", 1)[0]
+    assert "if (loadPromise && !urlEl.value.trim()) await loadPromise;" in test_fn
+    assert "loadFailedMessage()" in test_fn
+    assert "readNum(timeoutField)" in test_fn
+    # 磁盘状态只有 known === true 才展示数字，缺失时不能显示成 0 GB
+    assert "d.known !== true" in settings
+
+    jobs = (WEB / "ui" / "jobs.js").read_text(encoding="utf-8")
+    btn = jobs.split('$("#btnAllStart").onclick = async () => {', 1)[1].split("};", 1)[0]
+    assert "Number(rawLimit)" in btn and "Number.isInteger(n) || n < 0" in btn
+    assert 'parseInt($("#runLimit").value, 10) || null' not in jobs
+
+    core = (WEB / "ui" / "core.js").read_text(encoding="utf-8")
+    assert "if (!res.ok)" in core
+    assert "data.error || data.message" in core
+    assert "pill.title = title;" in core
+
+    board = (WEB / "ui" / "board.js").read_text(encoding="utf-8")
+    assert 'setStatus("risk", "服务异常", e.message || "")' in board
+    assert "e instanceof TypeError" in board
+    assert 'setStatus("", "连接断开")' in board
+
+    tracks = (WEB / "ui" / "tracks.js").read_text(encoding="utf-8")
+    assert "let loadSeq = 0;" in tracks
+    assert "if (seq !== loadSeq) return;" in tracks
+    assert 'sub.textContent = "读取失败"' in tracks

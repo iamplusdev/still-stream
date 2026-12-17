@@ -28,7 +28,15 @@ export async function refresh({ force = false } = {}) {
       setStatus("risk", "需要访问口令");
       return;
     }
-    setStatus("", "连接断开");
+    // 只有 fetch 自己 reject 才是真断连；服务端回了 500 / 业务错误时连接
+    // 明明是通的，报「连接断开」会让人白查网络和容器。
+    const offline = e instanceof TypeError
+      || /Failed to fetch|NetworkError|Load failed|fetch failed/i.test(e.message || "");
+    if (offline) {
+      setStatus("", "连接断开");
+    } else {
+      setStatus("risk", "服务异常", e.message || "");
+    }
   }
 }
 

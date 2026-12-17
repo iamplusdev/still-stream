@@ -1908,3 +1908,27 @@ def test_cookie_upload_rejects_garbage_and_keeps_config(server, monkeypatch):
     assert "base64" in body["error"]
     assert load_config(cfg).cookie == ""
 
+
+
+def test_run_rejects_invalid_limit(server):
+    """「本次最多」传负数 / 小数 / 乱码要直接拒绝。
+
+    以前非法值静默变成不限（用户以为限了 5 集，实际不限），负数更会原样
+    传给 TrackBudget，一轮开跑就报「本次上限 -5 集已用完」。
+    """
+    client, _tmp, _cfg, api = server
+    for bad in (-5, -1, 1.5, "1.5", "abc"):
+        status, body = client.request("POST", "/api/run", {"limit": bad})
+        assert status == 400, (bad, body)
+        assert "本次最多" in body["error"]
+    assert api.worker.running is False
+
+
+def test_run_passes_positive_limit(server, monkeypatch):
+    client, _tmp, _cfg, api = server
+    calls = []
+    monkeypatch.setattr(api.worker, "start",
+                        lambda *a, **k: calls.append((a, k)) or (True, "开始下载"))
+    status, body = client.request("POST", "/api/run", {"limit": "5"})
+    assert status == 200 and body["ok"] is True
+    assert calls and calls[0][0][1] == 5

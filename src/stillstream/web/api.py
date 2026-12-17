@@ -266,16 +266,24 @@ class Api:
                 return self.add_album(parts[0])
         if path in ("/api/run", "/api/run/"):
             album_id = body.get("album_id") or None
-            limit = body.get("limit")
             if album_id:
                 try:
                     album_id = parse_album_id(str(album_id))
                 except Exception:      # noqa: BLE001
                     return 400, {"error": "专辑 ID 不合法"}
-            try:
-                limit = int(limit) if limit not in (None, "", 0, "0") else None
-            except (TypeError, ValueError):
+            raw_limit = body.get("limit")
+            # 空 / 0 = 不限；负数、小数、非数字直接拒绝。以前非法值被悄悄
+            # 当成不限（或 -5 原样传给 TrackBudget，一轮开跑就说上限用完）。
+            if raw_limit in (None, "", 0, "0"):
                 limit = None
+            else:
+                try:
+                    limit = int(raw_limit)
+                except (TypeError, ValueError):
+                    return 400, {"error": "「本次最多」要填 0 或正整数（留空 = 不限）"}
+                if limit < 0 or (isinstance(raw_limit, float)
+                                 and raw_limit != limit):
+                    return 400, {"error": "「本次最多」要填 0 或正整数（留空 = 不限）"}
             # 手动点「开始」是一次明确的人工决定：如果之前拉过风控闸门，
             # 这里清掉（用户多半刚换了 Cookie / 修了 device_info）。
             # 自动调度那条路径不传这个参数，闸门照旧有效。

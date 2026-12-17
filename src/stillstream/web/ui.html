@@ -431,7 +431,7 @@
                 <div class="fields">
                   <div class="field">
                     <label>首选音质</label>
-                    <select id="f-quality">
+                    <select id="f-quality" required>
                       <option value="high">高（优先 M4A_128）</option>
                       <option value="standard">标准</option>
                       <option value="low">省流量</option>
@@ -439,7 +439,7 @@
                   </div>
                   <div class="field">
                     <label>付费集档位 level<span>2–3，默认 3</span></label>
-                    <input type="number" id="f-level" min="0" max="3" step="1">
+                    <input type="number" id="f-level" min="0" max="3" step="1" required>
                     <span class="hint">越靠前越多 AAC；某些专辑上限就是 128k MP3</span>
                   </div>
                 </div>
@@ -457,21 +457,21 @@
                 <div class="fields">
                   <div class="field">
                     <label>每小时最多下载<span>集</span></label>
-                    <input type="number" id="f-per-hour" min="1" max="1500" step="10">
+                    <input type="number" id="f-per-hour" min="1" max="1500" step="10" required>
                     <span class="hint">300 集/小时 ≈ 900 次请求，平台封控线约 400 集/小时</span>
                   </div>
                   <div class="field">
                     <label>章节列表刷新间隔<span>分钟</span></label>
-                    <input type="number" id="f-sync" min="0" max="1440" step="10">
+                    <input type="number" id="f-sync" min="0" max="1440" step="10" required>
                     <span class="hint">0 = 每次运行都重拉列表（新更快的专辑会费请求）</span>
                   </div>
                   <div class="field">
                     <label>曲间间隔下限<span>秒</span></label>
-                    <input type="number" id="f-gap-min" min="0" max="300" step="1">
+                    <input type="number" id="f-gap-min" min="0" max="300" step="1" required>
                   </div>
                   <div class="field">
                     <label>曲间间隔上限<span>秒</span></label>
-                    <input type="number" id="f-gap-max" min="0" max="600" step="1">
+                    <input type="number" id="f-gap-max" min="0" max="600" step="1" required>
                     <span class="hint">9–16 秒均值 12.5 秒 ≈ 288 集/小时</span>
                   </div>
                 </div>
@@ -490,19 +490,19 @@
                   <div class="field">
                     <label>风控冷却<span>分钟（最短–最长）</span></label>
                     <div class="range-2">
-                      <input type="number" id="f-cool-min" min="1" max="600" step="5" aria-label="冷却最短分钟">
+                      <input type="number" id="f-cool-min" min="1" max="600" step="5" aria-label="冷却最短分钟" required>
                       <span class="dash">–</span>
-                      <input type="number" id="f-cool-max" min="1" max="600" step="5" aria-label="冷却最长分钟">
+                      <input type="number" id="f-cool-max" min="1" max="600" step="5" aria-label="冷却最长分钟" required>
                     </div>
                   </div>
                   <div class="field">
                     <label>连续命中几次熔断<span>次</span></label>
-                    <input type="number" id="f-streak" min="1" max="20" step="1">
+                    <input type="number" id="f-streak" min="1" max="20" step="1" required>
                     <span class="hint">达到次数就保存进度退出，不硬撑</span>
                   </div>
                   <div class="field">
                     <label>熔断后停多久<span>分钟</span></label>
-                    <input type="number" id="f-trip" min="30" max="1440" step="30">
+                    <input type="number" id="f-trip" min="30" max="1440" step="30" required>
                     <span class="hint">熔断一次停这么久，再熔断翻倍，最长一天；期间不发请求</span>
                   </div>
                 </div>
@@ -532,7 +532,7 @@
                   </div>
                   <div class="field">
                     <label>剩余空间下限<span>GB</span></label>
-                    <input type="number" id="f-min-free" min="0" max="1000" step="0.5">
+                    <input type="number" id="f-min-free" min="0" max="1000" step="0.5" required>
                     <span class="hint" id="diskState">工作目录所在分区低于这个值就停手，不扣任何一集的次数</span>
                   </div>
                 </div>
@@ -554,7 +554,7 @@
                   </div>
                   <div class="field">
                     <label>检查间隔<span>秒</span></label>
-                    <input type="number" id="f-idle" min="30" max="86400" step="30">
+                    <input type="number" id="f-idle" min="30" max="86400" step="30" required>
                   </div>
                   <div class="field">
                     <label>下载时段<span>留空 = 全天；跨零点如 23:00-07:00</span></label>
@@ -581,7 +581,7 @@
                   </div>
                   <div class="field">
                     <label>超时<span>秒</span></label>
-                    <input type="number" id="f-notify-timeout" min="1" max="30" step="1">
+                    <input type="number" id="f-notify-timeout" min="1" max="30" step="1" required>
                     <span class="hint">发不出去就放弃这一条，不会拖住下载</span>
                   </div>
                   <div class="field full">
@@ -614,7 +614,7 @@
                   </div>
                   <div class="field full">
                     <label>消息模板<span>JSON；占位符在发送时替换</span></label>
-                    <textarea id="f-notify-body" class="code" spellcheck="false"></textarea>
+                    <textarea id="f-notify-body" class="code" spellcheck="false" required></textarea>
                     <span class="hint">
                       可用占位符：<code>{t}</code> 标题 · <code>{log}</code> 正文 ·
                       <code>{level}</code> info/warning/error · <code>{event}</code> ·
@@ -680,7 +680,7 @@
                          没有这个值时 value 设不上，静默停在 127.0.0.1，用户
                          一点保存就写回「仅本机」，远程访问自己就断了。 -->
                     <input type="text" id="f-host" list="hostPresets" spellcheck="false"
-                           placeholder="127.0.0.1">
+                           placeholder="127.0.0.1" required>
                     <datalist id="hostPresets">
                       <option value="127.0.0.1">仅本机（推荐给 Windows）</option>
                       <option value="0.0.0.0">局域网（NAS 用，建议配口令）</option>
@@ -690,7 +690,7 @@
                   <div class="field">
                     <label>端口<span>改完要重启</span><span
                       class="restart-tag" id="restartPort" hidden>重启后生效</span></label>
-                    <input type="number" id="f-port" min="1024" max="65535" step="1">
+                    <input type="number" id="f-port" min="1024" max="65535" step="1" required>
                   </div>
                   <div class="field full">
                     <label>访问口令<span>留空则不校验</span><span
@@ -713,12 +713,12 @@
                   <div class="field">
                     <label>取地址接口超时<span>秒</span></label>
                     <!-- 只调「取地址」这一档，音频流那档是右边那个。填 0 表示自动。 -->
-                    <input type="number" id="f-api-timeout" min="0" max="120" step="1">
+                    <input type="number" id="f-api-timeout" min="0" max="120" step="1" required>
                     <span class="hint" id="apiTimeoutState"></span>
                   </div>
                   <div class="field">
                     <label>音频流超时<span>秒</span></label>
-                    <input type="number" id="f-net-timeout" min="5" max="300" step="5">
+                    <input type="number" id="f-net-timeout" min="5" max="300" step="5" required>
                     <span class="hint">连续这么多秒收不到 1 字节才算卡住，不是整集总时长；大文件慢慢传不会触发</span>
                   </div>
                 </div>
