@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>排障 · 静流 Stillstream</title>
+<meta name="description" content="静流常见问题排查顺序：1001 风控在哪一层、Cookie 与 403、取地址超时与断流、缺集对账、签名通道、推送收不到、换机器搬家。">
+<link rel="stylesheet" href="assets/site.css">
+<link rel="icon" href="assets/img/favicon.ico" sizes="any">
+<script src="assets/site.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">跳到正文</a>
+
+<header class="site-header">
+  <div class="bar">
+    <a class="logo" href="index.html">
+      <span class="mark"><img src="assets/img/mark.svg" alt=""></span>
+      <b>静流</b><span class="ver">0.3.0</span>
+    </a>
+    <button id="navBtn" type="button" aria-label="打开菜单">☰</button>
+    <nav class="links">
+      <a href="index.html">概览</a>
+      <a href="install.html">安装</a>
+      <a href="usage.html">使用</a>
+      <a href="troubleshooting.html" aria-current="page">排障</a>
+      <a href="https://github.com/iamplusdev/still-stream">仓库</a>
+    </nav>
+    <button class="theme-toggle" id="themeBtn" type="button">☾ 深色</button>
+  </div>
+</header>
+<div class="scrim"></div>
+
+<div class="shell">
+  <nav class="side" aria-label="文档目录">
+    <ul>
+      <li><a href="#order">先分清哪一层</a></li>
+      <li><a href="#risk">1001 与风控</a></li>
+      <li><a href="#cookie">Cookie 与 403</a></li>
+      <li><a href="#transfer">超时、断流、尺寸</a></li>
+      <li><a href="#gaps">缺集对账</a></li>
+      <li><a href="#sign">签名通道</a></li>
+      <li><a href="#notify">推送收不到</a></li>
+      <li><a href="#data">换机器与数据</a></li>
+    </ul>
+  </nav>
+
+  <main id="main">
+    <div class="topbar"><button type="button" onclick="document.body.classList.toggle('nav-open')">☰ 目录</button><b>排障</b></div>
+    <div class="wrapx">
+      <h1>排障</h1>
+      <p class="lede">
+        大多数问题不是「这一集坏了」，而是四层里的一层出了问题：<b>通道、出口 IP、Cookie、签名</b>。
+        先分层，再动手——乱点「开始下载」只会把风控闸门一次次清零。
+      </p>
+
+      <h2 id="order">先分清是哪一层</h2>
+      <ol>
+        <li><b>通道</b>：同一个账号，手机 App 能播、官方 PC 客户端能播，网页域却回 <code>1001</code>——账号没问题，被限的是通道。静流只走桌面端口径。</li>
+        <li><b>出口 IP</b>：手机热点换一次网络再试。能播＝IP 被打标，换 IP 或等它过期。</li>
+        <li><b>Cookie</b>：换网络也不行，就用<b>新的整组 Cookie</b> 覆盖，别只复制 <code>1&amp;_token</code> 一个值。</li>
+        <li><b>签名</b>：只有付费集下不动、日志报 <code>RemoteDisconnected</code>，才轮到查设备指纹上报链路。</li>
+      </ol>
+      <p class="sub">完整症状清单（含日志原文对照）在 <a href="https://github.com/iamplusdev/still-stream/blob/main/docs/FAQ.md">docs/FAQ.md</a>。</p>
+
+      <h2 id="risk">1001 与风控</h2>
+      <p>
+        <code>ret=1001 系统繁忙</code> 是平台侧的反滥用响应，<b>跟这一集的链接无关</b>。程序按
+        「冷却 60～75 分钟 → 连续 3 次熔断 → 停手 4 小时（再熔断翻倍，封顶一天）」退避，
+        闸门期间一个请求都不发。
+      </p>
+      <div class="callout warn">
+        <p><b>别反复点「开始下载」</b></p>
+        <p>每点一次都会清掉闸门，等待时间重新计算，标记只会越积越重。
+        单集快速验证用 <code>stillstream probe &lt;trackId&gt;</code>，它只发一两个请求，
+        <code>[error]</code> 行会带上完整的 <code>ret</code> 和平台原话。</p>
+      </div>
+      <p>想加速不是不行，但不建议：<code>--per-hour 600 --gap 2,4</code> 已经在封控线附近，再快就是在赌账号。</p>
+
+      <h2 id="cookie">Cookie 与 403</h2>
+      <p>
+        403 通常有两层含义。登录态失效时重新取整组 Cookie，在设置页覆盖保存，再跑
+        <code>stillstream doctor</code> 复查；取 Cookie 的四种办法见
+        <a href="install.html#cookie">安装 · Cookie</a>。
+      </p>
+      <p>
+        另一种 403 来自付费集所在的 <code>audiopay</code> CDN：它对每条地址单独鉴权。
+        日志里有 <code>X-TENGINE-ERROR</code> 原话——<code>auth failed - expired</code>
+        是地址过期，下一轮自动重取；<code>missing arg</code> 是拼接 bug；
+        <code>invalid</code> 多半是 UA / 指纹与取地址时不一致，可以试
+        <code>[net] impersonate = ""</code> 跑一集对比。这类失败<b>不扣重试次数</b>。
+      </p>
+
+      <h2 id="transfer">超时、断流、尺寸</h2>
+      <p>
+        <code>[net] timeout = 30</code> 是「N 秒没有数据」，不是整集总时长；大文件慢慢传不会触发。
+        取地址 JSON 接口用另一档 <code>api_timeout</code>（0 = 自动 = <code>min(timeout, 12)</code>），
+        两处都能在设置页「账号与网络」里改。
+      </p>
+      <p>
+        日志写「下载中断（已收 8.0 MB / 10.0 MB）」通常是连接被按 8 MiB 体积掐断，
+        不是文件坏了：带 <code>Range</code> 自动续传，不扣次数。连续两次一字节没多出来，
+        就报「对端可能不认断点」——这时到集级抽屉点「删断点重下」。
+      </p>
+      <p>
+        「尺寸异常」要分清是接口报的尺寸不准，还是真断流：服务端给了 <code>Content-Length</code>
+        且落地字节对得上，就按实际大小照常入库；对不上才是断流，保留 <code>.part</code> 下一轮续。
+      </p>
+
+      <h2 id="gaps">缺集对账</h2>
+      <p>
+        一本几百集的书中间少几集，用 <code>stillstream gaps</code> 做三方对账：
+        章节清单（应有）× 每集状态（以为）× 磁盘文件（实际）。
+      </p>
+      <div class="code"><pre data-code="bash"><code>stillstream gaps 1912          # 这一张：缺哪几集、为什么缺
+stillstream gaps               # 所有任务：哪些有缺口
+stillstream gaps 1912 --json   # 交给脚本对账
+stillstream gaps 1912 --repair # 「标记完成但文件不在」的集退回队列</code></pre></div>
+      <p>
+        失败 / 无权限的集可以用 <code>stillstream resume 1912 --requeue</code> 整批放回；
+        ghost（文件被删或换盘）只能用 <code>--repair</code>——用 <code>requeue</code>
+        会把几千集好端端的也一起重下。
+      </p>
+
+      <h2 id="sign">签名通道</h2>
+      <p>
+        付费集要一次 <code>xm-sign</code>，靠把设备指纹上报到 <code>hdaa.shuzilm.cn</code>
+        （第三方反作弊端点，不是喜马拉雅接口）。链路断了就下不了付费集。
+      </p>
+      <div class="code"><pre data-code="bash"><code>stillstream doctor --sign --sign-times 5   # 偶发被掐，测一次容易骗人</code></pre></div>
+      <p>仍然失败时按顺序查：</p>
+      <ol>
+        <li>这台机器能不能访问 <code>hdaa.shuzilm.cn</code>——代理、防火墙、DNS 都可能拦；</li>
+        <li>有没有装 <code>curl_cffi</code>：没装时握手是 requests 指纹、UA 却是 Chrome，最容易被断连；</li>
+        <li>都正常还失败，多半是端点改版，把 <code>doctor --sign</code> 的完整报错留下来。</li>
+      </ol>
+      <p class="sub">设备指纹救的是「签名签不出来」，救不了播放接口的 1001——两件事别混。采集步骤见 <a href="https://github.com/iamplusdev/still-stream/blob/main/docs/ARCHITECTURE.md">docs/ARCHITECTURE.md</a>。</p>
+
+      <h2 id="notify">推送收不到</h2>
+      <p>
+        先看日志里有没有 <code>[warn] 推送未启用</code>——<code>[notify] enabled = true</code>
+        与 <code>url</code> 两项必须都有值，缺一个整条链路就是静默的。配好后在设置页点「发送测试」验一次。
+      </p>
+      <p>
+        风控推送有节流：一张专辑只推第一条命中和拉闸那条，不会一晚上推几百条。
+        同一事件对同一本书 90 秒内重复触发会合并跳过，发送失败只丢这一条，不拖住下载。
+      </p>
+
+      <h2 id="data">换机器与数据</h2>
+      <p>
+        <code>data_dir</code>（默认 <code>~/.still-stream</code>，容器里 <code>/data</code>）
+        下的 <code>tasks.db</code> 就是全部状态。连同媒体库一起拷到新机器、指好
+        <code>[paths]</code> 即可，已完成的不会重下。
+      </p>
+      <p>
+        Windows 上双击 <code>.cmd</code> 闪退时，先在 PowerShell 里跑
+        <code>python -m stillstream web</code> 看报错——多数是没装依赖或 PATH 里的 Python 不对。
+      </p>
+
+      <p class="sub">还没解决？带着 <code>stillstream doctor</code> 的完整输出和日志原文去 <a href="https://github.com/iamplusdev/still-stream/issues">GitHub Issues</a>。</p>
+    </div>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <div class="bar">
+    <nav>
+      <b>文档</b>
+      <a href="index.html">概览</a>
+      <a href="install.html">安装与部署</a>
+      <a href="usage.html">使用说明</a>
+      <a href="troubleshooting.html">排障</a>
+    </nav>
+    <nav>
+      <b>仓库</b>
+      <a href="https://github.com/iamplusdev/still-stream">GitHub</a>
+      <a href="https://hub.docker.com/r/iamplusdev/still-stream">Docker Hub</a>
+    </nav>
+    <p class="note">静流 Stillstream · 个人自用的喜马拉雅下载与归档工具 · AGPL-3.0-only</p>
+  </div>
+</footer>
+</body>
+</html>

@@ -23,6 +23,7 @@
       <a href="index.html">概览</a>
       <a href="install.html">安装</a>
       <a href="usage.html" aria-current="page">使用</a>
+      <a href="troubleshooting.html">排障</a>
       <a href="https://github.com/iamplusdev/still-stream">仓库</a>
     </nav>
     <button class="theme-toggle" id="themeBtn" type="button">☾ 深色</button>
@@ -37,6 +38,9 @@
       <li><a href="#buttons">三个全局按钮</a></li>
       <li><a href="#tracks">集级重试</a></li>
       <li><a href="#disk">磁盘守卫</a></li>
+      <li><a href="#queue">长队列与书籍维护</a></li>
+      <li><a href="#schedule">下载时段与挂机</a></li>
+      <li><a href="#pwa">装到手机桌面</a></li>
       <li><a href="#cli">命令一览</a></li>
       <li><a href="#naming">命名与归档</a></li>
       <li><a href="#risk">风控与 1001</a></li>
@@ -63,10 +67,10 @@
         <div class="card"><b>日志</b><p>实时滚动。风控会原样打出平台那句 <code>ret=1001 系统繁忙，请稍后再试!</code>，并说明冷却多久。</p></div>
       </div>
       <div class="shot light">
-        <img src="assets/img/settings.png" alt="设置页：顶部一条只读概览（音质、每小时上限、曲间间隔、剩余空间下限），左侧分组导航（下载 / 运行 / 系统），右侧表单卡片，底部固定一条保存栏" width="1440" height="690">
+        <picture><source srcset="assets/img/settings.webp" type="image/webp"><img src="assets/img/settings.png" alt="设置页：顶部一条只读概览（音质、每小时上限、曲间间隔、剩余空间下限），左侧分组导航（下载 / 运行 / 系统），右侧表单卡片，底部固定一条保存栏" width="1440" height="690" loading="lazy" decoding="async"></picture>
       </div>
       <div class="shot dark">
-        <img src="assets/img/settings-dark.png" alt="同一个设置页的深色模式" width="1440" height="690">
+        <picture><source srcset="assets/img/settings-dark.webp" type="image/webp"><img src="assets/img/settings-dark.png" alt="同一个设置页的深色模式" width="1440" height="690" loading="lazy" decoding="async"></picture>
       </div>
       <p class="sub">设置页。底部那条「保存设置」是固定的：滚到哪儿都能存，不用先滚回页尾。</p>
 
@@ -99,10 +103,10 @@
         点卡片上的<b>「N 集失败」</b>，右侧滑出这一本的失败清单。
       </p>
       <div class="shot light zoom">
-        <img src="assets/img/tracks-crop.png" alt="集级抽屉：三段口径（失败 3 / 待下载 3 / 全部 555），每行一集，带失败原因、重试次数与重试、删断点重下按钮" width="540" height="350">
+        <picture><source srcset="assets/img/tracks-crop.webp" type="image/webp"><img src="assets/img/tracks-crop.png" alt="集级抽屉：三段口径（失败 3 / 待下载 3 / 全部 555），每行一集，带失败原因、重试次数与重试、删断点重下按钮" width="540" height="350" loading="lazy" decoding="async"></picture>
       </div>
       <div class="shot dark zoom">
-        <img src="assets/img/tracks-crop-dark.png" alt="同一个集级抽屉的深色模式" width="540" height="350">
+        <picture><source srcset="assets/img/tracks-crop-dark.webp" type="image/webp"><img src="assets/img/tracks-crop-dark.png" alt="同一个集级抽屉的深色模式" width="540" height="350" loading="lazy" decoding="async"></picture>
       </div>
       <table>
         <thead><tr><th>抽屉里的东西</th><th>含义</th></tr></thead>
@@ -321,7 +325,7 @@ window = "23:00-07:00"   # 留空 = 全天；支持跨零点</code></pre></div>
         </tbody>
       </table>
 
-      <p class="sub">部署细节见 <a href="install.html">安装与部署</a>；本页没覆盖到的报错，README 的「常见问题」里还有一份更长的清单。</p>
+      <p class="sub">部署细节见 <a href="install.html">安装与部署</a>；报错排查见 <a href="troubleshooting.html">排障</a>，更长的日志原文对照在 <a href="https://github.com/iamplusdev/still-stream/blob/main/docs/FAQ.md">docs/FAQ.md</a>。</p>
     </div>
   </main>
 </div>
@@ -333,6 +337,7 @@ window = "23:00-07:00"   # 留空 = 全天；支持跨零点</code></pre></div>
       <a href="index.html">概览</a>
       <a href="install.html">安装与部署</a>
       <a href="usage.html">使用说明</a>
+      <a href="troubleshooting.html">排障</a>
     </nav>
     <nav>
       <b>仓库</b>

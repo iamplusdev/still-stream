@@ -136,19 +136,43 @@
     pre.appendChild(btn);
   });
 
-  /* ---------- 文档页的小目录：取正文里的 h2[id] ---------- */
-  var toc = document.getElementById('toc');
-  if (toc) {
-    var ul = document.createElement('ul');
-    ul.className = 'toc-here';
-    document.querySelectorAll('main h2[id]').forEach(function (h) {
-      var li = document.createElement('li');
-      var a = document.createElement('a');
-      a.href = '#' + h.id;
-      a.textContent = h.textContent.trim();
-      li.appendChild(a);
-      ul.appendChild(li);
+  /* ---------- 文档页侧栏：目录筛选 + 当前章节高亮 ----------
+     侧栏本身是手写的静态目录；check-docs.py 负责校验它与正文 h2[id] 对齐。
+     这里只加行为，不复制 DOM，也不在页面上造第二份目录。 */
+  var side = document.querySelector('nav.side');
+  if (side) {
+    var box = document.createElement('label');
+    box.className = 'side-search';
+    var input = document.createElement('input');
+    input.type = 'search';
+    input.placeholder = '筛选本节目录';
+    input.setAttribute('aria-label', '筛选本节目录');
+    box.appendChild(input);
+    side.insertBefore(box, side.firstChild);
+
+    var items = Array.prototype.slice.call(side.querySelectorAll('li'));
+    input.addEventListener('input', function () {
+      var q = input.value.trim().toLowerCase();
+      items.forEach(function (li) {
+        li.hidden = !!q && li.textContent.toLowerCase().indexOf(q) < 0;
+      });
     });
-    toc.appendChild(ul);
+
+    var links = Array.prototype.slice.call(side.querySelectorAll('a[href^="#"]'));
+    var queued = false;
+    function mark() {
+      queued = false;
+      var current = '';
+      links.forEach(function (a) {
+        var target = document.getElementById(a.getAttribute('href').slice(1));
+        if (target && target.getBoundingClientRect().top <= 150) current = a;
+      });
+      links.forEach(function (a) { a.classList.toggle('is-active', a === current); });
+    }
+    window.addEventListener('scroll', function () {
+      if (!queued) { queued = true; window.requestAnimationFrame(mark); }
+    }, { passive: true });
+    window.addEventListener('resize', mark);
+    mark();
   }
 })();
