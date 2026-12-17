@@ -24,7 +24,10 @@ WAIT_SECONDS="${STILLSTREAM_SMOKE_WAIT:-60}"
 
 # 入口 + 样式 + 入口模块 + 每个子模块。`ui/core.js` 单独列出来是有原因的：
 # 入口 200 而子模块 404 时页面是白屏，只看 `/` 的检查永远发现不了。
-PATHS=(/ /ui.css /ui.js /ui/core.js /ui/jobs.js /ui/settings.js /ui/logs.js /ui/board.js /api/health)
+PATHS=(/ /ui.css /ui.js /ui/core.js /ui/jobs.js /ui/settings.js /ui/logs.js
+       /ui/board.js /ui/tracks.js /ui/search.js /api/health
+       /sw.js /manifest.webmanifest /icon.svg /icon-256.png
+       /apple-touch-icon.png)
 
 cleanup() { docker rm -f "$NAME" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
