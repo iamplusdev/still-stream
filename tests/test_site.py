@@ -25,8 +25,14 @@ def test_site_has_nojekyll():
 
 
 def test_site_version_matches_package():
-    """顶栏那个版本徽章由 tools/set-version.py 维护，别让它单独漂走。"""
+    """顶栏那个版本徽章由 tools/set-version.py 维护，别让它单独漂走。
+
+    新增页面（例如 troubleshooting）时最容易漏登记——逐页校验，不只盯首页。
+    """
     from stillstream import __version__
 
-    html = (ROOT / "site" / "index.html").read_text(encoding="utf-8")
-    assert f'<span class="ver">{__version__}</span>' in html
+    pages = sorted((ROOT / "site").glob("*.html"))
+    assert pages
+    for page in pages:
+        html = page.read_text(encoding="utf-8")
+        assert f'<span class="ver">{__version__}</span>' in html, page.name

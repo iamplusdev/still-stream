@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""一处改版本号，七处一起动；也能反过来校验它们是不是同一个值。
+"""一处改版本号，八处一起动；也能反过来校验它们是不是同一个值。
 
-为什么需要这个东西：版本号在仓库里躺在七处锚点——
+为什么需要这个东西：版本号在仓库里躺在八处锚点——
 
     pyproject.toml            包元数据，`pip install` 与 `stillstream --version` 读它
     src/stillstream/__init__.py  `__version__`，Web 控制台右下角与 /api/state 读它
     docker-compose.yml        compose 钉的镜像 tag，决定「照 compose 起的人拉到哪一版」
-    site/{index,install,usage}.html  官网三页顶栏的版本徽章
+    site/{index,install,usage,troubleshooting}.html  官网四页顶栏的版本徽章
     README.md                 「镜像 tag」那一句里的 `0.2.5` / `0.2`
 
 手改的失败方式不是「改错」，是「改漏」：只改了 pyproject 就发了 tag，于是 Hub 上
@@ -34,8 +34,9 @@ ROOT = Path(__file__).resolve().parent.parent
 SEMVER = re.compile(r"^\d+\.\d+\.\d+$")
 
 # 官网每一页顶栏都挂着同一个版本徽章。只登记 index 会漏掉 install / usage——
-# 0.2.12 发完还挂着 0.2.5，是用户自己看出来的。逐页登记，缺了只跳过不算错。
-SITE_PAGES = ("index", "install", "usage")
+# 0.2.12 发完还挂着 0.2.5，是用户自己看出来的；新增 troubleshooting 后同样要登记。
+# 逐页登记，缺了只跳过不算错。
+SITE_PAGES = ("index", "install", "usage", "troubleshooting")
 
 # 每一处：怎么读、怎么写、以及读不到时该说什么。
 # 写的时候一律用「整行锚定」的正则，不做字符串全局替换——README 里 `0.2` 这种
