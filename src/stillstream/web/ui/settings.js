@@ -4,7 +4,7 @@
 
 "use strict";
 
-import { $, store, api, toast, downloadText } from "./core.js";
+import { $, el, store, api, toast, downloadText, mountModal } from "./core.js";
 
 let reload = () => {};
 let defaults = null;              // 后端给的出厂值（/api/settings 的 defaults）
@@ -314,10 +314,10 @@ async function saveSettings() {
   }
 }
 
-/* 恢复默认值：只改表单，不直接写盘（用户还能反悔或逐项微调）。
-   目录（媒体库 / 工作目录）和后端绑定的目录路径不出厂默认，保持原样。 */
-function resetDefaults() {
-  if (!defaults) return toast("默认值还没加载出来", "err");
+/* 把出厂值填进表单——只做填表，不写盘。确认框在 resetDefaults() 里，
+   这样取消时表单一动不动。目录（媒体库 / 工作目录）和后端绑定的
+   目录路径不出厂默认，保持原样。 */
+function fillDefaultValues() {
   const q = defaults.quality || {};
   const r = defaults.rate || {};
   const k = defaults.risk || {};
@@ -354,8 +354,34 @@ function resetDefaults() {
   $("#f-on-start").checked = !!n.on_start;
   syncRestartTags();
   setDirty(true);
-  $("#saveHint").textContent = "已填入出厂默认值，点「保存设置」后生效";
-  toast("已恢复默认值（尚未保存）");
+}
+
+/* 恢复默认值：出厂值会覆盖端口/口令等正在用的配置，误点代价大，
+   所以先弹一次确认；确认后才填表并立即走保存逻辑写盘，不留给
+   「填了没存」的中间态。取消则连表单都不碰。 */
+function resetDefaults() {
+  if (!defaults) return toast("默认值还没加载出来", "err");
+  const mask = el("div", "mask");
+  const modal = el("div", "card modal");
+  modal.appendChild(el("h3", "", "恢复默认配置"));
+  modal.appendChild(el("p", "",
+    "将把当前设置覆盖为出厂默认值并立即保存。媒体库目录、工作目录、监听地址、端口和访问口令不在重置范围内，保持原样。"));
+  modal.appendChild(el("p", "", "此操作会影响限速、风控、推送与下载时段等全部可调项。"));
+
+  const foot = el("div", "foot");
+  const cancel = el("button", "btn", "取消");
+  cancel.onclick = () => mask.remove();
+  const ok = el("button", "btn danger", "确认恢复并保存");
+  ok.onclick = async () => {
+    mask.remove();
+    fillDefaultValues();
+    await saveSettings();
+  };
+  foot.append(cancel, ok);
+  modal.appendChild(foot);
+  mask.appendChild(modal);
+  mask.onclick = (ev) => { if (ev.target === mask) mask.remove(); };
+  mountModal(mask, modal, "恢复默认配置");
 }
 
 async function exportConfig() {

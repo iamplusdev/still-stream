@@ -1067,9 +1067,10 @@ body.modal-open { overflow: hidden; }
   outline-offset: 2px;
 }
 
-/* 侧栏底部：版本号 + 新版本徽章 + 主题按钮 */
+/* 侧栏底部：版本号 + 新版本徽章 + [GitHub 链接, 主题按钮]
+   两个图标装在 side-tools 里一起靠右，避免各自 margin-left:auto 把它们撑开。 */
 .side-meta { justify-content: flex-start; }
-.side-meta .btn.icon { margin-left: auto; }
+.side-tools { display: flex; align-items: center; gap: 4px; margin-left: auto; }
 .ver-badge {
   display: inline-flex; align-items: center; height: 22px; padding: 0 8px;
   border: 0; border-radius: 999px; cursor: pointer; white-space: nowrap;

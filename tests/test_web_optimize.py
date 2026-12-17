@@ -542,3 +542,37 @@ def test_ui_exposes_new_controls_and_wiring():
     entry = (WEB / "ui.js").read_text(encoding="utf-8")
     assert "/api/update" in entry and 'register("/sw.js")' in entry
     assert "initSearch" in entry and "hashchange" in entry
+
+
+def test_reset_defaults_confirms_then_saves():
+    """恢复默认值会覆盖正在用的限速/端口/口令，必须先确认再落盘。
+
+    早先点一下就悄悄把表单改成出厂值、还得自己再点保存；现在拆成
+    「填表」与「确认后填表 + 保存」两步——取消时表单必须原封不动。
+    """
+    js = (WEB / "ui" / "settings.js").read_text(encoding="utf-8")
+    assert "function fillDefaultValues()" in js
+    assert "function resetDefaults()" in js
+    assert "mountModal(mask, modal" in js, "确认框要复用统一的弹窗挂载"
+    assert "确认恢复并保存" in js
+    assert "cancel.onclick = () => mask.remove();" in js
+    # 关键：确认回调里先填表再保存，取消分支不能调用 fillDefaultValues
+    confirm = js.split("ok.onclick = async () => {", 1)[1].split("};", 1)[0]
+    assert "fillDefaultValues();" in confirm
+    assert "await saveSettings();" in confirm
+    # 按钮确实绑到带确认的那个入口，而不是直接绑到填表函数
+    assert "resetBtn.onclick = resetDefaults" in js
+
+
+def test_github_link_sits_left_of_theme_toggle():
+    """左下角主题按钮左边要有 GitHub 图标链接，新标签打开且不透传来源。"""
+    html = (WEB / "ui.html").read_text(encoding="utf-8")
+    assert 'id="ghLink"' in html
+    assert 'href="https://github.com/iamplusdev/still-stream"' in html
+    assert 'target="_blank"' in html and 'rel="noopener noreferrer"' in html
+    assert 'aria-label="在 GitHub 上查看项目"' in html
+    # 链接必须在主题按钮之前，且两者装在同一个 side-tools 里靠右
+    tools = html.split('class="side-tools"', 1)[1].split("</div>", 1)[0]
+    assert tools.index("ghLink") < tools.index("btnTheme")
+    css = (WEB / "ui.css").read_text(encoding="utf-8")
+    assert ".side-tools" in css and "margin-left: auto" in css
