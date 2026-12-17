@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """一处改版本号，七处一起动；也能反过来校验它们是不是同一个值。
 
-为什么需要这个东西：版本号在仓库里躺在五个地方——
+为什么需要这个东西：版本号在仓库里躺在七处锚点——
 
     pyproject.toml            包元数据，`pip install` 与 `stillstream --version` 读它
     src/stillstream/__init__.py  `__version__`，Web 控制台右下角与 /api/state 读它

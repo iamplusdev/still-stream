@@ -50,6 +50,13 @@ class Refs(HTMLParser):
             val = a.get(key)
             if val:
                 self.refs.append((tag, val.strip()))
+        # <picture><source srcset="x.webp" type="image/webp">：WebP 与 PNG 双份资源，
+        # 少了它反向检查会把精简后的 WebP 当成没人引用的残留。
+        srcset = a.get("srcset")
+        if srcset:
+            first = srcset.split(",", 1)[0].strip().split()
+            if first:
+                self.refs.append((tag, first[0]))
 
 
 def local_target(page: Path, ref: str) -> Path | None:

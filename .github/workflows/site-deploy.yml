@@ -27,6 +27,7 @@ on:
     paths:
       - "site/**"
       - "tools/check-site.py"
+      - "tools/check-docs.py"
       - ".github/workflows/site-deploy.yml"
   workflow_dispatch:
     inputs:
@@ -68,6 +69,9 @@ jobs:
       # PR 上就红，别等合并之后发布时才 404。
       - name: 站点自检
         run: python tools/check-site.py
+
+      - name: 文档事实自检（示例版本 / 侧栏锚点）
+        run: python tools/check-docs.py
 
       - name: 算内容指纹，判这次到底要不要发
         id: plan

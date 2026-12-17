@@ -65,7 +65,7 @@ def check_version_gate() -> list[str]:
         return ["读不到当前版本号（tools/set-version.py --print）"]
 
     cases = [
-        (["--check"], True, "五处一致时应通过"),
+        (["--check"], True, "七处一致时应通过"),
         (["--check", "--expect", version], True, f"tag 也是 {version} 时应通过"),
         (["--check", "--expect", "9.9.9"], False, "tag 与仓库不一致时应失败"),
     ]

@@ -55,7 +55,7 @@ jobs:
       - uses: actions/checkout@v5
 
       # 版本闸用仓库里的 tools/set-version.py 判，不在这里再写一遍正则：
-      # 「哪五处必须一致」这件事只在那个脚本里定义一次，本地与 CI 才是同一套判据。
+      # 「哪七处必须一致」这件事只在那个脚本里定义一次，本地与 CI 才是同一套判据。
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -87,6 +87,8 @@ jobs:
               exit 1
             fi
             python tools/set-version.py --check --expect "${TAG_VERSION}"
+            # 截图没重拍、正文还在教人拉旧镜像时，tag 直接拦下——推送不可逆。
+            python tools/check-docs.py
             VERSION="${TAG_VERSION}"
           else
             VERSION="${REPO_VERSION}"

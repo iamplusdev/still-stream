@@ -33,14 +33,17 @@ Windows 上下了一半，把 `data/` 和媒体库搬到 NAS，接着下不会�
 
 ## 目录
 
-- [快速开始](#快速开始)（Docker / Windows / Linux，第一次填 Cookie）
-- [为什么叫「静流」](#为什么叫静流)
-- [能做什么](#能做什么)（相对两个上游新增的七件事）
+- [快速开始](#快速开始)（Docker / Windows / Linux / 第一次填 Cookie）
+- [它怎么工作](#它怎么工作)（完整设计见 [ARCHITECTURE.md](docs/ARCHITECTURE.md)）
 - [项目参考与致谢](#项目参考与致谢)
 - [命令一览](#命令一览) · [命名与归档](#命名与归档) · [配置](#配置)
-- [常见问题](#常见问题)
+- [排障](#排障)（完整清单见 [FAQ.md](docs/FAQ.md)）
 - [项目结构](#项目结构) · [开发](#开发) · [发布（打标签即发版）](#发布打标签即发版) · [官网](#官网)
 - [从 `xmd-archive` 升级](#从-xmd-archive-升级) · [合规与免责](#合规与免责)
+
+用户向文档以[官网](https://iamplusdev.github.io/still-stream/)为准：安装见「安装与部署」，操作见「使用说明」。
+
+---
 
 ---
 
@@ -82,7 +85,7 @@ cp config.example.toml config/config.toml     # 填 [cookie] value；也可跳�
 docker compose up -d --build
 ```
 
-compose 里钉的是**版本号**（`image: iamplusdev/still-stream:0.2.14`），不是 `latest`：
+compose 里钉的是**版本号**（`image: iamplusdev/still-stream:0.3.0`），不是 `latest`：
 照它起的人今天和三个月后拉到的是同一份镜像，回滚才有意义。升级时把那一行改成新版本再
 `docker compose pull`——写漏了 CI 会拦住发版（见 [发布](#发布打标签即发版)）。
 
@@ -112,353 +115,34 @@ stillstream doctor                    # 自检：Cookie、登录态、传输指�
 
 ### 第一次用：把 Cookie 填进去
 
-登录 [喜马拉雅网页版](https://www.ximalaya.com)，F12 → Network → 随便点一个
-`ximalaya.com` 请求 → 复制整条 `Cookie`。四种填法选一种：
+没有 Cookie 任何一集都取不到地址。四种填法：网页设置页粘贴（推荐）、PC 客户端免抓包读取、
+配置文件、环境变量。完整步骤与 NAS 上传 `xima.db` 的做法见
+[官网 · 安装 / Cookie](https://iamplusdev.github.io/still-stream/install.html#cookie)
+或 [docs/COOKIE.md](docs/COOKIE.md)。
 
-| 方式 | 怎么做 |
-|---|---|
-| 网页（推荐） | 设置 → 账号与网络 → 粘进 Cookie → 保存 |
-| PC 客户端（免抓包） | 官方客户端已登录时：控制台跑在 Windows 本机点「从本机 PC 客户端读取」；NAS / 远程部署点「导入 PC 客户端数据库…」，选 PC 上的 `%APPDATA%\Ximalaya SetUp\db\xima.db` |
-| 配置文件 | `config.toml` 里 `[cookie] value = "…"` |
-| 环境变量 | `STILLSTREAM_COOKIE='…'`（容器里用 `-e`） |
-
-PC 上也有这套工具时最省事：在 PC 执行 `stillstream cookie`，整串 Cookie 直接进剪贴板，
-到 NAS 控制台的 设置 → 账号与网络 → Cookie 粘贴保存即可
-（`--no-copy` 只打印不碰剪贴板，`--db` 指定库文件位置）。
-
-电脑上**只装了官方 PC 客户端、没装这套软件**也行：打开 PowerShell（Win + X → 终端），
-执行这一条（官网部署后可用；只用 Windows 自带的 `winsqlite3.dll`，不装 Python、不抓包）：
+PC 上装了这套工具：`stillstream cookie` 直接把整串 Cookie 复制到剪贴板。
+电脑上**只装了官方 PC 客户端**时，不用抓包也不用装 Python：PowerShell 里执行这一条即可。
 
 ```powershell
 & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString((iwr https://iamplusdev.github.io/still-stream/get-cookie.ps1 -UseBasicParsing).RawContentStream.ToArray()).TrimStart([char]0xFEFF)))
 ```
 
-（官网把 `.ps1` 当二进制下发，`irm` 拿到的是 `byte[]`，命令里按 UTF-8 解码并去掉 BOM。）
-
-不联网就把仓库里的 [`tools/get-cookie.ps1`](tools/get-cookie.ps1) 整段贴进 PowerShell 回车
-（`-NoCopy` 只打印不写剪贴板）。脚本读 `%APPDATA%\Ximalaya SetUp\db\xima.db`（客户端开着就
-连 `-wal` / `-shm` 一起拷副本），打印整串 Cookie 并复制到剪贴板，到 NAS 控制台粘贴保存即可。
-
-<details>
-<summary>展开：整段粘贴的 PowerShell 脚本（与 tools/get-cookie.ps1 相同）</summary>
-
-```powershell
-# 独立版：从本机喜马拉雅 PC 客户端读登录 Cookie，打印并复制到剪贴板。
-# 不依赖 stillstream / Python，只用 Windows 自带的 PowerShell 和 winsqlite3.dll。
-# 用法：整段贴进 PowerShell 回车；或 powershell -ExecutionPolicy Bypass -File get-cookie.ps1
-# 参数：-NoCopy 只打印不写剪贴板
-param([switch]$NoCopy)
-
-& {
-    $ErrorActionPreference = 'Stop'
-
-    $db = Join-Path $env:APPDATA 'Ximalaya SetUp\db\xima.db'
-    if (-not (Test-Path -LiteralPath $db)) {
-        Write-Host "找不到 $db"
-        Write-Host '请确认这台电脑已安装并登录官方喜马拉雅 PC 客户端。'
-        return
-    }
-
-    # 客户端开着时库可能是 WAL 模式：连同 -wal / -shm 拷一份到临时目录再读，不锁客户端
-    $tmp = Join-Path $env:TEMP ('xima-cookie-' + [guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $tmp | Out-Null
-    $cookie = $null
-    $err = $null
-    try {
-        Copy-Item -LiteralPath $db -Destination (Join-Path $tmp 'xima.db')
-        foreach ($suffix in '-wal', '-shm') {
-            $side = $db + $suffix
-            if (Test-Path -LiteralPath $side) {
-                Copy-Item -LiteralPath $side -Destination (Join-Path $tmp ('xima.db' + $suffix))
-            }
-        }
-
-        if (-not ('XimaCookie' -as [type])) {
-            Add-Type -TypeDefinition @'
-using System;
-using System.Collections.Generic;
-using System.Runtime.InteropServices;
-using System.Text;
-
-public static class XimaCookie {
-    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
-    private static extern int sqlite3_open_v2(byte[] filename, out IntPtr db, int flags, IntPtr vfs);
-    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
-    private static extern int sqlite3_close(IntPtr db);
-    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
-    private static extern int sqlite3_prepare_v2(IntPtr db, byte[] sql, int nByte, out IntPtr stmt, IntPtr tail);
-    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
-    private static extern int sqlite3_step(IntPtr stmt);
-    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr sqlite3_column_text(IntPtr stmt, int index);
-    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
-    private static extern int sqlite3_column_bytes(IntPtr stmt, int index);
-    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
-    private static extern int sqlite3_finalize(IntPtr stmt);
-    [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr sqlite3_errmsg(IntPtr db);
-
-    private static byte[] Utf8z(string text) {
-        byte[] raw = Encoding.UTF8.GetBytes(text);
-        byte[] z = new byte[raw.Length + 1];
-        Array.Copy(raw, z, raw.Length);
-        return z;
-    }
-
-    private static string ErrorText(IntPtr db) {
-        return Marshal.PtrToStringAnsi(sqlite3_errmsg(db));
-    }
-
-    private static string ColumnText(IntPtr stmt, int index) {
-        IntPtr ptr = sqlite3_column_text(stmt, index);
-        if (ptr == IntPtr.Zero) return "";
-        int n = sqlite3_column_bytes(stmt, index);
-        byte[] buf = new byte[n];
-        Marshal.Copy(ptr, buf, 0, n);
-        return Encoding.UTF8.GetString(buf);
-    }
-
-    public static string Read(string path) {
-        IntPtr db;
-        // 0x00000002 = SQLITE_OPEN_READWRITE（读的是临时副本，能让 SQLite 自行合并 -wal）
-        int rc = sqlite3_open_v2(Utf8z(path), out db, 0x00000002, IntPtr.Zero);
-        if (rc != 0) throw new Exception("打不开客户端数据库：" + ErrorText(db));
-        try {
-            IntPtr stmt;
-            byte[] sql = Encoding.UTF8.GetBytes(
-                "SELECT name, value FROM Cookie WHERE value IS NOT NULL AND value != '' " +
-                "AND domain LIKE '%ximalaya.com'");
-            rc = sqlite3_prepare_v2(db, sql, sql.Length, out stmt, IntPtr.Zero);
-            if (rc != 0) throw new Exception("读不了 Cookie 表：" + ErrorText(db));
-            try {
-                List<string> pairs = new List<string>();
-                bool hasToken = false;
-                while (sqlite3_step(stmt) == 100) {
-                    string name = ColumnText(stmt, 0).Trim();
-                    string value = ColumnText(stmt, 1).Trim();
-                    if (name.Length == 0 || value.Length == 0) continue;
-                    pairs.Add(name + "=" + value);
-                    if (name.EndsWith("&_token")) hasToken = true;
-                }
-                if (pairs.Count == 0)
-                    throw new Exception("客户端库里没有 Cookie：请先在 PC 客户端登录一次");
-                if (!hasToken)
-                    throw new Exception("缺少 1&_token：请先在 PC 客户端重新登录；若客户端开着，先完全退出（含托盘）再试");
-                return string.Join("; ", pairs.ToArray());
-            } finally {
-                sqlite3_finalize(stmt);
-            }
-        } finally {
-            sqlite3_close(db);
-        }
-    }
-}
-'@
-        }
-
-        $cookie = [XimaCookie]::Read((Join-Path $tmp 'xima.db'))
-    } catch {
-        $err = $_.Exception.Message
-        if ($_.Exception.InnerException) { $err = $_.Exception.InnerException.Message }
-    } finally {
-        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
-    }
-
-    if ($err) {
-        Write-Host "[error] $err"
-        return
-    }
-
-    Write-Host ''
-    Write-Host ("已读取 Cookie（{0} 字符）" -f $cookie.Length)
-    if ($NoCopy) {
-        Write-Host '（-NoCopy：未写剪贴板，手动选中下面那行复制）'
-    } else {
-        $cookie | Set-Clipboard
-        Write-Host '已复制到剪贴板：到 NAS 控制台的 设置 → 账号与网络 → Cookie 粘贴整串后点保存。'
-    }
-    Write-Host ''
-    Write-Host $cookie
-}
-```
-
-</details>
-
-填完跑一次 `stillstream doctor`，四项都打勾就可以入队了。
-
-```bash
-stillstream probe 836788992        # 标定音质：这集到底能给到哪一档
-stillstream add 33476331           # 加入队列（可一次给多个 ID）
-stillstream run 33476331 --limit 3 --dry-run   # 只看计划和落盘路径
-stillstream run 33476331 --limit 3             # 真下 3 集，看看风控反应
-stillstream run                    # 探完水再跑整个队列
-```
-
-中断了直接重跑同一条命令，**已完成的不会重下**，`Ctrl-C` 也安全。
+不联网就用仓库里的 [`tools/get-cookie.ps1`](tools/get-cookie.ps1) 整段贴进 PowerShell。
+填完跑一次 `stillstream doctor`，四项全打勾再入队。
 
 ---
 
-## 为什么叫「静流」
+## 它怎么工作
 
-这个项目最花心思的地方不是「能下」，而是**克制**：只走 PC 通道、按码率排序而不是取
-服务端返回的第一个、每小时限 300 集、撞风控冷却 60~75 分钟、连续 3 次直接熔断。
-不抢带宽、不和风控硬碰，像水一样慢慢流，最后沉成一座书库。
+静流把「取地址 → 下载 → 校验 → 写标签 → 归档」拆成可单独重试的五步，速度压在默认
+300 集/小时：配额、9～16 秒随机间隔、风控冷却三层串联；盘快满时停在集边界，不扣重试次数。
+状态落 SQLite，进程重启后接着下。
 
-英文 **Stillstream** 把 still water 和 stream 叠在一起——它本来也是一条
-`play → audio → 文件` 的流式管道。
+和常见下载器最大的差别在**归档层**：编号位宽跟着总集数走、清洗运营尾巴、写全标签与封面、
+按真实容器选后缀，并且**先暂存、整本入库**——扫描器看到的是完整的一本书，不是夹着 `.part` 的残书。
 
----
-
-## 能做什么
-
-### 1. 归档层（两个上游都没有）
-
-- **命名清洗**：按括号分段去掉运营尾巴（`（网剧-《进击的叶辰》正在热播！！！）`），
-  混着正文时只删推广那几段；标题里重复的书名编号（`上门龙婿001`）也去掉。
-- **编号位宽跟着总集数走**：2632 集用 `0001`…`2632`，分组目录同步 `0001-0150/`。
-  固定三位的话 `1000` 会被字典序排到 `999` 前面——2632 集不用手工改名。
-- **标签 + 封面**：MP4 原子 / ID3v2.4，写标题、专辑、艺术家、音轨号、流派、
-  回溯注释 `ximalaya:<albumId>/<trackId>`，内嵌封面并存 `cover.jpg`。
-- **按真实容器改后缀**：上游按 `Content-Type` 猜后缀，会把 MP3 存成 `.mpeg`；
-  这里用 `mutagen` 嗅探真实格式——纯 Python，NAS 上不用装 ffmpeg。
-- **`renumber`**：命名规则改了、或从别的工具搬来一堆文件，只改名不重下。
-
-### 2. 先暂存、整本入库
-
-配了媒体库目录（`[paths] library_dir` 或 `--library`）之后，音频**不会**边下边往
-媒体库里塞，而是先在 `/data/staging` 里下完：
-
-1. 每集写成 `03 标题.m4a.part`，收完才改名——扫描器永远看不到半个文件；
-2. 这张专辑的待下、待重试都清零（`forbidden` / `skipped` 不挡，会员专享本来
-   就下不动），才开始收尾；
-3. 收尾先**三方对账**：章节清单 × 每集状态 × 磁盘。状态说 done、文件却不
-   在的集退回队列重下一轮（这种「幽灵集」正是「一个专辑中间少几集」的元凶）；
-4. 对账干净了，整本搬到媒体库、写标签、嵌封面，`tasks.db` 里的路径同步改成
-   库里那条，然后推一条「已入库」。
-
-这么做是因为 Ting Reader 这类扫描器看的是**目录快照**：边下边写，用户读到的
-是一本 150 集里只躺 3 集、还夹着 `.part` 的残书；而 2632 集的整本等全部下完
-才出现，通常要几天。两者的取舍是——一本书要么完整出现，要么先不出现。
-
-想提前读已下的章节，用 `stillstream archive <albumId>` 手动入库一次，
-缺的下完会自动补齐。对账结果也能单独看：`stillstream gaps <albumId>`。
-
-暂存区所在分区有**余量下限**（`[paths] min_free_gb`，默认 2 GB，0 = 不检查）。
-低于下限就不开跑、也不硬写：一集都不试，任务留在队列里等腾出空间，日志里
-写明剩多少、下限多少，并列出三条腾地方的路。这条闸是为了避开以前那种
-「盘满了 → 每集都失败 → 次数被扣光 → 只能 `--requeue` 一条条捞回来」的结局；
-跑到一半盘满也一样，停在集边界，**不扣任何一集的次数**。当前余量在
-`stillstream doctor` 和设置页「目录」里都能看到。
-
-### 3. 限速与风控
-
-三层闸串联，每层都可能让请求先等一等：
-
-1. **配额**：滑动一小时窗口，满 `per_hour`（默认 300 集）就睡到最早那笔滑出窗口；
-2. **抖动**：曲间 9~16s 随机，均值 12.5s ≈ 288 集/h——固定间隔的流量特征太整齐；
-3. **冷却**：命中风控整批停 60~75 分钟（区间内随机，避免每次都在同一秒回来）。
-
-连续 3 次命中就**熔断本轮**，存好进度退出，不硬撑；中间成功一次即清零。
-熔断不只是「停这一轮」：它会**拉闸停手**，默认 4 小时（`trip_cooldown_min`），
-再熔断一次翻倍、封顶一天。闸门期间一个请求都不发，状态栏显示「风控停手」
-和可重试时间；闸门记在任务库里，`loop` 模式换进程、命令行重跑都认得，
-不会重启即重置。刚换过 Cookie 想立刻重试，点一次「开始下载」即可清闸。
-
-另外章节列表按 `sync_minutes`（默认 60 分钟）节流——2632 集的列表要 89 次请求，
-每半小时重拉一次就是白烧配额。
-
-> 上游 JS 版的 `-s` 是「0.5~5s/曲」，均值 2.75s ≈ **1300 曲/h**，而它自己
-> README 写的封控线是 400/h。「开了慢速还是被风控」不是运气问题。
-
-### 4. 队列与任务状态机
-
-- 多专辑队列，按入队顺序串行跑（并发会混淆风控信号，也分不清是哪本专辑惹的）；
-- `running / pending / paused / failed / done` 状态落 SQLite，**每集落地后才写库**，
-  不会出现「库里说完成、磁盘上没有」；
-- **状态自愈**：进程被杀后残留的 `running` 会在下次启动时接回 `pending`；
-  这之前页面会把它标成「已中断」而不是假装还在下，点「继续」就能接回；
-  暂停的任务在「开始下载」时恢复；失败章节按 `tries` 上限重试，撞满的不再重锤；
-- 暂停/继续/停止可作用于**整条队列**，也可以对单个任务操作；
-- **顺序可以手动改**：任务卡拖拽、卡上的「↑ 置顶」按钮（手机上没有拖拽，靠它），
-  或 `stillstream order <albumId> top|up|down|bottom`。顺序只存 `order_no` 一列，
-  每次提交都按完整顺序重写全表——老库里一堆 `order_no=0` 也不会排不动；
-- `--limit N` 是**整轮共享的预算**（跨专辑递减），不是每张专辑都给 N 集。
-
-### 5. Web 控制台
-
-- **先识别、再入队**：粘贴专辑 ID 或链接，先显示标题、封面、集数、音频总量、
-  预计下载时长；确认无误再点「加入队列」。批量粘贴支持多个，一次识别成卡片。
-- **界面照 Ting Reader 的气质做**：左侧固定侧栏（品牌 / 任务·日志 / 设置 / 状态与
-  版本），右侧单一滚动区；天蓝主色、浅底白卡、16px 圆角、低对比阴影，层级靠字号
-  与留白拉开。窄屏时侧栏整体折成顶部横条、导航收成图标，不复制 DOM。
-- **每个任务自己一套按钮**：任务卡上的「开始 / 暂停 / 删除」只作用这一张；线程正忙时
-  点「开始」不会打断当前专辑，只把它排到队首。
-- 指标条是五个卡：总进度环（百分比 + 已完成集数）与「任务 / 已完成 / 待下载 / 本小时」
-  四格，每格带图标块和贴底细进度线；正在下载收成一条「最近播放」式的卡片
-  （图标块 · 书名 · 第几集 · 细进度条）。
-- 任务卡左边是封面缩略图（没有封面时按 albumId 定色的首字块，不发外部请求），
-  中间是书名、作者 · 演播、集数与预计剩余，底部一条进度线；右边是
-  「置顶 / 开始或暂停 / 删除」，从左边的抓手拖卡片就能改下载顺序，松手即生效。
-- **任务列表默认只看「进行中」**：标题右边是三段筛选（进行中 / 已完成 / 全部），
-  数量直接标在按钮上。下完的书会自动归到「已完成」，不再把还要盯的那几张挤到
-  首屏外；选过的口径记在浏览器里，刷新还是它。
-- **哪几集失败了，点开就能看**：任务卡上出现红色「N 集失败」时，点它从右侧滑出
-  集级抽屉——每一行是集号、标题、失败原因（断流带字节数、地址鉴权被拒、尺寸不符）、
-  已试次数，撞满重试上限的行会标红。行尾两个操作：**「重试」**只把这一集清回队列、
-  **「删断点重下」**连那个 `.part` 一起删掉（对端不认 Range 时，留着断点每轮只能换回
-  同一个前缀，删了反而可能一条连接下完）。抽屉里按「失败 / 待下载 / 全部」切口径，
-  全部一次最多列 200 行并报出总数。
-- **长队列工具条**：任务多起来之后，筛选胶囊下面单独一行——按书名 / 作者 / 编号 /
-  目录搜索（多关键词空格分开，全部命中才显示）、「只看有失败」、「排序模式」（卡片上
-  直接铺开置顶 / 上移 / 下移 / 置底，触屏也能排，不用拖拽）、队列导出 / 导入 JSON；
-  「全部」口径下已完成默认折叠成一行「展开已完成（N 本）」，单页最多渲染 50 张卡，
-  余下的用「显示更多」翻。排序模式与折叠状态记在浏览器里。
-- **搜索专辑**：在「新增专辑」面板里直接按书名 / 作者搜，结果卡片可单本或全部加入
-  队列（接口不在公开文档里，失败时把真实原因显示出来，不假装「没搜到」）。
-- **登录态 / 磁盘提示条**：下载因 Cookie 失效被拒时，任务页顶部出现「登录态失效，
-  下载已停手」并带「去更新 Cookie」直达设置分区；工作目录余量低于下限时同样出现
-  「磁盘空间不足」与「调整目录设置」。
-- **Cookie 校验**：设置页「账号与网络」点「校验 Cookie」，用已保存的 Cookie 调一次
-  账号接口，显示昵称 / UID / VIP 状态或明确的失效原因；重新保存 Cookie 后自动清掉旧结果。
-- **自动调度 · 下载时段**：`[schedule] window = "23:00-07:00"`（支持跨零点）只在窗口
-  内下载，窗口外线程待命（phase=offhours），任务页提示「非下载时段，约 HH:MM 继续」。
-- **书籍级维护**：集级抽屉底部多了「重试失败集」（只把失败集清零放回队列，不动已完成
-  集）、「重新对账」（校验磁盘文件 + 重新拉取线上章节目录，缺文件的退回待下载、线上
-  新增的补齐）、「重排编号」（先预演再确认执行，只改文件名不动音频内容）。
-- **设置增强**：消息推送支持 Bark / ntfy / 企业微信 / 飞书 / 通用 JSON 快速模板，
-  占位符可点击插到光标处；保存前会校验端口范围、间隔上下限、下载时段格式与推送地址；
-  监听地址 / 端口 / 口令改动时字段旁亮「重启后生效」；支持「恢复默认值」与配置
-  导出 / 导入（**不含** Cookie 与访问口令）。
-- **日志增强**：级别筛选（全部 / 提醒+，只看 warn / error / stop）、关键词搜索、
-  匹配计数、复制与下载当前筛选后的日志；往上滚查看历史时自动滚动自动取消，新日志在
-  底部累计成「↓ N 条新日志 · 回到底部」，点一下恢复贴底。
-- **剩余体积估算**：队列与任务卡按已下载集的平均大小估算剩余体积（`剩余约 1.2 GB`），
-  下完显示总大小。
-- **PWA 与升级提醒**：提供 manifest、Service Worker 离线壳（`/api/*` 永远直连）、
-  SVG / 256px PNG 图标，安全上下文（HTTPS 或 localhost）下可「添加到主屏幕」；
-  启动时查一次 GitHub 最新版本，有新版本才在侧栏版本号旁亮徽章，点开打开发布页。
-- 设置页左栏分区、右栏表单，底部保存条横贯内容区并贴住窗口底边，改完即写
-  `config.toml`（保留原行尾）；日志页增量拉取、自动滚动可关。
-- 轮询走单接口 `/api/board` 并带 `rev` 指纹，数据没变只回「没变」；标签页切到后台
-  就停掉轮询，回来先强制取一次——不为一屏看不见的界面白烧请求；
-  任务列表按 `albumId` 复用节点，不整块重画。
-- 无构建步骤：`ui.html` + `ui.css` + 入口 `ui.js`，页面逻辑按原生 ES module
-  拆在 `web/ui/`（`core` / `jobs` / `search` / `tracks` / `settings` / `logs` / `board`），标准库直接托管。
-
-### 6. 消息推送
-
-一条消息 = 往 URL POST 一次 body，任何「POST 一段 JSON」的服务都能接
-（自建机器人 / Bark / Server酱 / ntfy / 飞书）。设置页带 Bark / ntfy / 企业微信 /
-飞书 / 通用 JSON 的快速模板，模板支持占位符
-`{t}` `{log}` `{level}` `{event}` `{album}` `{done}` `{total}` `{left}` `{failed}`
-`{forbidden}` `{cooldown}` `{elapsed}` `{time}`，发送失败只丢这一条，不拖住下载。
-同一事件对同一本书 90 秒内重复触发会合并跳过（`test` 不参与去重），免得短时间连推几条。
-
-### 7. 纯 Python，不需要 Node 和浏览器
-
-签名（付费集 `baseInfo` 要真实设备指纹）在本地用 Python 生成，不依赖 Chrome
-Profile、也不需要 Node sidecar。整个项目只用标准库 + `requests` / `pycryptodome` /
-`mutagen`，可选 `curl_cffi` 拿真实 TLS 指纹。
+设计权衡、数据流、限速器与前端拆分见 [ARCHITECTURE.md](docs/ARCHITECTURE.md)；
+按时间追加的实现记录见 [设计-静流.md](docs/设计-静流.md)。
 
 ---
 
@@ -561,200 +245,17 @@ Profile、也不需要 Node sidecar。整个项目只用标准库 + `requests` /
 环境变量同名加前缀：`STILLSTREAM_COOKIE`、`STILLSTREAM_WEB_PORT`、
 `STILLSTREAM_DATA_DIR`、`STILLSTREAM_CONFIG`……
 
-### 设备指纹：采一份自己的
-
-不配 `device_info` 时用的是**内置模板**，它里面的 canvas 指纹（`acd`）和 GPU
-编号（`adi`）都来自模板作者那台机器——所有用户上报的是同一份，这是设备维度上
-最容易被归到同一族的特征。自己采一份就能脱离。
-
-（`HW5` 这个「硬件指纹」不算：它跟 OS 和浏览器大版本走，同型号机器本来就会撞，
-换窗口尺寸、换 UA、换 profile 都一样，不必拿它判断「有没有换成功」。）
-
-1. 用**日常使用的 Chrome** 打开 <https://www.ximalaya.com/>，不要用无痕窗口；
-2. `F12` → **Console**，把 `tools/collect-device-info.js` 的全部内容粘进去回车。
-   第一次粘贴 Chrome 会拦一下（防钓鱼），按提示手输 `allow pasting` 再粘；
-3. 控制台会打印摘要并下载 `device-info.json`。摘要里 **`canvas指纹` / `GPU编号`
-   必须是「有」**——采到一半就导出的话这两项是空的，那份文件比不换还糟；
-   真遇到就刷新页面、等十几秒再采一次；
-4. 把文件放到**数据目录**：
-   - Docker：宿主机 `./data/`（容器内 `/data/`）
-   - Windows：`C:\Users\<你>\.still-stream\`
-   - Linux/macOS：`~/.still-stream/`
-5. `stillstream doctor` 的「设备指纹」一行会从「未提供」变成文件路径，就认到了。
-
-不用改 `config.toml`——数据目录下有 `device-info.json` 会自动使用。想放别处就
-写 `[sign] device_info = "/path/to/device-info.json"`。
-
-采到的摘要是诊断用的，完整文件是**你的浏览器环境信息**，别外传、别提交到仓库
-（`.gitignore` 已挡 `device-info*.json`）。换浏览器、换机器、Chrome 大版本更新
-之后建议重采一次。
+设备指纹的采集步骤见
+[ARCHITECTURE.md · 设备指纹：采一份自己的](docs/ARCHITECTURE.md#设备指纹采一份自己的)。
+完整配置项与逐项说明在 `config.example.toml` 的注释里。
 
 ---
 
-## 常见问题
+## 排障
 
-**下载很慢，能加速吗？**
-能，但不建议。`--per-hour 600 --gap 2,4` 是平台的封控线以内偏上的值；再快就是在赌
-账号。真要快，宁可多挂几天——一晚上 300 集已经够听很久了。
-
-**报 403 / 提示登录态失效？**
-Cookie 掉了。重新从浏览器复制一条整串 Cookie（只复制 `1&_token` 之类单个值不行），
-在设置页覆盖保存，然后 `stillstream doctor` 复查。
-
-**日志里 `Timeout: Failed to perform, curl: (28) Operation too slow`，然后「本轮异常」？**
-
-CDN 那头 30 秒没吐数据。`[net] timeout = 30` 是**「N 秒没有数据」**，不是整集的总时长，
-所以大文件慢慢传并不会触发它——触发它的都是真的卡住。
-
-**取地址**的 JSON 接口用的是另一档超时（`[net] api_timeout`，0 = 自动 = `min(timeout, 12)`）：
-接口正常 1 秒内就有响应，给它 30 秒只会让「通道断了」晚 25 倍被发现。所以日志里
-「请求超时（12 秒无数据）」说的是取地址那一步，「请求超时（30 秒无数据）」说的是音频流。
-这一档可以在**设置页 → 账号与网络**里改（填 0 = 自动，下面会显示当前生效秒数）；
-旁边那个「音频流超时」就是 `[net] timeout`，想更宽容也在这里调，不用改文件。
-
-0.2.5 及以前，这类异常会以 curl 原样穿过降级链，把**整轮**下停（日志里还只有一句
-curl 原文，看不出是网络问题）。0.2.6 起只算这一集失败：换下一个地址重试，本轮继续；
-`.part` 留着，下一轮从断点续传，不白下已经收到的字节。想更宽容就把 `[net] timeout`
-调大（例如 60），代价是碰上真死的链接要多等一会儿。
-
-如果连着好几集都是取地址超时，那是**通道**问题而不是这几集的问题：现在会连续
-5 集后停手、把任务放回队列，下一轮自动重试，也不扣这几集的重试次数。想确认是
-「出口 IP 被静默限流」还是「链路/代理断了」，在**同一个网络里**另开一个终端
-`curl -m 10 -o /dev/null -w '%{http_code} %{time_starttransfer}\n' https://www.baidu.com`：
-只有喜马拉雅超时就是被限（换出口或等几小时），全都超时就是链路（检查容器出网、代理）。
-
-**某些集下不动，一直「会员专享」？**
-付费集的音质需要真实设备指纹签名，服务端只返回账号有权限的档位。这些集会记成
-`forbidden`，不影响其它集，也不会被反复重试。
-
-**有的集一直下不来，日志写 `HTTP 403 下载失败`？**
-
-付费集的 AAC 地址在 `audiopay` CDN 上，它**对每一条地址单独鉴权**。403 是「这条
-地址被拒」，不是「这一集没有」。日志现在会带上 CDN 自己的说法（`X-TENGINE-ERROR`）：
-
-| CDN 说什么 | 意思 | 该怎么办 |
-|---|---|---|
-| `auth failed - expired` | 地址过期 | 下一轮会自动重取一条新地址，不用管 |
-| `auth failed - missing ... arg` | 地址被截断/拼接错 | 这是 bug，把整行日志贴出来 |
-| `auth failed - invalid ...` | 签名对不上（UA/指纹与取地址时不一致） | 试 `[net] impersonate = ""` 关掉指纹跑一集对比 |
-
-这类失败**不计入重试次数**：地址问题跟「这一集下不下来」是两件事，烧掉次数会让
-这一集被永久跳过——那正是「一个大专辑中间少了几集、怎么点开始都补不回来」的来源。
-
-**日志说「尺寸异常（9356812 vs 12524344），丢弃」，重试也下不来？**
-
-这是**接口报的尺寸**和实际文件不符，不是文件残缺。怎么区分两者：
-
-- 服务端给了 `Content-Length`：落地字节和它对得上 → 文件是完整的，日志改成
-  「接口报 12.5 MB、实际 9.4 MB（-25%），文件完整，按实际入库」，**照常入库**。
-  差同一个比例通常意味着「申请 256k、账号只给 192k」，接口报的 `downloadAacSize`
-  还是按 256k 算的。这档照样能听，只是码率低于标称。
-- 落地字节比 `Content-Length` 少 → 真断流，报「下载中断（已收 A / B，还差 C）：…；
-  断点已保留，下一轮接着下」。
-- 完全判不出总长（分块传输）且接口说差很多 → 仍然丢弃；这种情况**不扣重试次数**，
-  下一轮还会再试，不会三轮之后被永久跳过。
-
-**日志说「下载中断（已收 8.0 MB / 10.0 MB，还差 2.0 MB）：对端提前关闭了连接」？**
-
-这是**连接被按体积掐断**，不是文件坏了，也不是通道挂了。判据很明确：断点是个整数
-（`8388608` = 正好 8 MiB），而文件比它大——2026-12 实测客户端下载接口就是这样，每条
-连接只给 8 MiB 就关。带上 `Range` 换一条连接接着要，剩下的就能拿完。
-
-这种情况现在会在**同一轮里自动续传**（日志里出现 `[续传] 8.0 MB/10.0 MB，第 1 次从
-断点接着下`），不需要等下一轮，也**不扣重试次数**。以前的续传只发生在下一轮，于是每轮
-都记一次失败，三轮后撞满 `MAX_TRIES` 被永久跳过——「重试也下不下来」就是这么来的。
-
-续传有两道护栏：连续两次一个字节都没多出来（对端不认 `Range`、每次都从 0 重来）就停手，
-报「对端可能不认断点」；单个文件最多 24 条连接（≈192 MiB）。`.part` 无论成败都留着，
-下一轮从断点接着下。
-
-落地文件不到接口报的 50% 也不收：降一档码率正好是 50%，再低只能是试听片段。
-
-**怎么找出到底少了哪几集？**
-
-```bash
-stillstream gaps 1912          # 这一张：缺哪几集、为什么缺
-stillstream gaps               # 所有任务：哪些有缺口
-stillstream gaps 1912 --json   # 交给脚本对账
-stillstream gaps 1912 --repair # 「标记完成但文件不在」的集退回队列
-```
-
-它做的是三方对账：章节清单（应有）× 每集状态（以为）× 磁盘上的文件（实际）。
-所以既能抓到 `failed`/`forbidden`，也能抓到「标记完成但文件已经被删/移走」。
-
-两类缺口的补法不一样：
-
-- **失败/无权限**：`stillstream resume 1912 --requeue` 把失败集整批放回队列（清零重试次数）；
-- **ghost（文件被删/移走/换了硬盘）**：`gaps 1912 --repair` **只**把这几集放回队列。
-  不能用 `requeue` 代替——那是按状态批量放回，同一张专辑里几千集好端端躺着，
-  全放回等于重下整张。
-
-**一直报「系统繁忙 ret=1001」、风控停不下来？**
-
-`ret=1001` 是平台侧的反滥用响应，跟这一集的链接没关系。程序会按「冷却 60~75
-分钟 → 连续 3 次熔断 → 停手 4 小时（再熔断翻倍，封顶一天）」退避，闸门期间一个
-请求都不发。
-
-**先分清是哪一层**，不同层处置完全不同：
-
-1. **风控按通道算，不按账号算**。典型症状：同一个账号，手机 App 能播、官方 PC
-   客户端能播，但**浏览器打开任何一集都是 `ret=1001`**。这说明账号和权限都没问题，
-   被限的是网页/PC 播放域。程序现在的付费集链路是「客户端下载接口
-   （`mobile.ximalaya.com`，与 App 同策略域）→ baseInfo（网页域兜底）→ 权限探针」，
-   日志里 `[通道] 取地址改走 …` 会告诉你实际走的哪条。
-2. **换出口 IP 试一次**：手机热点给电脑，浏览器再播同一集。能播 = IP 被打标，
-   换 IP 或等它过期；还是 1001 = 账号会话层面的标记，浏览器彻底退出重登，
-   用**新的整组 Cookie** 覆盖配置。
-3. **`device_info` 用真实浏览器采集的**：内置模板是所有人共用的一份，等于把
-   「同一台设备」摆到成千上万个 IP 上。按
-   [「设备指纹：采一份自己的」](#设备指纹采一份自己的) 采一份。它救的是「签名
-   签不出来」，救不了播放接口的 1001——两件事别混。
-4. 换过以上任意一项后点一次「开始下载」，会清掉闸门立刻重试。
-
-查的时候别反复点「开始下载」：每次都会清零闸门，等于把等待时间重来一遍，
-标记只会越积越重。单集快速验证用 `stillstream probe <trackId>`，它只发一两个
-请求，`[error]` 行会带上完整的 `ret` 和平台原话。
-
-**日志报「签名不可用 / 设备指纹上报失败」？**
-
-付费集要一次 `xm-sign`，签名靠上报设备指纹到 `hdaa.shuzilm.cn`（第三方反作弊
-端点，不是喜马拉雅接口）。这条链路断了就下不了付费集，`RemoteDisconnected`、
-`Connection aborted` 都是它被掐断的典型症状。程序现在会重试 3 次并复用连接，
-仍然失败时按这个顺序查：
-
-1. **这台机器能不能访问 `hdaa.shuzilm.cn`**：代理、防火墙、DNS 都可能拦。
-   用 `stillstream doctor --sign --sign-times 5` 连测 5 次——只测一次容易骗人，
-   这条链路是偶发被掐，平时一次就能过；
-2. **有没有装 `curl_cffi`**：`doctor` 里的「签名通道 / 传输指纹」两行会写明。
-   没装时握手是 requests 的指纹，而 UA 是 Chrome，对端最容易直接断连——
-   `pip install "still-stream[tls]"` 或重建镜像即可；
-3. 上面两条都正常还失败，多半是端点改版，把 `doctor --sign` 的完整报错留下来。
-
-**推送配置了却收不到风控消息？**
-
-先看日志里有没有 `[warn] 推送未启用`——`[notify] enabled = true` 和 `url` 两项
-必须都有值，缺一个整条链路就是静默的。配置好后用设置页的「发送测试」验一次。
-风控推送有节流：一张专辑里只推第一条命中 + 拉闸那条，不会一晚上推几百条。
-
-**某些集明明没下过，却显示「累计失败 3 次，已暂停」？**
-
-旧版本命中风控时会消耗单集的重试次数（现在不会了）。启动时会自动修复这类记录
-（日志里是「修复 N 集：风控误伤的重试次数已归零」），也可以 `stillstream resume`。
-
-**下下来的是 `.m4a` 还是 `.mp3`？**
-按服务端给的真实容器走：MP4 存 `.m4a`，MP3 存 `.mp3`。想知道某集能给到哪一档，
-用 `stillstream probe <trackId>`；`fetch --dry-run` 只列地址不下载。
-
-**容器里要装 ffmpeg 吗？**
-不用。标签和封面用 `mutagen` 写，纯 Python。镜像里也没有 ffmpeg。
-
-**Windows 上双击 `.cmd` 闪退？**
-先在 PowerShell 里跑 `python -m stillstream web` 看报错。多数是没 `pip install -e .`
-或者 PATH 里的 Python 不是装依赖的那个。
-
-**数据在哪？换机器怎么搬？**
-`data_dir`（默认 `~/.still-stream`，容器里 `/data`）下的 `tasks.db` 就是全部状态，
-连同媒体库一起拷到新机器、指好 `[paths]` 即可，已完成的不会重下。
+慢速、403、尺寸异常、缺集、1001、签名、推送等完整排查顺序见 [FAQ.md](docs/FAQ.md)。
+这里只留一句：**先分清是通道、出口 IP、Cookie 还是签名**——别反复点「开始下载」，
+每点一次都会清掉风控闸门，等于把等待时间重来一遍。
 
 ---
 
@@ -781,13 +282,13 @@ still-stream/
 │       ├── server.py    内置 HTTP 服务
 │       ├── ui.html     页面骨架
 │       ├── ui.js       装配入口（import 下面几个模块）
-│       └── ui/         core / jobs / settings / logs / board
+│       └── ui/         core / board / jobs / search / tracks / settings / logs
 ├── docker/              Dockerfile、entrypoint、smoke.sh（起容器冒烟）、push.sh、hub-push.py
-├── site/                官网（index / install / usage，纯静态，无构建步骤）
-├── tools/               set-version.py（一处改版本）、check-site.py（官网自检）、诊断脚本
+├── site/                官网（index / install / usage / troubleshooting，纯静态）
+├── tools/               set-version.py、check-site.py、check-docs.py、诊断脚本
 ├── .github/workflows/   ci / docker-publish / site-deploy / hub-description
-├── docs/                设计规格（设计-静流.md）、控制台截图
-├── tests/               292 条测试（含真实录音样本的标识向量）
+├── docs/                ARCHITECTURE / FAQ / COOKIE / 设计日志
+├── tests/               pytest 测试（含真实录音样本的标识向量）
 └── config.example.toml  配置模板```
 
 ---
@@ -795,14 +296,18 @@ still-stream/
 ## 开发
 
 ```bash
-python -m pytest -q                    # 292 passed
+python -m pytest -q                    # 发版前必须全绿（条数会随功能增长）
 python -m compileall -q src
-python tools/set-version.py --check    # 五处版本号是否同一个值
+python tools/set-version.py --check    # 七处版本号是否同一个值
+python tools/check-docs.py             # 文档/官网里的版本号、锚点、数字是否漂移
 python tools/check-site.py             # 官网自检：死链、根绝对路径、.nojekyll
 bash docker/wsl-test.sh                # WSL/Linux 里构建镜像并冒烟（--down 关闭）
 ```
 
-前端是三个静态文件，**改完要重启进程**：启动时一次性读进内存，不读盘。
+前端是一个页面加 `web/ui/` 下的原生 ES module，**改完要重启进程**：启动时一次性读进内存，不读盘。
+
+发版前除了改七处版本锚点，还要把 `site/assets/img/VERSION.txt` 更新成新版本并重拍官网截图；
+`check-docs.py` 会拿这个文件当截图版本戳，没重拍就在 CI / 打 tag 时拦下来。
 
 ### 发布（打标签即发版）
 
@@ -810,12 +315,12 @@ bash docker/wsl-test.sh                # WSL/Linux 里构建镜像并冒烟（--
 
 | workflow | 触发 | 做什么 |
 |---|---|---|
-| `ci.yml` | PR / push `main` | 版本口径、官网自检、单测矩阵（3.11 + 3.12）、镜像构建 + 起容器冒烟 |
+| `ci.yml` | PR / push `main` | 版本口径、文档事实自检、官网链接自检、单测矩阵（3.11 + 3.12）、镜像构建 + 起容器冒烟 |
 | `docker-publish.yml` | 打 `v*` 标签 | 三道闸 → 构建 amd64+arm64 → 推 `latest` / 版本 / 次版本 |
 | `site-deploy.yml` | `site/**` 变更 | 把 `site/` 那棵树推到 `gh-pages`（内容没变就跳过） |
 | `hub-description.yml` | `README.md` 变更 | 把 README 渲染后同步到 Docker Hub 仓库页 |
 
-发一个版本就三步：
+发一个版本就三步（界面有变化时额外重拍截图、更新截图版本戳）：
 
 ```bash
 python tools/set-version.py 0.2.6     # 七处一起改，改完会把下面两条命令打出来
@@ -859,7 +364,7 @@ python docker/hub-push.py             # 单独同步，不重新构建镜像
 镜像里的版本与提交写进了 OCI label，`docker inspect` 能看到：
 
 ```bash
-docker inspect iamplusdev/still-stream:0.2.14 \
+docker inspect iamplusdev/still-stream:0.3.0 \
   --format '{{index .Config.Labels "org.opencontainers.image.version"}}'
 ```
 

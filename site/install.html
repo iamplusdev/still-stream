@@ -23,6 +23,7 @@
       <a href="index.html">概览</a>
       <a href="install.html" aria-current="page">安装</a>
       <a href="usage.html">使用</a>
+      <a href="troubleshooting.html">排障</a>
       <a href="https://github.com/iamplusdev/still-stream">仓库</a>
     </nav>
     <button class="theme-toggle" id="themeBtn" type="button">☾ 深色</button>
@@ -65,7 +66,7 @@
       </table>
       <div class="callout">
         <p><b>装完只有一件事是必须做的：填 Cookie。</b>
-        没有它任何一集都取不到地址。填法三种，见 <a href="#cookie">第一次：Cookie</a>。</p>
+        没有它任何一集都取不到地址。填法四种，见 <a href="#cookie">第一次：Cookie</a>。</p>
       </div>
 
       <h2 id="docker">Docker（NAS / 服务器，最省事）</h2>
@@ -104,7 +105,7 @@ mkdir -p config data library
 cp config.example.toml config/config.toml   # 也可以跳过，直接在网页上填
 docker compose up -d --build</code></pre></div>
       <p>
-        compose 文件里钉的是<b>版本号</b>（例如 <code>:0.2.14</code>），不是 <code>latest</code>：
+        compose 文件里钉的是<b>版本号</b>（例如 <code>:0.3.0</code>），不是 <code>latest</code>：
         照它起的人今天和三个月后拉到的是同一份镜像。只想拉现成镜像、不想构建，
         把 <code>services</code> 里那四行 <code>build:</code> 删掉再 <code>docker compose up -d</code>。
       </p>
@@ -166,7 +167,7 @@ stillstream run                              # 探完水再跑整个队列</code
       <p>升级只换镜像，三个挂载原样留着：</p>
       <div class="code"><pre data-code="bash"><code>docker compose pull &amp;&amp; docker compose up -d
 # 或者不用 compose：
-docker rm -f still-stream &amp;&amp; docker run ... iamplusdev/still-stream:0.2.14</code></pre></div>
+docker rm -f still-stream &amp;&amp; docker run ... iamplusdev/still-stream:0.3.0</code></pre></div>
       <p>备份就是那两个目录，没别的东西要导：</p>
       <div class="code"><pre data-code="bash"><code>tar czf still-stream-backup.tgz -C ~/still-stream data config
 # library/ 是媒体库，本身就是成品，按你自己的备份策略走</code></pre></div>
@@ -194,6 +195,7 @@ docker rm -f still-stream &amp;&amp; docker run ... iamplusdev/still-stream:0.2.
       <a href="index.html">概览</a>
       <a href="install.html">安装与部署</a>
       <a href="usage.html">使用说明</a>
+      <a href="troubleshooting.html">排障</a>
     </nav>
     <nav>
       <b>仓库</b>

@@ -28,7 +28,7 @@ permissions:
 
 jobs:
   repo:
-    name: 仓库自检（版本口径 / 官网链接）
+    name: 仓库自检（版本口径 / 文档事实 / 官网链接）
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -37,7 +37,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      # 五处版本号（pyproject / __version__ / compose / 官网徽章 / README）必须是同一个值。
+      # 七处版本号（pyproject / __version__ / compose / 官网徽章三页 / README）必须是同一个值。
       # 分支上不拦「改了代码没改版本」——那本来就该由发版那一步决定；这里拦的是
       # 「有人手改了其中一处」，这种不一致一旦打上 tag 就收不回来了。
       - name: 版本号口径一致
@@ -45,6 +45,10 @@ jobs:
 
       # 官网是静态 HTML，没有构建步骤可以兜住拼写错误，所以用它自己的一套检查。
       # 与 site-deploy.yml 里那一步调用的是同一个脚本：PR 上就红，别等合并后发布才发现。
+      # 正文里的示例命令、硬编码数字、侧栏漏项，前两个脚本都看不见。
+      - name: 文档事实自检
+        run: python tools/check-docs.py
+
       - name: 官网链接与资源自检
         run: python tools/check-site.py
 

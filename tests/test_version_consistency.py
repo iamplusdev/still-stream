@@ -1,4 +1,4 @@
-"""版本号五处一致：CI 会拿它当发版闸门，所以它自己也要有人看着。
+"""版本号多处一致：CI 会拿它当发版闸门，所以它自己也要有人看着。
 
 这里只跑脚本、不 import：脚本是给人手敲的 CLI，`--check` 的退出码就是契约本身。
 """
@@ -20,7 +20,7 @@ def run(*args: str) -> subprocess.CompletedProcess:
 
 
 def test_versions_are_consistent():
-    """pyproject / __version__ / compose / 站点徽章 / README 是同一个值。"""
+    """pyproject / __version__ / compose / 三页站点徽章 / README 是同一个值。"""
     r = run("--check")
     assert r.returncode == 0, r.stdout + r.stderr
     assert "全部一致" in r.stdout
