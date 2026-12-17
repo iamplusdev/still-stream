@@ -182,8 +182,16 @@ class Notifier:
         return event in self.events
 
     def emit(self, event: str, title: str, content: str, **fields) -> None:
-        """按订阅发一条；没订阅就什么都不做。**永不抛异常。**"""
+        """按订阅发一条；没订阅就什么都不做。**永不抛异常。**
+
+        真实事件被跳过时必须留一行日志：测试按钮用表单当前值直发，永远不走
+        这里。用户看到「测试成功却收不到完成/失败/风控」，没有这行日志就只能
+        猜是没订阅、去重还是发送失败。`album_archived` 这类内部事件不在
+        EVENTS 里，本来就不给用户推送，也不该为它刷日志。
+        """
         if event not in self.events:
+            if event in EVENTS and self.log:
+                self.log(f"[notify] 跳过 {event}：已保存配置未订阅这类事件")
             return
         if self.dedupe > 0 and event != "test":
             key = (event, str(fields.get("album_id") or title))

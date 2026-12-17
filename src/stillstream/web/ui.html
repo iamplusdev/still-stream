@@ -776,10 +776,11 @@
                  autocomplete="off" aria-label="搜索日志">
         </label>
         <span class="hint" id="logCount"></span>
-        <span class="spacer"></span>
-        <button class="btn sm primary" id="btnLogBottom" hidden>↓ 有新日志 · 回到底部</button>
       </div>
-      <div class="logbox" id="logbox"><div class="logempty">还没有日志。点上方「全部开始」后，这里会实时滚动。</div></div>
+      <div class="log-panel">
+        <div class="logbox" id="logbox" tabindex="0" aria-label="运行日志内容"><div class="logempty">还没有日志。点上方「全部开始」后，这里会实时滚动。</div></div>
+        <button class="btn sm primary log-jump" id="btnLogBottom" hidden>↓ 回到底部</button>
+      </div>
     </section>
   </main>
 </div>

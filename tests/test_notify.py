@@ -113,6 +113,18 @@ def test_emit_skips_unsubscribed_and_never_raises(sink):
     bad.emit("risk", "标题", "正文")
 
 
+def test_emit_logs_why_a_real_event_was_skipped():
+    """测试推送不经过 emit；真实事件被跳过时，日志必须说清原因。"""
+    logs: list[str] = []
+    n = Notifier("http://127.0.0.1:9/x", DEFAULT_BODY,
+                 events=set(), log=logs.append)
+    n.emit("album_done", "《三体》下载完成", "全部 2632 集已入库。")
+    assert any("跳过 album_done" in line and "未订阅" in line for line in logs)
+    # album_archived 是内部事件，不属于用户可订阅的推送时机，不该刷日志
+    n.emit("album_archived", "《三体》已入库", "2632 集")
+    assert len(logs) == 1
+
+
 def test_notifier_is_callable_for_runner(sink):
     """runner._emit 用 `notify(event, title, content, **fields)` 调用。
 

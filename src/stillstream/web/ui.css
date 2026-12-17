@@ -107,10 +107,11 @@ code, kbd { font-family: var(--mono); }
   border-right: 1px solid var(--border);
 }
 .wrap {
-  flex: 1 1 auto; min-width: 0; min-height: 0; overflow-y: auto;
+  flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; flex-direction: column;
+  overflow-y: auto; scrollbar-gutter: stable;
   overscroll-behavior: contain; padding: 26px 32px 0;
 }
-.wrap > section { max-width: 1120px; margin: 0 auto; }
+.wrap > section { width: 100%; max-width: 1120px; margin: 0 auto; flex: none; }
 /* 底部留白放在分区上而不是 .wrap 上：sticky 元素只能停到容器的 padding 边，
    .wrap 一旦有下内边距，保存条就永远差一截贴不到窗口底边。 */
 #tab-jobs, #tab-logs { padding-bottom: 56px; }
@@ -772,20 +773,33 @@ code, kbd { font-family: var(--mono); }
 /* ---------- 日志 ---------- */
 #tab-logs:not([hidden]) {
   display: flex; flex-direction: column;
-  min-height: calc(100dvh - 130px);
+  flex: 1 1 auto; min-height: 0;
+}
+.log-panel {
+  position: relative; display: flex;
+  flex: 1 1 auto; min-height: 320px;
 }
 .logbox {
   background: var(--bg-elev); border: 1px solid var(--border);
   border-radius: var(--radius); box-shadow: var(--shadow);
-  flex: 1 1 auto; min-height: 320px; overflow: auto;
-  padding: 16px 18px; font-family: var(--mono);
+  flex: 1 1 auto; min-width: 0; min-height: 0;
+  overflow: auto; scrollbar-gutter: stable; overscroll-behavior: contain;
+  padding: 12px 10px 52px 18px; font-family: var(--mono);
   font-size: 12.5px; line-height: 1.75;
   /* flex 列：空状态那条提示才能用 flex:1 真正居中——
      高度百分比在 auto 高度的块里不生效，以前它就贴在顶部。 */
   display: flex; flex-direction: column; gap: 1px;
 }
+.logbox:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .logbox div { white-space: pre-wrap; word-break: break-word; color: var(--text-2); }
-.logbox div .ts { color: var(--text-3); margin-right: 9px; }
+.logbox > div:not(.logempty) {
+  margin: 0 -6px; padding: 2px 8px; border-radius: 7px;
+  transition: background .12s;
+}
+.logbox > div:not(.logempty):hover { background: var(--bg-sub); }
+.logbox div .ts {
+  color: var(--text-3); margin-right: 9px; user-select: none;
+}
 .logbox div.stop { color: var(--warn); }
 .logbox div.err { color: var(--danger); }
 .logbox div.ok { color: var(--ok); }
@@ -793,6 +807,12 @@ code, kbd { font-family: var(--mono); }
   color: var(--text-3); text-align: center; font-family: inherit;
   display: flex; align-items: center; justify-content: center;
   flex: 1 1 auto; min-height: 200px;
+}
+/* 回到底部悬浮在日志面板右下：用户往上翻时视线和鼠标都在内容区，
+   以前按钮放在顶部工具条，还要先移出日志区才找得到。 */
+.log-jump {
+  position: absolute; right: 14px; bottom: 12px; z-index: 2;
+  box-shadow: 0 10px 24px -12px rgba(0, 0, 0, .55);
 }
 
 /* ---------- Toast / 弹窗 ---------- */
@@ -1028,7 +1048,7 @@ code, kbd { font-family: var(--mono); }
     flex: 1 1 140px; min-width: 0;
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
-  #tab-logs:not([hidden]) { min-height: calc(100dvh - 120px); }
+  .log-panel { min-height: 260px; }
 }
 
 @media (max-width: 480px) {
@@ -1206,4 +1226,10 @@ body.modal-open { overflow: hidden; }
   .queue-tools .search-box { flex: 1 1 100%; max-width: none; }
   .log-tools .search-box { flex: 1 1 100%; max-width: none; }
   .drawer-foot .btn { flex: 1 1 auto; }
+}
+
+/* 老浏览器没有 scrollbar-gutter：固定预留滚动条，宁可一直显示轨道也别让
+   内容在「有/无滚动条」之间左右跳。 */
+@supports not (scrollbar-gutter: stable) {
+  .wrap, .logbox { overflow-y: scroll; }
 }

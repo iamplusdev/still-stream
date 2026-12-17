@@ -80,10 +80,16 @@ function atBottom(box) {
 }
 
 function paintBottomBtn() {
+  const box = $("#logbox");
   const btn = $("#btnLogBottom");
-  if (!btn) return;
-  btn.hidden = unseen <= 0;
-  if (unseen > 0) btn.textContent = `↓ ${unseen} 条新日志 · 回到底部`;
+  if (!box || !btn) return;
+  // 只要不在底部就给出路，不必等新日志到了才想起还有这个按钮
+  const away = !atBottom(box);
+  btn.hidden = !away && unseen <= 0;
+  if (btn.hidden) return;
+  btn.textContent = unseen > 0
+    ? `↓ ${unseen} 条新日志 · 回到底部`
+    : "↓ 回到底部";
 }
 
 export function appendLogs(lines) {
@@ -96,7 +102,9 @@ export function appendLogs(lines) {
     if (line.seq <= store.logsSince) continue;
     store.logsSince = line.seq;
     const d = el("div");
-    d.appendChild(el("span", "ts", clock(line.ts)));
+    const ts = el("span", "ts", clock(line.ts));
+    ts.title = stamp(line.ts);
+    d.appendChild(ts);
     d.appendChild(document.createTextNode(line.text));
     const lv = classify(line.text);
     if (lv === "err") d.classList.add("err");
@@ -113,8 +121,10 @@ export function appendLogs(lines) {
   if (follow) {
     box.scrollTop = box.scrollHeight;
     unseen = 0;
-  } else if (fresh.length) {
-    unseen += fresh.length;
+  } else {
+    // 只数当前筛选真正看得见的行：筛「提醒+」时来一串普通日志，
+    // 不该在按钮上喊「12 条新日志」结果点过去一条都没有。
+    unseen += fresh.filter((node) => !node.hidden).length;
   }
   paintFilter();
   paintBottomBtn();
@@ -123,6 +133,7 @@ export function appendLogs(lines) {
 async function clearLogs() {
   const box = $("#logbox");
   box.innerHTML = '<div class="logempty">已清屏。新的日志会继续追加。</div>';
+  box.scrollTop = 0;
   unseen = 0;
   paintBottomBtn();
   // 只清 DOM 不动游标的话，下一次轮询还带着旧 since，服务器缓存里那 800
@@ -135,6 +146,7 @@ async function clearLogs() {
     if (r.lines && r.lines.length) appendLogs(r.lines);
   } catch (_) { /* 推不动就维持原游标，下次再看 */ }
   paintFilter();
+  paintBottomBtn();
 }
 
 /* 当前筛选后的日志文本（复制 / 下载共用），带完整时间戳便于贴到 issue 里。 */
@@ -175,7 +187,9 @@ export function initLogs() {
   document.querySelectorAll("#logLevel .seg").forEach((b) => {
     b.onclick = () => {
       level = b.dataset.level === "alert" ? "alert" : "all";
+      unseen = 0;
       paintFilter();
+      paintBottomBtn();
     };
   });
 
@@ -186,7 +200,9 @@ export function initLogs() {
       clearTimeout(timer);
       timer = setTimeout(() => {
         keyword = search.value || "";
+        unseen = 0;
         paintFilter();
+        paintBottomBtn();
       }, 120);
     });
   }
@@ -195,18 +211,19 @@ export function initLogs() {
   box.addEventListener("scroll", () => {
     if (atBottom(box)) {
       if (auto) auto.checked = true;
-      if (unseen) { unseen = 0; paintBottomBtn(); }
+      unseen = 0;
     } else if (auto && auto.checked) {
       auto.checked = false;
     }
+    paintBottomBtn();
   }, { passive: true });
 
   if (auto) auto.onchange = () => {
     if (auto.checked) {
       box.scrollTop = box.scrollHeight;
       unseen = 0;
-      paintBottomBtn();
     }
+    paintBottomBtn();
   };
 
   if (bottomBtn) bottomBtn.onclick = () => {

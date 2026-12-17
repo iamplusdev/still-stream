@@ -564,6 +564,56 @@ def test_reset_defaults_confirms_then_saves():
     assert "resetBtn.onclick = resetDefaults" in js
 
 
+def test_notify_test_surfaces_saved_config_warning():
+    """测试按钮必须把「测试成功但真实事件不会推送」的差异显示出来。"""
+    js = (WEB / "ui" / "settings.js").read_text(encoding="utf-8")
+    fn = js.split("async function testNotify() {", 1)[1].split("\n}\n", 1)[0]
+    assert "if (r.warning)" in fn
+    assert 'hint.textContent += " · " + r.warning;' in fn
+    assert 'toast(r.warning, "err")' in fn
+    assert 'toast("测试消息已发出，去看看手机", "ok")' in fn
+
+
+def test_wrap_reserves_scrollbar_gutter_for_filter_switching():
+    """切换任务分类不能让滚动条出现/消失时把内容左右挤一下。
+
+    `.wrap` 是唯一的整页滚动容器；Windows 经典滚动条会占宽度，所以必须
+    给滚动条槽位恒定留位，并在不支持 scrollbar-gutter 的浏览器上退回常驻
+    滚动条。日志盒自己也会滚动，同样要留位。
+    """
+    css = (WEB / "ui.css").read_text(encoding="utf-8")
+    wrap = css.split(".wrap {", 1)[1].split("}", 1)[0]
+    assert "overflow-y: auto" in wrap
+    assert "scrollbar-gutter: stable" in wrap
+    assert "display: flex; flex-direction: column" in wrap
+    logbox = css.split(".logbox {", 1)[1].split("}", 1)[0]
+    assert "overflow: auto" in logbox and "scrollbar-gutter: stable" in logbox
+    assert "@supports not (scrollbar-gutter: stable)" in css
+
+
+def test_logs_page_floats_jump_button_and_counts_visible_new_lines():
+    """日志页：滚动容器满高、回到底部悬浮在日志区、新日志只数筛选后可见的行。"""
+    html = (WEB / "ui.html").read_text(encoding="utf-8")
+    assert 'class="log-panel"' in html
+    panel = html.split('class="log-panel"', 1)[1].split("</section>", 1)[0]
+    assert 'id="logbox"' in panel and 'id="btnLogBottom"' in panel
+    assert 'id="logbox" tabindex="0" aria-label="运行日志内容"' in html
+
+    css = (WEB / "ui.css").read_text(encoding="utf-8")
+    panel_css = css.split(".log-panel {", 1)[1].split("}", 1)[0]
+    assert "position: relative" in panel_css and "flex: 1 1 auto" in panel_css
+    jump_css = css.split(".log-jump {", 1)[1].split("}", 1)[0]
+    assert "position: absolute" in jump_css and "bottom: 12px" in jump_css
+    logs_section = css.split("#tab-logs:not([hidden]) {", 1)[1].split("}", 1)[0]
+    assert "flex: 1 1 auto" in logs_section and "min-height: 0" in logs_section
+
+    logs_js = (WEB / "ui" / "logs.js").read_text(encoding="utf-8")
+    assert "const away = !atBottom(box);" in logs_js
+    assert 'btn.textContent = unseen > 0' in logs_js
+    assert '"↓ 回到底部"' in logs_js
+    assert "unseen += fresh.filter((node) => !node.hidden).length;" in logs_js
+
+
 def test_github_link_sits_left_of_theme_toggle():
     """左下角主题按钮左边要有 GitHub 图标链接，新标签打开且不透传来源。"""
     html = (WEB / "ui.html").read_text(encoding="utf-8")

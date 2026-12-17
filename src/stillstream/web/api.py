@@ -1567,8 +1567,27 @@ class Api:
         ok, detail = notifier.test()
         self.worker.log(f"[notify] {'测试推送成功' if ok else '测试推送失败'}"
                         f"：{detail[:160]}")
+        # 「发送测试」用的是表单当前值，不看 enabled 与订阅开关；真实事件走的是
+        # 已保存配置。两边不一致时，测试成功会给人「已经配好了」的错觉。把
+        # 保存后的真实状态一并返回，让设置页直接说清楚会不会真的推送。
+        saved = Notifier.from_config(cfg)
+        effective = {
+            "enabled": bool(cfg.notify_enabled),
+            "url_set": bool(str(cfg.notify_url or "").strip()),
+            "events": sorted(saved.events) if saved else [],
+        }
+        warning = ""
+        if ok and not effective["enabled"]:
+            warning = "测试已发出，但「启用推送」没打开且未保存——真实下载事件不会推送。请勾选启用并点「保存设置」。"
+        elif ok and not effective["events"]:
+            warning = "测试已发出，但已保存配置里没勾选任何推送时机——真实下载事件不会推送。"
+        elif ok and effective["url_set"] and url != cfg.notify_url.strip():
+            warning = "测试用的是表单里尚未保存的地址，真实事件仍按已保存的地址推送。"
+        if warning:
+            self.worker.log(f"[notify] {warning}")
         return (200 if ok else 502), {
             "ok": ok, "detail": detail[:400], "url": url,
+            "effective": effective, "warning": warning,
             "message": "已发出，去看看手机" if ok else f"发送失败：{detail[:120]}",
         }
 

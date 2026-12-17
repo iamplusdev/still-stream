@@ -425,7 +425,14 @@ async function testNotify() {
     });
     if (r.ok) {
       hint.textContent = "✓ 已发出：" + (r.detail || "HTTP 2xx").slice(0, 60);
-      toast("测试消息已发出，去看看手机", "ok");
+      // 测试用表单当前值，真实事件用已保存配置。测试成功不等于事件会推送，
+      // 后端把两边的差异算成 warning，这里把它显示出来，别让人白等。
+      if (r.warning) {
+        hint.textContent += " · " + r.warning;
+        toast(r.warning, "err");
+      } else {
+        toast("测试消息已发出，去看看手机", "ok");
+      }
     } else {
       hint.textContent = "✗ " + (r.message || "发送失败");
       toast(r.message || "发送失败", "err");

@@ -239,6 +239,74 @@ def test_notify_test_endpoint_posts_current_form(server, sink):
     assert sent["level"] == "info"
 
 
+def test_notify_test_endpoint_warns_saved_push_is_disabled(server, sink):
+    """测试推送不看 enabled；测试成功但不能把它当成「真实事件会推送」。"""
+    client, *_ = server
+    status, body = client.request("POST", "/api/notify/test", {"url": sink.url})
+    assert status == 200, body
+    assert body["ok"] is True
+    assert body["effective"]["enabled"] is False
+    assert body["effective"]["url_set"] is False
+    assert "真实下载事件不会推送" in body["warning"]
+    assert "启用推送" in body["warning"]
+
+
+def test_notify_test_endpoint_warns_saved_events_are_empty(server, sink):
+    """只测试地址/模板，不检查订阅时机，会把「一个时机都没勾」藏起来。"""
+    client, *_ = server
+    status, body = client.request("PUT", "/api/settings", {"notify": {
+        "enabled": True,
+        "url": sink.url,
+        "on_done": False, "on_failed": False, "on_risk": False,
+        "on_paused": False, "on_start": False,
+    }})
+    assert status == 200, body
+
+    status, body = client.request("POST", "/api/notify/test", {"url": sink.url})
+    assert status == 200, body
+    assert body["effective"]["enabled"] is True
+    assert body["effective"]["events"] == []
+    assert "没勾选任何推送时机" in body["warning"]
+
+
+def test_notify_test_endpoint_warns_form_url_is_not_saved(server, sink):
+    """表单地址可能与已保存地址不同：测试成功只证明表单地址能收。"""
+    client, *_ = server
+    saved_url = "http://127.0.0.1:9/saved-hook"
+    status, body = client.request("PUT", "/api/settings", {"notify": {
+        "enabled": True,
+        "url": saved_url,
+        "on_done": True, "on_failed": True, "on_risk": True,
+    }})
+    assert status == 200, body
+
+    status, body = client.request("POST", "/api/notify/test", {"url": sink.url})
+    assert status == 200, body
+    assert body["effective"]["url_set"] is True
+    assert body["effective"]["events"] == [
+        "album_done", "album_failed", "risk"]
+    assert "尚未保存的地址" in body["warning"]
+
+
+def test_notify_test_endpoint_has_no_warning_when_saved_config_ready(server, sink):
+    """启用、地址、订阅时机都落盘后，测试成功就不该再吓唬人。"""
+    client, *_ = server
+    status, body = client.request("PUT", "/api/settings", {"notify": {
+        "enabled": True,
+        "url": sink.url,
+        "on_done": True, "on_failed": True, "on_risk": True,
+    }})
+    assert status == 200, body
+
+    status, body = client.request("POST", "/api/notify/test", {"url": sink.url})
+    assert status == 200, body
+    assert body["effective"] == {
+        "enabled": True, "url_set": True,
+        "events": ["album_done", "album_failed", "risk"],
+    }
+    assert body["warning"] == ""
+
+
 def test_notify_test_endpoint_rejects_garbage(server):
     client, *_ = server
     status, body = client.request("POST", "/api/notify/test", {"url": ""})
