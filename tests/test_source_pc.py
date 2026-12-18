@@ -71,6 +71,31 @@ def _free_quality():
         "playPath64": "http://cdn/free.mp3", "mp364Size": 3000}}}
 
 
+def test_probe_skips_one_bad_url_without_losing_the_level(tmp_path, monkeypatch):
+    """回归：probe 标定某档位时一条密文坏掉，不该把同档其余地址全丢了。"""
+    from stillstream.errors import DecodeError
+
+    # 付费集：track/quality 没有免费明文地址，逼 probe 去 baseInfo 标定
+    routes = {
+        "/track/quality/": _paid_quality(),
+        "/baseInfo/": {"ret": 0, "data": {"trackInfo": {"playUrlList": [
+            {"type": "M4A_128", "url": "BAD_CIPHER", "fileSize": 6000},
+            {"type": "128KMP3", "url": "GOOD_CIPHER", "fileSize": 4000},
+        ]}}},
+    }
+    src = _source(tmp_path, routes)
+    monkeypatch.setattr(src._win_decoder, "decode", lambda enc: (
+        (_ for _ in ()).throw(DecodeError("坏密文"))
+        if enc == "BAD_CIPHER" else "http://cdn/good.mp3"))
+    monkeypatch.setattr("stillstream.adapters.source_pc.time.sleep",
+                        lambda _s: None)
+
+    result = src.probe("888", levels=(0,))
+    urls = result.paid[0]
+    assert len(urls) == 1 and urls[0].url == "http://cdn/good.mp3"
+    assert 0 not in result.errors, "一条坏 URL 不该让整个档位记为失败"
+
+
 def test_paid_track_goes_through_client_download(tmp_path):
     """付费集第一次请求就打客户端下载接口，不碰网页域。"""
     src = _source(tmp_path, {

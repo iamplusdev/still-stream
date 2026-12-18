@@ -157,6 +157,29 @@ def test_run_targets_budget_limits_single_album(tmp_path):
     store.close()
 
 
+def test_exhausted_budget_does_not_leave_job_running(tmp_path):
+    """回归：余额为 0 的单专辑不该把任务写成 running 后空手返回。
+
+    旧实现先 enter()（置 running）再判断 limit==0 提前返回，任务卡在
+    running；next_job() 只捡 pending，这张专辑被永久跳过。
+    """
+    store = Store(tmp_path / "t.db")
+    store.add_job("a1")
+    budget = runner.TrackBudget(1)
+    budget.consume(1)                 # 用光余额，left == 0
+
+    outcome = run_targets(
+        Config(data_dir=tmp_path / "data"), store=store,
+        source=FakeSource({"a1": _album("a1", 3)}), limiter=_limiter(),
+        http=FakeHttp(), album_id="a1", budget=budget,
+        staging=tmp_path / "staging", log=lambda _m: None)
+
+    assert outcome.done == 0
+    assert "上限" in (outcome.stopped or "")
+    assert store.job_state("a1") == "pending", "不能把任务卡在 running"
+    store.close()
+
+
 def test_run_targets_dry_run_does_not_touch_jobs(tmp_path):
     store = Store(tmp_path / "t.db")
     store.add_job("a1")

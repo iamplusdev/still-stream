@@ -79,6 +79,29 @@ def test_exhausted_retries_give_actionable_message():
     signer.close()
 
 
+def test_missing_fields_error_does_not_echo_response_values(monkeypatch):
+    """回归：缺 cadd/sid 时异常不能把第三方响应原文（含设备字段）拼进去。"""
+    secret = "SUPER_SECRET_DEVICE_FINGERPRINT_XYZ"
+    raw = json.dumps({"deviceId": secret, "token": secret}).encode()
+    poisonous = base64.b64encode(
+        sign_py._aes_encrypt(raw, platform.HDAA_KEY)).decode("ascii")
+
+    class _Poison(sign_py._ReportTransport):
+        def _post_once(self, url, body, headers):
+            return poisonous
+
+    signer = sign_py.PySignProvider(
+        transport=_Poison(sleeper=lambda _s: None))
+    signer.open()
+    with pytest.raises(SignError) as ei:
+        signer.sign()
+    msg = str(ei.value)
+    assert secret not in msg, "异常回显了第三方响应原文"
+    assert "缺少 cadd/sid" in msg
+    assert "deviceId" in msg          # 只留键名，够定位缺哪个字段
+    signer.close()
+
+
 def test_client_error_is_not_retried():
     """4xx 是端点改了或直接拒绝，重试只是白打三次。"""
     with pytest.raises(SignError) as ei:

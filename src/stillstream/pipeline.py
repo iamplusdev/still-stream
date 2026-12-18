@@ -181,12 +181,15 @@ def _plan(cfg, *, store, source, limiter, http, album_id, budget, max_tracks,
             finish_job(store, report.album_id, report, notify=notify)
 
     if album_id:
+        limit = budget.left if budget is not None else max_tracks
+        # 余额用完就别起这一轮：enter() 会把任务写成 running，若先 enter
+        # 再提前返回，任务会永远停在 running，next_job() 只捡 pending，
+        # 这张专辑被永久跳过（表现为「点了开始没反应」）。
+        if limit == 0:
+            return RunOutcome([], "本次上限已用完")
         if not dry_run:
             store.add_job(album_id)
         enter(album_id)
-        limit = budget.left if budget is not None else max_tracks
-        if limit == 0:              # 余额已经用完，别为 0 集起一轮
-            return RunOutcome([], "本次上限已用完")
         report = run_album(
             cfg, album_id, source=source, store=store, limiter=limiter,
             http=http, staging=staging, library=library, max_tracks=limit,

@@ -818,9 +818,14 @@ class Api:
                     try:
                         p.unlink()
                         removed += 1
-                        # 只在库目录内清理空目录：上面已经确认 p 在 roots 里，
-                        # 但父目录可能是根本身，rmdir 会失败（OSError 已被兜住）。
-                        if p.parent.is_dir() and not any(p.parent.iterdir()):
+                        # 只在库目录内清理空目录。上面已确认 p 在 roots 里，
+                        # 但 p.parent 可能就是配置的库根目录本身（文件刚好是
+                        # library_dir 下最后一个）——直接 rmdir 会把用户配置的
+                        # 根目录一起删掉，下次下载找不到地方落盘。先排除根。
+                        parent = p.parent.resolve()
+                        root_set = {r.resolve() for r in roots}
+                        if (parent not in root_set and p.parent.is_dir()
+                                and not any(p.parent.iterdir())):
                             p.parent.rmdir()
                     except OSError:
                         failed += 1
@@ -1006,9 +1011,20 @@ class Api:
                 self.worker.clear_auth_error()
             except Exception:       # noqa: BLE001 - 清理提示失败不该影响保存
                 pass
+        # 回显只给字段名 + 非敏感值。token / Cookie 明文不进响应体：它们会被
+        # 代理、日志、前端调试工具留存，而 render_settings 本来就只给掩码——
+        # 这里回明文等于绕开了那层克制。前端只断言字段存在，不依赖回显的值。
+        saved_view = {}
+        for section, values in updates.items():
+            if section == "web" and "token" in values:
+                saved_view[section] = {**values, "token": mask(values["token"])}
+            elif section == "cookie" and "value" in values:
+                saved_view[section] = {**values, "value": mask(values["value"])}
+            else:
+                saved_view[section] = values
         return 200, {
             "ok": True,
-            "saved": updates,
+            "saved": saved_view,
             "restart_needed": restart,
             "message": ("已保存。端口/监听地址/访问口令改动需要重启服务生效"
                         if restart else "已保存，下一轮下载生效"),

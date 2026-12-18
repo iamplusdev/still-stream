@@ -415,5 +415,10 @@ class PySignProvider:
         cadd = str(obj.get("cadd") or "")
         sid = str(obj.get("sid") or "")
         if not cadd or not sid:
-            raise SignError(f"上报响应缺少 cadd/sid: {obj}")
+            # obj 是第三方响应原文（可能含设备指纹/会话字段），别拼进异常：
+            # 它会沿 source_pc → worker 冒泡进日志与前端日志页。只给键名和长度，
+            # 足够定位「缺哪个字段」又不把原文铺开。
+            raise SignError(
+                f"上报响应缺少 cadd/sid（cadd={len(cadd)} 字符, "
+                f"sid={len(sid)} 字符, 顶层键={list(obj)[:8]}）")
         return cadd, sid

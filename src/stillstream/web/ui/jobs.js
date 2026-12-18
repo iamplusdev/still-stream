@@ -608,7 +608,7 @@ const SORT_KEY = "ss.sortMode";
 const DONE_KEY = "ss.doneOpen";
 const FILTERS = ["active", "done", "all"];
 const isDone = (job) => job.state === "done";
-const PAGE_SIZE = 50;            // 单页最多渲染这么多张卡，长队列靠「显示更多」翻
+const PAGE_SIZE = 10;            // 每页只渲染这么多张卡，长队列用底部分页翻，不靠一路滚动
 
 function readBool(key) {
   try { return localStorage.getItem(key) === "1"; } catch { return false; }
@@ -630,7 +630,7 @@ let search = "";                // 关键词：匹配书名 / 作者 / 演播 / 
 let failOnly = false;           // 只看有失败集的任务
 let sortMode = readBool(SORT_KEY);   // 排序模式：卡片上直接铺排序按钮
 let doneOpen = readBool(DONE_KEY);   // 「全部」下已完成分组是否展开（默认折叠）
-let shownLimit = PAGE_SIZE;
+let page = 1;                        // 当前页码（从 1 开始）
 
 function visibleJobs() {
   let list;
@@ -658,6 +658,87 @@ function syncFilterButtons() {
   });
 }
 
+/* 页码序列：首尾常驻，当前页左右各留一页；中间断开处用 null 表示省略号。
+   三四十本时只有 4 页就全铺开，不搞无意义的省略号。 */
+function pageNumbers(cur, total) {
+  if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1);
+  const keep = new Set([1, total, cur, cur - 1, cur + 1]);
+  if (cur <= 3) [2, 3, 4].forEach((n) => keep.add(n));
+  if (cur >= total - 2) [total - 3, total - 2, total - 1].forEach((n) => keep.add(n));
+  const nums = [...keep].filter((n) => n >= 1 && n <= total).sort((a, b) => a - b);
+  const out = [];
+  let prev = 0;
+  for (const n of nums) {
+    if (n - prev > 1) out.push(null);
+    out.push(n);
+    prev = n;
+  }
+  return out;
+}
+
+function scrollJobsTop() {
+  const box = $("#jobs");
+  const wrap = box && box.closest(".wrap");
+  if (!box || !wrap) return;
+  const top = box.getBoundingClientRect().top - wrap.getBoundingClientRect().top + wrap.scrollTop;
+  const reduce = window.matchMedia
+    && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (wrap.scrollTo) {
+    wrap.scrollTo({ top: Math.max(0, top - 14), behavior: reduce ? "auto" : "smooth" });
+  } else {
+    wrap.scrollTop = Math.max(0, top - 14);
+  }
+}
+
+function goPage(next) {
+  const total = visibleJobs().length;
+  const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const target = Math.min(pages, Math.max(1, next));
+  if (target === page) return;
+  page = target;
+  paintJobs();
+  scrollJobsTop();
+}
+
+function renderPager(total, start, count, pages) {
+  const pager = $("#jobPager");
+  if (!pager) return;
+  if (pages <= 1) {
+    pager.hidden = true;
+    return;
+  }
+  pager.hidden = false;
+  const info = $("#jobPageInfo");
+  const label = `第 ${start + 1}–${start + count} 本，共 ${total} 本`;
+  if (info && info.textContent !== label) info.textContent = label;
+  const prev = $("#jobPrev");
+  const next = $("#jobNext");
+  if (prev) prev.disabled = page <= 1;
+  if (next) next.disabled = page >= pages;
+  const nums = $("#jobPages");
+  if (!nums) return;
+  const seq = pageNumbers(page, pages);
+  // 页码序列 + 当前页做签名：下载中轮询每 2 秒重画一次列表，但分页没翻时
+  // 序列和 current 都不变，此时别碰 DOM——否则按钮被销毁重建，键盘焦点掉回
+  // body、鼠标点击可能落在「销毁→重建」的空档里（和空态/卡片复用同一个道理）。
+  const sig = seq.map((n) => (n === null ? "…" : String(n))).join(",") + "@" + page;
+  if (nums.dataset.sig === sig) return;
+  nums.dataset.sig = sig;
+  nums.textContent = "";
+  for (const n of seq) {
+    if (n === null) {
+      nums.appendChild(el("span", "job-pager-ellipsis", "…"));
+      continue;
+    }
+    const b = el("button", "job-page" + (n === page ? " on" : ""), String(n));
+    b.type = "button";
+    b.setAttribute("aria-label", `第 ${n} 页`);
+    if (n === page) b.setAttribute("aria-current", "page");
+    b.onclick = () => goPage(n);
+    nums.appendChild(b);
+  }
+}
+
 function syncToolbar() {
   const failBtn = $("#btnFailOnly");
   if (failBtn) {
@@ -676,6 +757,7 @@ function syncToolbar() {
 function setFilter(next) {
   if (!FILTERS.includes(next) || next === filter) return;
   filter = next;
+  page = 1;
   try { localStorage.setItem(FILTER_KEY, next); } catch { /* 忽略 */ }
   syncFilterButtons();
   paintJobs(true);              // 换了口径，卡片缓存全作废
@@ -684,6 +766,7 @@ function setFilter(next) {
 function clearLocalFilters() {
   search = "";
   failOnly = false;
+  page = 1;
   syncToolbar();
   paintJobs(true);
 }
@@ -781,9 +864,13 @@ function paintJobs(reset = false) {
 
   const list = visibleJobs();
   const total = list.length;
-  const page = list.slice(0, shownLimit);
+  const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  if (page > pages) page = pages;
+  if (page < 1) page = 1;
+  const start = (page - 1) * PAGE_SIZE;
+  const items = list.slice(start, start + PAGE_SIZE);
   const doneToggle = $("#doneToggle");
-  const moreBtn = $("#jobsMore");
+  const pager = $("#jobPager");
 
   if (!total) {
     jobNodes.clear();
@@ -798,7 +885,7 @@ function paintJobs(reset = false) {
       box.appendChild(node);
     }
     if (doneToggle) doneToggle.hidden = true;
-    if (moreBtn) moreBtn.hidden = true;
+    if (pager) pager.hidden = true;
     return;
   }
 
@@ -806,7 +893,7 @@ function paintJobs(reset = false) {
   if (empty) empty.remove();
 
   const alive = new Set();
-  page.forEach((job, index) => {
+  items.forEach((job, index) => {
     alive.add(job.album_id);
     let node = jobNodes.get(job.album_id);
     if (!node) {
@@ -821,12 +908,12 @@ function paintJobs(reset = false) {
   });
 
   for (const [id, node] of jobNodes) {
-    if (!alive.has(id)) {          // 任务被删了，或刚被筛掉 / 翻到下一页之外
+    if (!alive.has(id)) {          // 任务被删了，或刚被筛掉 / 不再属于当前页
       node.card.remove();
       jobNodes.delete(id);
     }
   }
-  while (box.children.length > page.length) box.removeChild(box.lastChild);
+  while (box.children.length > items.length) box.removeChild(box.lastChild);
 
   // 「全部」口径下把已完成的折起来，长队列里不用一直往下滚
   if (doneToggle) {
@@ -839,12 +926,7 @@ function paintJobs(reset = false) {
       doneToggle.setAttribute("aria-expanded", String(doneOpen));
     }
   }
-  if (moreBtn) {
-    moreBtn.hidden = total <= shownLimit;
-    if (total > shownLimit) {
-      moreBtn.textContent = `显示更多（还有 ${total - page.length} 本）`;
-    }
-  }
+  renderPager(total, start, items.length, pages);
 }
 
 /* ---------------- 任务操作 ---------------- */
@@ -1039,10 +1121,13 @@ export function probeError(id, message) {
 }
 
 async function probeAlbums() {
+  const btn = $("#btnProbe");
+  // 按钮在飞行中被禁用，但 Enter 键绕过按钮直接调用本函数；
+  // 不带这道门就会并发打第二串 /api/probe，并把已出的卡片清空。
+  if (btn.disabled) return;
   const raw = $("#albumInput").value.trim();
   if (!raw) return toast("先粘一个专辑链接或 ID", "err");
   const ids = [...new Set(splitIds(raw))];
-  const btn = $("#btnProbe");
   const box = $("#probes");
   btn.disabled = true;
   btn.textContent = "识别中…";
@@ -1188,7 +1273,7 @@ export function initJobs({ refresh }) {
   });
 }
 
-/* 队列工具条：搜索 / 只看有失败 / 排序模式 / 已完成折叠 / 显示更多 /
+/* 队列工具条：搜索 / 只看有失败 / 排序模式 / 已完成折叠 / 分页 /
    队列导入导出 / 两条提示条的跳转。绑定一次，状态都在模块级变量里。 */
 function bindQueueTools() {
   const searchInput = $("#jobSearch");
@@ -1198,7 +1283,7 @@ function bindQueueTools() {
       clearTimeout(timer);
       timer = setTimeout(() => {
         search = searchInput.value || "";
-        shownLimit = PAGE_SIZE;
+        page = 1;
         paintJobs();
       }, 120);
     });
@@ -1206,7 +1291,7 @@ function bindQueueTools() {
   const failBtn = $("#btnFailOnly");
   if (failBtn) failBtn.onclick = () => {
     failOnly = !failOnly;
-    shownLimit = PAGE_SIZE;
+    page = 1;
     syncToolbar();
     paintJobs();
   };
@@ -1214,7 +1299,7 @@ function bindQueueTools() {
   if (sortBtn) sortBtn.onclick = () => {
     sortMode = !sortMode;
     saveBool(SORT_KEY, sortMode);
-    shownLimit = PAGE_SIZE;
+    page = 1;
     syncToolbar();
     paintJobs();                 // dataset.sort 变化会触发整块重建
   };
@@ -1222,14 +1307,13 @@ function bindQueueTools() {
   if (doneToggle) doneToggle.onclick = () => {
     doneOpen = !doneOpen;
     saveBool(DONE_KEY, doneOpen);
-    shownLimit = PAGE_SIZE;
+    page = 1;
     paintJobs(true);
   };
-  const moreBtn = $("#jobsMore");
-  if (moreBtn) moreBtn.onclick = () => {
-    shownLimit += PAGE_SIZE;
-    paintJobs();
-  };
+  const jobPrev = $("#jobPrev");
+  if (jobPrev) jobPrev.onclick = () => goPage(page - 1);
+  const jobNext = $("#jobNext");
+  if (jobNext) jobNext.onclick = () => goPage(page + 1);
   const fixCookie = $("#btnFixCookie");
   if (fixCookie) fixCookie.onclick = () => {
     location.hash = "#set-account";    // ui.js 监听 hashchange 切页并滚到分区

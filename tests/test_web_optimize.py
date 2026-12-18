@@ -8,6 +8,7 @@ Cookie 校验、书籍级维护（重试失败集 / 重算 / 重排编号）、�
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 import urllib.error
@@ -504,7 +505,8 @@ def test_ui_exposes_new_controls_and_wiring():
         "verBadge", "authBar", "diskBar", "btnFixCookie", "btnGoPaths",
         "jobSearch", "btnFailOnly", "btnSortMode", "btnQueueExport",
         "btnQueueImport", "f-queue-file", "searchKw", "btnSearch",
-        "searchResults", "doneToggle", "jobsMore",
+        "searchResults", "doneToggle", "jobPager", "jobPageInfo",
+        "jobPrev", "jobPages", "jobNext",
         "f-window", "windowHint", "btnCookieVerify", "cookieVerifyState",
         "restartHost", "restartPort", "restartToken", "f-notify-preset",
         "notifyPresetHint", "notifyVars", "btnResetDefaults", "btnExportCfg",
@@ -517,8 +519,9 @@ def test_ui_exposes_new_controls_and_wiring():
 
     jobs_js = (WEB / "ui" / "jobs.js").read_text(encoding="utf-8")
     for needle in ("#jobSearch", "#btnFailOnly", "#btnSortMode", "#doneToggle",
-                   "#jobsMore", "/api/jobs/export", "/api/jobs/import",
-                   "PAGE_SIZE", "visibleJobs"):
+                   "#jobPager", "#jobPrev", "#jobNext", "#jobPages",
+                   "/api/jobs/export", "/api/jobs/import",
+                   "PAGE_SIZE", "visibleJobs", "pageNumbers", "goPage"):
         assert needle in jobs_js, needle
 
     logs_js = (WEB / "ui" / "logs.js").read_text(encoding="utf-8")
@@ -542,6 +545,99 @@ def test_ui_exposes_new_controls_and_wiring():
     entry = (WEB / "ui.js").read_text(encoding="utf-8")
     assert "/api/update" in entry and 'register("/sw.js")' in entry
     assert "initSearch" in entry and "hashchange" in entry
+
+
+def test_job_list_uses_pagination_instead_of_show_more():
+    """任务多了要分页翻，不是一路「显示更多」把整列越叠越长。"""
+    html = (WEB / "ui.html").read_text(encoding="utf-8")
+    assert 'id="jobPager"' in html and 'id="jobsMore"' not in html
+    for ctrl in ("jobPageInfo", "jobPrev", "jobNext", "jobPages"):
+        assert f'id="{ctrl}"' in html, ctrl
+    js = (WEB / "ui" / "jobs.js").read_text(encoding="utf-8")
+    assert "const PAGE_SIZE = 10;" in js
+    assert "shownLimit" not in js
+    assert "function pageNumbers(" in js and "function renderPager(" in js
+    assert "function goPage(" in js and "scrollJobsTop();" in js
+    assert 'b.setAttribute("aria-current", "page")' in js
+    # 切筛选 / 搜索 / 只看失败 / 排序 / 展开收起都要回到第 1 页
+    for marker in ('search = searchInput.value || "";\n        page = 1;',
+                   "failOnly = !failOnly;\n    page = 1;",
+                   "sortMode = !sortMode;\n    saveBool(SORT_KEY, sortMode);\n    page = 1;",
+                   "doneOpen = !doneOpen;\n    saveBool(DONE_KEY, doneOpen);\n    page = 1;",
+                   "filter = next;\n  page = 1;"):
+        assert marker in js, marker
+    css = (WEB / "ui.css").read_text(encoding="utf-8")
+    for sel in (".job-pager {", ".job-pager-info {", ".job-page {", ".job-page.on {"):
+        assert sel in css, sel
+
+
+def test_pager_buttons_survive_polling_repaint():
+    """下载中轮询每 2 秒重画列表，分页按钮不能每次被销毁重建——
+    否则键盘焦点掉回 body、鼠标点击可能落在销毁与重建的空档里。"""
+    js = (WEB / "ui" / "jobs.js").read_text(encoding="utf-8")
+    # 「页码序列 + 当前页」做签名；签名命中时必须直接返回、不碰 DOM
+    assert "nums.dataset.sig" in js
+    assert "if (nums.dataset.sig === sig) return;" in js
+    assert 'join(",") + "@" + page' in js, "签名必须含当前页，否则翻页后高亮不更新"
+    assert 'nums.textContent = "";' in js
+    # 页面信息只在变化时写，避免轮询里反复重建文本节点
+    assert "info.textContent !== label" in js
+
+
+def _contrast(hex_a: str, hex_b: str) -> float:
+    """WCAG 2.1 相对亮度对比度；只用于断言设计变量，不依赖浏览器。"""
+    def luminance(value: str) -> float:
+        channels = [int(value[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+        linear = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+                  for c in channels]
+        return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+    la, lb = luminance(hex_a), luminance(hex_b)
+    hi, lo = max(la, lb), min(la, lb)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _css_vars(css: str, selector: str) -> dict[str, str]:
+    block = css.split(selector, 1)[1].split("}", 1)[0]
+    return dict(re.findall(r"(--[\w-]+):\s*(#[0-9a-fA-F]{6})", block))
+
+
+def test_theme_colors_meet_wcag_aa():
+    """次级文字和主按钮白字都要过 4.5:1；浅色/深色两套变量都算一遍。
+
+    原浅色 --text-3 在页面底色上只有 2.73:1，白字 on --accent 2.77:1；
+    深色 --text-3 在 --bg-sub 上也只有 4.22:1，一并锁住。
+    """
+    css = (WEB / "ui.css").read_text(encoding="utf-8")
+    light = _css_vars(css, ":root {")
+    dark = _css_vars(css, ":root[data-theme=\"dark\"] {")
+    auto = _css_vars(css, ":root[data-theme=\"auto\"] {")
+    assert auto["--text-3"] == dark["--text-3"], "深色 auto / dark 两套变量别漂移"
+
+    for bg in ("bg", "bg-elev", "bg-sub", "bg-sunken"):
+        assert _contrast(light["--text-3"], light[f"--{bg}"]) >= 4.5, bg
+        assert _contrast(dark["--text-3"], dark[f"--{bg}"]) >= 4.5, bg
+    assert _contrast(light["--on-accent"], light["--accent"]) >= 4.5
+    assert _contrast(light["--on-accent"], light["--accent-strong"]) >= 4.5
+    assert _contrast(dark["--on-accent"], dark["--accent"]) >= 4.5
+
+
+def test_probe_enter_cannot_reenter_while_busy():
+    """识别中按 Enter 不能并发打第二串 /api/probe，更不能清空刚出的卡片。
+
+    按钮在飞行中 disabled，回车键却直接调函数绕过按钮状态；守门必须放在
+    probeAlbums 入口，且要在 box.innerHTML = "" 之前。
+    """
+    js = (WEB / "ui" / "jobs.js").read_text(encoding="utf-8")
+    fn = js.split("async function probeAlbums() {", 1)[1].split("\n}\n", 1)[0]
+    head = fn.split('box.innerHTML = "";', 1)[0]
+    assert 'const btn = $("#btnProbe");' in head
+    assert "if (btn.disabled) return;" in head
+    assert head.index('const btn = $("#btnProbe");') < head.index(
+        "if (btn.disabled) return;")
+    assert fn.index("if (btn.disabled) return;") < fn.index('box.innerHTML = "";')
+    assert "btn.disabled = true;" in fn and "btn.disabled = false;" in fn
+    assert 'if (e.key === "Enter") probeAlbums();' in js
 
 
 def test_reset_defaults_confirms_then_saves():

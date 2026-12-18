@@ -18,9 +18,12 @@
   --border-strong: #dbe2ec;
   --text: #0f172a;
   --text-2: #475569;
-  --text-3: #8a99ad;
-  --accent: #0ea5e9;
-  --accent-strong: #0284c7;
+  /* 次级文字也要能读：#8a99ad 在最浅底上只有 2.73:1，连大字号 AA 都不够。
+     下面这组值在最暗的浅色底（--bg-sunken）上仍有 4.69:1。 */
+  --text-3: #5d6d84;
+  /* 白字主按钮原来 2.77:1；#0274b5 是 5.04:1，hover 更深一档。 */
+  --accent: #0274b5;
+  --accent-strong: #0369a1;
   --accent-weak: #e8f4fe;
   --on-accent: #ffffff;
   --ok: #12925a;
@@ -49,7 +52,7 @@
     --border-strong: #2b3a4f;
     --text: #e8eef7;
     --text-2: #a8b6c8;
-    --text-3: #72859b;
+    --text-3: #7b8da3;   /* 在 --bg-sub 上 4.71:1，原值只有 4.22:1 */
     --accent: #38bdf8;
     --accent-strong: #7dd3fc;
     --accent-weak: #0f2c3f;
@@ -70,7 +73,7 @@
 :root[data-theme="dark"] {
   --bg: #0a0f18; --bg-elev: #121a26; --bg-sub: #182232; --bg-sunken: #0e1622;
   --border: #1e293b; --border-strong: #2b3a4f;
-  --text: #e8eef7; --text-2: #a8b6c8; --text-3: #72859b;
+  --text: #e8eef7; --text-2: #a8b6c8; --text-3: #7b8da3;
   --accent: #38bdf8; --accent-strong: #7dd3fc; --accent-weak: #0f2c3f;
   --on-accent: #04222f;
   --ok: #4ade80; --ok-weak: #0f2a1d;
@@ -1137,16 +1140,47 @@ body.modal-open { overflow: hidden; }
   border-color: transparent;
 }
 
-/* 已完成折叠 / 显示更多（在 #jobs 之后，不参与卡片复用） */
-.done-toggle, .jobs-more {
+/* 已完成折叠（在 #jobs 之后，不参与卡片复用） */
+.done-toggle {
   display: block; width: 100%; margin-top: 10px; height: 38px;
   border: 1px dashed var(--border-strong); color: var(--text-2);
   border-radius: 12px; font-size: 12.5px;
 }
-.done-toggle:hover, .jobs-more:hover {
+.done-toggle:hover {
   border-color: var(--accent); color: var(--accent-strong);
   background: var(--accent-weak);
 }
+
+/* 任务列表分页：每页 10 张卡，长队列用页码翻而不是一路滚到底 */
+.job-pager {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 10px; flex-wrap: wrap; margin-top: 14px;
+}
+.job-pager[hidden] { display: none; }
+.job-pager-info {
+  color: var(--text-3); font-size: 12.5px; white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.job-pager-btns {
+  display: flex; align-items: center; gap: 6px; margin-left: auto;
+}
+.job-pager-nums { display: inline-flex; align-items: center; gap: 3px; }
+.job-page {
+  min-width: 30px; height: 30px; padding: 0 8px; border-radius: 9px;
+  border: 1px solid transparent; background: transparent; color: var(--text-2);
+  font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer;
+  font-variant-numeric: tabular-nums;
+  transition: background .15s, color .15s;
+}
+.job-page:hover { background: var(--bg-sub); color: var(--text); }
+.job-page.on {
+  background: var(--accent-weak); color: var(--accent-strong);
+}
+.job-page:disabled { opacity: .42; cursor: not-allowed; }
+.job-pager-ellipsis {
+  color: var(--text-3); padding: 0 2px; user-select: none; font-size: 12px;
+}
+.job-pager .btn:disabled { opacity: .42; cursor: not-allowed; }
 
 /* 新增专辑面板里的搜索结果卡片 */
 .add.search-add { margin-top: 10px; }
@@ -1225,12 +1259,20 @@ body.modal-open { overflow: hidden; }
   .switch input:checked::after { transform: translateX(19px); }
   .search-box { height: 40px; }
   .var-chip { height: 32px; padding: 0 10px; }
+  .job-page { min-width: 38px; height: 38px; }
 }
 
 @media (max-width: 860px) {
   .queue-tools .search-box { flex: 1 1 100%; max-width: none; }
   .log-tools .search-box { flex: 1 1 100%; max-width: none; }
   .drawer-foot .btn { flex: 1 1 auto; }
+}
+
+@media (max-width: 520px) {
+  .job-pager { justify-content: center; row-gap: 8px; }
+  .job-pager-info { flex: 1 1 100%; text-align: center; }
+  .job-pager-btns { margin: 0 auto; gap: 4px; }
+  .job-pager .btn.sm { padding-left: 10px; padding-right: 10px; }
 }
 
 /* 老浏览器没有 scrollbar-gutter：固定预留滚动条，宁可一直显示轨道也别让

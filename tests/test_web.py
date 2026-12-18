@@ -22,6 +22,7 @@ from stillstream.net import HttpClient
 from stillstream.ratelimit import RateLimiter
 from stillstream.store import Store
 from stillstream.web import api as api_mod
+from stillstream.web import server as server_mod
 from stillstream.web.api import Api
 from stillstream.web.server import Handler
 from stillstream.web import worker as worker_mod
@@ -329,6 +330,46 @@ def test_settings_masks_cookie_and_accepts_new_one(server):
     status, body = client.request("GET", "/api/settings")
     assert body["cookie"]["has_cookie"] is True
     assert "……" in body["cookie"]["masked"]          # 只回掩码
+
+
+def test_save_settings_response_hides_token_and_cookie(server):
+    """回归：保存设置响应不回显明文口令/Cookie（代理与日志会留存响应体）。"""
+    client, _tmp, _cfg, _api = server
+    secret_token = "MySup3rSecretToken99"
+    secret_cookie = "1&_token=" + "z" * 40
+    status, body = client.request("PUT", "/api/settings", {
+        "web": {"token": secret_token},
+        "cookie": {"value": secret_cookie},
+    })
+    assert status == 200
+    raw = json.dumps(body, ensure_ascii=False)
+    assert secret_token not in raw, "响应泄露了明文口令"
+    assert secret_cookie not in raw, "响应泄露了明文 Cookie"
+    # 字段仍要回，前端据此判断保存了哪些段
+    assert "web" in body["saved"] and "cookie" in body["saved"]
+
+
+def test_delete_keeps_library_root_when_last_file_removed(server):
+    """回归：删掉库根目录下最后一个文件，不应把配置里的库根目录一起删掉。"""
+    client, tmp_path, cfg, _api = server
+    # 文件直接放在 staging 根下：p.parent 就是白名单根本身，旧代码会把它
+    # 当空目录 rmdir 掉，把用户配置的库根一起删了。
+    root = tmp_path / "staging"
+    root.mkdir(parents=True, exist_ok=True)
+    audio = root / "0001 第1集.m4a"
+    audio.write_bytes(b"x" * 10)
+
+    store = Store(tmp_path / "data" / "tasks.db")
+    store._conn.execute(
+        "INSERT INTO track (track_id, album_id, idx, title, state, path) "
+        "VALUES ('t1','1001',1,'第1集','done',?)", (str(audio),))
+    store._conn.commit()
+    store.close()
+
+    status, body = client.request("DELETE", "/api/jobs/1001?with_files=1&yes=1")
+    assert status == 200 and body["files_removed"] == 1
+    assert not audio.exists()
+    assert root.exists(), "库根目录不该被 rmdir 掉"
 
 
 def test_delete_preview_then_confirm(server):
@@ -709,6 +750,83 @@ def test_token_required(tmp_path):
         httpd.server_close()
 
 
+def test_startup_banner_never_prints_token(tmp_path, capsys, monkeypatch):
+    """回归：访问口令不得出现在启动日志（docker logs 会持久化它）。"""
+    cfg = _config(tmp_path, token=TOKEN)
+    monkeypatch.setattr(server_mod.ThreadingHTTPServer, "serve_forever",
+                        lambda self, *a, **k: None)
+    monkeypatch.setattr(server_mod.ThreadingHTTPServer, "shutdown",
+                        lambda self, *a, **k: None)
+    # kickoff 线程也别真的去 autostart（会改任务库/打日志干扰断言）
+    monkeypatch.setattr(Worker, "autostart_if_needed",
+                        lambda self: (False, "test"))
+    server_mod.serve(cfg_from_toml(cfg))
+    out = capsys.readouterr().out
+    assert TOKEN not in out, "启动横幅泄露了明文口令"
+    assert "口令   已启用" in out
+
+
+def cfg_from_toml(path: Path):
+    """把测试用的 config.toml 读成 serve() 要的 Config 对象。"""
+    from stillstream.config import load_config
+    return load_config(path)
+
+
+def test_500_does_not_echo_exception_text(tmp_path, monkeypatch):
+    """回归：兜底 500 不再把 str(e)（路径/堆栈细节）回给客户端。"""
+    cfg = _config(tmp_path)
+    worker = Worker(config_path=cfg, default_autopilot=False)
+    api = Api(worker, config_path=cfg)
+    Handler.api = api
+    Handler.token = ""
+    Handler.ui_bytes = b"x"
+
+    def explode(*a, **k):
+        raise RuntimeError("/home/secret/内部路径 不该出现在响应里")
+
+    monkeypatch.setattr(api, "get", explode)
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        status, body = Client(base).request("GET", "/api/state")
+        assert status == 500
+        assert body["error"] == "服务器内部错误，请查看控制台日志"
+        assert "内部路径" not in json.dumps(body)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_oversized_body_does_not_poison_connection(tmp_path):
+    """回归：超限 body 被排空并断开连接，下一条请求不会读到残留字节。"""
+    cfg = _config(tmp_path)
+    worker = Worker(config_path=cfg, default_autopilot=False)
+    api = Api(worker, config_path=cfg)
+    Handler.api = api
+    Handler.token = ""
+    Handler.ui_bytes = b"x"
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        # 发一个超过 2MB 的 POST body，服务端应回 400/500 并断开
+        big = json.dumps({"x": "a" * (3 * 1024 * 1024)}).encode()
+        req = urllib.request.Request(base + "/api/settings", data=big,
+                                     method="POST")
+        req.add_header("Content-Type", "application/json")
+        try:
+            urllib.request.urlopen(req, timeout=10).read()
+        except urllib.error.HTTPError:
+            pass
+        # 同一连接视角：新请求仍能正常拿到 health（服务端进程没被污染）
+        with urllib.request.urlopen(base + "/api/health", timeout=10) as r:
+            assert r.status == 200 and json.loads(r.read())["ok"] is True
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 def test_stop_when_idle_is_harmless(tmp_path):
     worker = Worker(config_path=_config(tmp_path), default_autopilot=False)
     ok, message = worker.stop()
@@ -883,6 +1001,74 @@ def test_start_on_empty_queue_says_why(tmp_path):
     assert ok is False
     assert "没有待下载" in msg
     assert not worker.running
+
+
+def test_concurrent_start_spawns_only_one_thread(tmp_path, monkeypatch):
+    """回归：两个并发 /api/run 只能起一条下载线程。
+
+    start() 的「检查 running → 建线程 → start」没有互斥时，双击/多标签/
+    网络重试会让两个请求都通过 `if self.running`，各起一条线程；_thread
+    只记住后一条，第一条从此脱离 pause/stop/wait_idle 控制——双份配额、
+    风控信号混叠、两条线程抢写同一个 tasks.db。
+    """
+    cfg = _config(tmp_path)
+    worker = Worker(config_path=cfg, default_autopilot=False)
+    db = tmp_path / "data" / "tasks.db"
+    store = Store(db)
+    store.add_job("1001", title="三体")
+    store.sync_tracks("1001", [])
+    store.close()
+
+    # 让第一个 start 停在「检查 running 之后、建线程之前」。修复前，第二个
+    # start 会一起穿过这段窗口、各自建一条线程；修复后它被 _start_lock 挡在
+    # 入口，等第一个建好线程后看到 running=True 而返回「已经在跑了」。
+    entered = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    real_prepare = worker._prepare_queue
+
+    def gated_prepare(*a, **kw):
+        calls.append(1)
+        if len(calls) == 1:
+            entered.set()
+            release.wait(5)
+        return real_prepare(*a, **kw)
+
+    monkeypatch.setattr(worker, "_prepare_queue", gated_prepare)
+    # 别让真线程去下载：用一个能停住的事件代替 _run 主体
+    hold = threading.Event()
+
+    def fake_run():
+        hold.wait(5)
+
+    monkeypatch.setattr(worker, "_run", fake_run)
+
+    results = []
+
+    def fire():
+        results.append(worker.start())
+
+    t1 = threading.Thread(target=fire)
+    t1.start()
+    assert entered.wait(5), "第一个 start 没有进入临界区"
+    t2 = threading.Thread(target=fire)
+    t2.start()
+    time.sleep(0.2)          # 给第二个 start 足够时间撞上 _start_lock
+    release.set()            # 放行第一个，让它走完建线程
+    for t in (t1, t2):
+        t.join(timeout=10)
+
+    assert not any(t.is_alive() for t in (t1, t2)), "start 调用不应挂住"
+    assert sum(1 for ok, _ in results if ok) == 1, (
+        f"只允许一个 start 成功起线程，实际 {results}")
+    assert any("已经在跑了" in msg for ok, msg in results if not ok), results
+    workers = [t for t in threading.enumerate()
+               if t.name == "stillstream-worker"]
+    assert len(workers) == 1, f"应只有一条 worker 线程，实际 {len(workers)}"
+    worker.stop()
+    hold.set()
+    worker.wait_idle(timeout=5)
 
 
 def test_pause_marks_every_running_job(tmp_path, monkeypatch):

@@ -44,6 +44,10 @@ class Worker:
         # CLI 的 --no-autostart 要能压过 config，而不是改用户的配置文件
         self._autopilot_default = default_autopilot
         self._lock = threading.RLock()
+        # 启动专用互斥锁：把「检查是否在跑 → 整理队列 → 建线程 → start」
+        # 整体串行。没有它，两个并发的 /api/run 都能通过 `if self.running`，
+        # 各起一条下载线程，self._thread 只记住后一条，第一条从此脱离控制。
+        self._start_lock = threading.Lock()
         self._stop_evt = threading.Event()   # 停止（不再自动开下一轮）
         self._wake = threading.Event()       # 唤醒自动模式的等待
         self._paused = False
@@ -161,6 +165,20 @@ class Worker:
         `resume_others=False` 是「只开始这一个任务」：别的暂停/失败任务
         保持原样。默认的「全部开始」才把它们一起接回来。
         """
+        # 整个「检查 → 整理队列 → 建线程 → start」序列必须串行。前端按钮
+        # disabled 只挡得住同一页重复点击，挡不住并发 HTTP 请求（双击、
+        # 多标签、网络重试）；锁在 _start_locked 里完成，这里只做门禁。
+        with self._start_lock:
+            return self._start_locked(
+                album_id, limit, autopilot=autopilot,
+                reset_risk=reset_risk, resume_others=resume_others)
+
+    def _start_locked(self, album_id: str | None = None,
+                      limit: int | None = None, *,
+                      autopilot: bool | None = None,
+                      reset_risk: bool = False,
+                      resume_others: bool = True) -> tuple[bool, str]:
+        """原 start() 方法体；调用方必须持有 self._start_lock。"""
         if self.running:
             if not self._paused:
                 # 熔断时自动模式的线程还活着，只是停在两轮之间的等待里；

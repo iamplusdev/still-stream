@@ -519,8 +519,10 @@ def run_album(cfg, album_id: str, *,
             log(f"{prefix}  失败：{e}")
             continue
 
-        # 走到这里说明地址拿到了，通道是通的：连续失败计数归零。
-        net_streak = 0
+        # 「地址拿到了」不等于「通道是通的」：下载阶段仍可能一个字节都读不到。
+        # net_streak 只在整集真正落地（或文件已在盘上）时归零。曾在这里归零，
+        # 让「取地址通、下载断流」的每集都走 0→1→0→1，MAX_NET_STREAK 永远达不到，
+        # 结果是一整张专辑空转、配额被烧光（2026-12 实测的 silent-throttle 场景）。
         chan = getattr(track, "channel", "")
         if chan in _CHANNEL_LABEL and chan != channel:
             channel = chan
@@ -555,6 +557,7 @@ def run_album(cfg, album_id: str, *,
             report.skipped += 1
             log(f"{prefix}  已存在，跳过")
             limiter.mark_ok()
+            net_streak = 0          # 文件已在盘上，通道无损
             continue
 
         try:
@@ -614,6 +617,9 @@ def run_album(cfg, album_id: str, *,
         cand, dest, size = saved
         store.mark(row.track_id, "done", path=str(dest), qtype=cand.type,
                    bitrate=cand.bitrate, file_size=size, note="")
+        # 只有整集真正落盘才算通道恢复。此前归零放在「取地址成功」处，导致
+        # 下载断流时每集先归零再加一，连续失败闸门永远触发不了。
+        net_streak = 0
         report.done += 1
         limiter.mark_ok()
         log(f"{prefix}  {cand.type:<8} {size / 1048576:.1f} MB"

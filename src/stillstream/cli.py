@@ -840,9 +840,15 @@ def cmd_rm(args) -> int:
                 print("         未删除任何东西（任务也保留）。确认无误后加 --yes 重跑。")
                 continue
 
-            # 先删文件再删记录：文件删挂了还能留下记录重试
-            removed = failed = 0
+            # 先删文件再删记录：文件删挂了还能留下记录重试。
+            # 预览里警告过的库外路径，执行时同样要挡住——库记录可能被手改过，
+            # 或文件被搬到了别处，不能因为带了 --yes 就删到配置目录外面去。
+            removed = failed = skipped = 0
             for p in files:
+                if not _within_roots(p, roots):
+                    skipped += 1
+                    print(f"         [skip] {p} 不在库目录内，未删除")
+                    continue
                 try:
                     p.unlink()
                     removed += 1
@@ -857,6 +863,7 @@ def cmd_rm(args) -> int:
             print(f"已删除   任务 {album_id}{_suffix(title)}"
                   f"（{n_tracks} 条章节记录）")
             print(f"         删除 {removed} 个文件"
+                  + (f"，{skipped} 个库外跳过" if skipped else "")
                   + (f"，{failed} 个失败（记录已删，文件需手动处理）" if failed else ""))
     finally:
         store.close()

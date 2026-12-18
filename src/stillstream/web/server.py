@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import hmac
 import json
 import sys
 import threading
@@ -89,8 +90,25 @@ class Handler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
+            self.close_connection = True
             return {}
-        if length <= 0 or length > limit:
+        if length <= 0:
+            return {}
+        if length > limit:
+            # 不读掉 body 就返回的话，HTTP/1.1 keep-alive 下残留字节会被
+            # 下一条请求当成请求行解析。必须排空「客户端声明的全部字节」，
+            # 不能只读到 limit：只排一部分就关连接时，接收缓冲区里剩下的
+            # 字节会让 Linux 内核发 TCP RST，客户端还在发剩余 body 时就收到
+            # Broken pipe（Windows 多半是正常 FIN，所以只在 Linux/WSL 暴露）。
+            # 分块丢弃、不占大内存；硬上限防恶意超大 Content-Length 把线程
+            # 卡在 read 上，超了就放弃排空直接断开（这种攻击场景接受 RST）。
+            drain = min(length, 64 * 1024 * 1024)
+            while drain > 0:
+                chunk = self.rfile.read(min(drain, 64 * 1024))
+                if not chunk:       # 客户端提前断开，读不到声明的字节数
+                    break
+                drain -= len(chunk)
+            self.close_connection = True
             return {}
         raw = self.rfile.read(length)
         try:
@@ -111,7 +129,9 @@ class Handler(BaseHTTPRequestHandler):
         got = (self.headers.get("X-Stillstream-Token")
                or self.headers.get("X-Xmd-Token")
                or query.get("token") or "")
-        return got == self.token
+        # 恒定时间比较：`==` 的耗时随匹配前缀长度变化，理论上可被逐字节
+        # 时序侧信道猜出口令。compare_digest 无此问题，开销可忽略。
+        return hmac.compare_digest(got, self.token)
 
     # ---- 路由 ----
     def do_GET(self) -> None:      # noqa: N802 - BaseHTTPRequestHandler 约定
@@ -136,9 +156,11 @@ class Handler(BaseHTTPRequestHandler):
                 status, payload = self.api.get(path, query)
             except Exception as e:      # noqa: BLE001 - 读接口也要回 500 而不是断连
                 # 之前只有写接口兜异常：库被锁 / 配置写坏时前端只看到
-                # 「Failed to fetch」，连原因都没有。
-                self.api.worker.log(f"[error] {path} 读取失败：{e}")
-                status, payload = 500, {"error": str(e)}
+                # 「Failed to fetch」，连原因都没有。详情只记到控制台日志，
+                # 不回给客户端——str(e) 可能带 sqlite 错误、绝对路径、配置细节。
+                self.api.worker.log(
+                    f"[error] {path} 读取失败：{type(e).__name__}: {e}")
+                status, payload = 500, {"error": "服务器内部错误，请查看控制台日志"}
             self._json(status, payload)
             return
         self._json(404, {"error": "not found"})
@@ -159,8 +181,9 @@ class Handler(BaseHTTPRequestHandler):
                      else 2 * 1024 * 1024)
             status, payload = self.api.post(path, query, self._body(limit))
         except Exception as e:      # noqa: BLE001 - 接口异常要回 500 而不是断连
-            self.api.worker.log(f"[error] {path} 处理失败：{e}")
-            status, payload = 500, {"error": str(e)}
+            self.api.worker.log(
+                f"[error] {path} 处理失败：{type(e).__name__}: {e}")
+            status, payload = 500, {"error": "服务器内部错误，请查看控制台日志"}
         self._json(status, payload)
 
     def do_DELETE(self) -> None:   # noqa: N802
@@ -171,8 +194,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             status, payload = self.api.delete(path, query)
         except Exception as e:      # noqa: BLE001
-            self.api.worker.log(f"[error] {path} 处理失败：{e}")
-            status, payload = 500, {"error": str(e)}
+            self.api.worker.log(
+                f"[error] {path} 处理失败：{type(e).__name__}: {e}")
+            status, payload = 500, {"error": "服务器内部错误，请查看控制台日志"}
         self._json(status, payload)
 
     def do_PUT(self) -> None:      # noqa: N802
@@ -188,7 +212,9 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 status, payload = self.api.save_settings(body)
             except Exception as e:  # noqa: BLE001
-                status, payload = 500, {"error": str(e)}
+                self.api.worker.log(
+                    f"[error] {path} 保存设置失败：{type(e).__name__}: {e}")
+                status, payload = 500, {"error": "服务器内部错误，请查看控制台日志"}
             self._json(status, payload)
             return
         status, payload = self.api.post(path, query, body)
@@ -220,8 +246,9 @@ def serve(cfg, *, worker: Worker | None = None,
 
     shown = "127.0.0.1" if bind_host in ("0.0.0.0", "::") else bind_host
     url = f"http://{shown}:{bind_port}/"
-    if token:
-        url += f"?token={token}"
+    # 口令绝不拼进日志里的 URL：stdout 就是 docker logs，会被日志采集/容器
+    # 平台持久化，任何能看日志的人都能直接拿到控制台口令。浏览器自动打开
+    # 也不带——前端会从地址栏读 token 并清掉，但启动横幅不该顺手把明文铺开。
 
     def say(msg: str) -> None:
         print(msg, flush=True)      # 容器里 stdout 是管道，不 flush 会看不到启动日志
@@ -229,6 +256,8 @@ def serve(cfg, *, worker: Worker | None = None,
     say(f"stillstream {_version()} · 静流 Web 控制台")
     say(f"  监听   {bind_host}:{bind_port}")
     say(f"  打开   {url}")
+    if token:
+        say("  口令   已启用（不显示在日志中）；打开后请在地址栏加 ?token=你的口令")
     if bind_host in ("0.0.0.0", "::") and not token:
         say("  [warn] 已暴露到局域网但没设 [web] token，"
             "同网段任何人都能操作，建议在设置页加口令。")

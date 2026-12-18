@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """专辑循环测试：用假音源 + 假 HTTP，不碰网络。
 
-覆盖四件事：正常落地、重启不重复下、尺寸异常丢弃、无权限不重试。
+覆盖：正常落地、重启不重复下、尺寸异常丢弃、无权限不重试，以及网络
+失败熔断的两条分支（取地址超时 / 取地址成功但下载断流）。
 """
 from __future__ import annotations
 
@@ -587,6 +588,52 @@ def test_net_streak_resets_after_a_success(tmp_path):
     assert not report.stopped and not report.net_tripped
     store.close()
 
+
+def test_download_stall_trips_net_breaker(tmp_path):
+    """回归：地址拿到了、但下载一个字节都读不到，也必须触发连续失败闸门。
+
+    这是 net_streak 最想防的场景（2026-12：mobile 域「连上了但不回一个字」）。
+    修复前归零点放在「取地址成功」处，每集走 0→1→0→1，MAX_NET_STREAK
+    永远达不到，243 集空转两小时、配额被按 12.5 秒一个烧光。
+    本例用 FakeHttp.fail_urls 走下载阶段断流（不是 FakeSource.error），
+    正是原三个 net_streak 用例都没覆盖的那条分支。
+    """
+    tracks = {f"t{i}": _track(f"t{i}") for i in range(1, 11)}
+    src = FakeSource(_album(10), tracks)
+    fail = tuple(u.url for t in tracks.values() for u in t.play_urls)
+    report, store, logs = _run(tmp_path, src, FakeHttp(fail_urls=fail))
+
+    assert report.done == 0
+    assert report.failed == runner.MAX_NET_STREAK, "断流也该连续计数并收工"
+    assert report.net_tripped and "网络失败" in report.stopped
+    counts = store.counts("a1")
+    assert counts["failed"] == runner.MAX_NET_STREAK
+    assert counts["pending"] == 10 - runner.MAX_NET_STREAK
+    assert any("[stop]" in line for line in logs)
+    store.close()
+
+
+def test_download_stall_streak_resets_after_a_real_success(tmp_path):
+    """断流几集后只要有一集真正落盘，计数归零，不能误停整轮。"""
+    class RecoverHttp(FakeHttp):
+        def __init__(self):
+            super().__init__()
+            self.n = 0
+
+        def download(self, url, dest, headers=None):
+            self.n += 1
+            if self.n <= 6:      # 前 3 集断流（每集两个档位各一次）
+                from stillstream.errors import NetworkError
+                raise NetworkError("模拟断流")
+            return super().download(url, dest, headers)
+
+    tracks = {f"t{i}": _track(f"t{i}") for i in range(1, 9)}
+    src = FakeSource(_album(8), tracks)
+    report, store, _logs = _run(tmp_path, src, RecoverHttp())
+
+    assert report.failed == 3 and report.done == 5
+    assert not report.net_tripped and not report.stopped
+    store.close()
 
 
 def test_tiny_complete_file_is_still_rejected(tmp_path):

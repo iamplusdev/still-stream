@@ -511,7 +511,14 @@ class PcSource:
                     enc = item.get("url")
                     if not enc:
                         continue
-                    real = self._win_decoder.decode(enc)
+                    # 与 paid_track() 对齐：一条密文坏了只跳过这一条，别让
+                    # 整个档位被外层 except 吃掉、被误判成「该档位不可用」。
+                    try:
+                        real = self._win_decoder.decode(enc)
+                    except DecodeError:
+                        continue
+                    if not real.startswith("http"):
+                        continue
                     urls.append(PlayUrl(type=str(item.get("type") or ""),
                                         url=real,
                                         file_size=int(item.get("fileSize") or 0)))
