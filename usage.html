@@ -16,7 +16,7 @@
   <div class="bar">
     <a class="logo" href="index.html">
       <span class="mark"><img src="assets/img/mark.svg" alt=""></span>
-      <b>静流</b><span class="ver">0.3.1</span>
+      <b>静流</b><span class="ver">0.3.2</span>
     </a>
     <button id="navBtn" type="button" aria-label="打开菜单">☰</button>
     <nav class="links">
@@ -149,7 +149,7 @@ min_free_gb = 2   # 余量低于它停手；0 = 不检查</code></pre></div>
           <tr><td><b>只看有失败</b></td><td>只留下还有失败集的任务，方便集中处理卡住的那几本</td></tr>
           <tr><td><b>排序模式</b></td><td>开启后每张卡直接铺开「置顶 / 上移 / 下移 / 置底」四个按钮——触屏没有拖拽手柄也能排，状态记在浏览器里</td></tr>
           <tr><td><b>展开 / 收起已完成</b></td><td>「全部」口径下，已完成的书默认折叠成一行，点一下展开，再点收起</td></tr>
-          <tr><td><b>显示更多</b></td><td>单页最多渲染 50 张卡，长队列点一次多翻 50 本，轮询时不会因为节点太多卡顿</td></tr>
+          <tr><td><b>分页</b></td><td>每页固定 10 本，列表底部用「上一页 / 页码 / 下一页」翻，长队列不用从头滚到底；切筛选、搜索或改排序都会回到第 1 页</td></tr>
           <tr><td><b>导出 / 导入队列</b></td><td>把任务列表与下载顺序存成 JSON；导入时已有的任务按文件顺序重排，没有的补建为「排队」。只带列表与顺序，不携带章节状态</td></tr>
         </tbody>
       </table>
